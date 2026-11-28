@@ -44,6 +44,12 @@
     "WOODS",
   ];
 
+  const ROBOT_MODES = ["DEFENSE", "OFFENSE", "STAY", "SCOUT"];
+  const ROBOT_BEHAVIORS = [
+    "IDLE", "FOLLOW", "PATROL", "INVESTIGATE", "INTERCEPT", "PURSUE",
+    "ATTACK", "EVADE", "RETURN", "MOVING", "INACTIVE", "SCOUT BLOCKED",
+  ];
+
   const WEAPON_TITLES = ["AXE", "PISTOL", "SHOTGUN", "ROCKET"];
 
   const $ = (id) => document.getElementById(id);
@@ -139,6 +145,7 @@
     mouseLastClientY: 0,
     pendingFlags: 0,
     pendingWeapon: -1,
+    robotCommands: [],
     touchMove: {
       id: null,
       ox: 0,
@@ -458,6 +465,7 @@
     input.spaceHold = false;
     input.pendingFlags = 0;
     input.pendingWeapon = -1;
+    input.robotCommands.length = 0;
     input.touchMove.id = null;
     input.touchMove.mx = 0;
     input.touchMove.my = 0;
@@ -554,6 +562,13 @@
     }
     syncEngineLoop(hud);
     state.hud = hud;
+    const robotMode = ROBOT_MODES[hud.robotMode] || "DEFENSE";
+    const robotActivity = hud.robotHealth === 0
+      ? "DISABLED"
+      : !(hud.robotFlags & 1) ? "SEPARATED" : (ROBOT_BEHAVIORS[hud.robotBehavior] || "IDLE");
+    const robotScoutStatus = (hud.robotFlags & 2 ? " · ARRIVED" : "") +
+      (hud.robotFlags & 4 ? " · THREAT" : "");
+    $("robot-status").textContent = `ROBOT ${hud.robotHealth} · ${robotMode} · ${robotActivity}${robotScoutStatus}`;
     state.playerX = hud.playerX;
     state.playerY = hud.playerY;
     state.playerFloor = hud.floor;
@@ -849,15 +864,16 @@
       view.getUint8(0) !== 0x5a ||
       view.getUint8(1) !== 0x42 ||
       view.getUint8(2) !== 0x46 ||
-      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33)
+      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34)
     ) {
       throw new Error("Invalid ZBF frame header");
     }
 
     const fw = view.getUint16(4, true);
     const fh = view.getUint16(6, true);
-    const isV3 = view.getUint8(3) === 0x33;
-    const headerSize = isV3 ? 72 : 64;
+    const isV4 = view.getUint8(3) === 0x34;
+    const isV3 = view.getUint8(3) === 0x33 || isV4;
+    const headerSize = isV4 ? 76 : isV3 ? 72 : 64;
     const needed = headerSize + fw * fh * 4;
     if (buf.byteLength < needed) {
       throw new Error("Truncated ZBF2 pixel buffer");
@@ -911,6 +927,10 @@
       ridingFlags: isV3 ? view.getUint8(69) : 0,
       conditionPct: isV3 ? view.getUint8(70) : 0,
       readId: isV3 ? view.getUint8(71) : 0,
+      robotHealth: isV4 ? view.getUint8(72) : 0,
+      robotMode: isV4 ? view.getUint8(73) : 0,
+      robotBehavior: isV4 ? view.getUint8(74) : 0,
+      robotFlags: isV4 ? view.getUint8(75) : 0,
     };
     return hud;
   }
@@ -994,7 +1014,8 @@
       `&ax=${ax.toFixed(4)}&ay=${ay.toFixed(4)}` +
       `&lyaw=${lookYaw.toFixed(5)}&lpitch=${lookPitch.toFixed(5)}` +
       `&flags=${flags}&weapon=${selectWeapon}&advance=${advance ? 1 : 0}` +
-      `&camera=${state.cameraMode}&frame_version=3` +
+      `&camera=${state.cameraMode}&frame_version=4` +
+      (advance && input.robotCommands.length ? `&robot_command=${input.robotCommands.shift()}` : "") +
       `&control_kind=${state.controlMode}` +
       `&steer=${state.controlMode ? mx.toFixed(4) : "0"}` +
       `&throttle=${state.controlMode ? Math.max(0, -my).toFixed(4) : "0"}` +
@@ -1578,6 +1599,19 @@
   });
 
   // --- HUD & Modal Button Listeners ---
+  $("robot-status").addEventListener("click", () => {
+    const commands = $("robot-commands");
+    commands.hidden = !commands.hidden;
+    $("robot-status").setAttribute("aria-expanded", String(!commands.hidden));
+  });
+  $("robot-commands").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-robot]");
+    if (!button || !state.playing) return;
+    input.robotCommands.push(Number(button.dataset.robot));
+    $("robot-commands").hidden = true;
+    $("robot-status").setAttribute("aria-expanded", "false");
+  });
+
   btnLook.addEventListener("click", () => {
     state.lookAhead = !state.lookAhead;
     btnLook.classList.toggle("is-active", state.lookAhead);

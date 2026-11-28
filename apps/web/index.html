@@ -119,6 +119,12 @@
           </div>
         </header>
 
+        <div class="robot-panel">
+          <button type="button" class="robot-status" id="robot-status" aria-expanded="false">ROBOT</button>
+          <div class="robot-commands" id="robot-commands" hidden>
+            <button type="button" data-robot="0">DEFENSE</button><button type="button" data-robot="1">OFFENSE</button><button type="button" data-robot="2">STAY</button><button type="button" data-robot="3" title="Scout about eight tiles in your aim direction">SCOUT</button><button type="button" data-robot="4">RECALL</button><button type="button" data-robot="5" title="Use a medkit when beside the robot">REPAIR</button>
+          </div>
+        </div>
         <div class="action-toast" hidden id="action-toast" role="status"></div>
 
         <aside class="ride-readout" hidden id="ride-readout" aria-live="polite">

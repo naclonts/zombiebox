@@ -22,6 +22,8 @@ Open `http://127.0.0.1:8765` and choose **Enter the county**. Move with **WASD**
 
 The original tile-command playtest is available at `http://127.0.0.1:8765/legacy`. Stand on the marked crate and press **L** to scavenge. **Fire** highlights when the pistol has a clear shot, and **Space** fires.
 
+Open the **Robot** HUD to give Spot an order. **Defensive** keeps it near you, **Offensive** sends it to hunt nearby infected, and **Stay** holds its current position. Aim at the area you want checked before choosing **Scout**. **Recall** brings Spot back. **Repair** spends a medkit when you are on foot beside a damaged, operational Spot. The same commands are available in the Android action HUD.
+
 ### Explore a procedural county
 
 Choose **Open County Field Atlas** on the browser opening screen or **County atlas** in the Android app. During play, use **M** in the browser or **Map** on Android. For the reference county, open [seed 42](http://127.0.0.1:8765/county?seed=42) with the browser host running. You can enter any unsigned 64-bit decimal seed on the opening screen or in the atlas.

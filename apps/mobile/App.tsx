@@ -38,6 +38,13 @@ const CAMERA_OPTIONS: ReadonlyArray<{id: CameraMode; label: string}> = [
 
 const VOLUME_STEPS = [0, 25, 50, 75, 100] as const;
 
+const ROBOT_MODES = ['DEFENSE', 'OFFENSE', 'STAY', 'SCOUT'] as const;
+const ROBOT_COMMANDS = [...ROBOT_MODES, 'RECALL', 'REPAIR'] as const;
+const ROBOT_BEHAVIORS = [
+  'IDLE', 'FOLLOW', 'PATROL', 'INVESTIGATE', 'INTERCEPT', 'PURSUE',
+  'ATTACK', 'EVADE', 'RETURN', 'MOVING', 'INACTIVE', 'SCOUT BLOCKED',
+] as const;
+
 const DISTRICT_NAMES: Readonly<Record<number, string>> = {
   0: 'BIRCH STREET',
   1: 'RESIDENTIAL',
@@ -192,6 +199,7 @@ function Game() {
   const [menu, setMenu] = useState<Menu | null>('start');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hud, setHud] = useState<Hud | null>(null);
+  const [robotOpen, setRobotOpen] = useState(false);
 
   const [controlScheme, setControlScheme] = useState<ControlSchemeId>('tap_stick');
   const [sfxVolumePct, setSfxVolumePct] = useState<number>(75);
@@ -394,6 +402,18 @@ function Game() {
   const district = hud?.district ?? 0;
   const districtName = DISTRICT_NAMES[district] ?? 'COUNTY';
   const coordLabel = `${String(hud?.playerX ?? 0).padStart(3, '0')},${String(hud?.playerY ?? 0).padStart(3, '0')}`;
+
+  const robotHealth = hud?.robotHealth ?? 0;
+  const robotFlags = hud?.robotFlags ?? 0;
+  const robotMode = ROBOT_MODES[hud?.robotMode ?? 0] ?? 'DEFENSE';
+  const robotActivity = robotHealth === 0
+    ? 'DISABLED'
+    : (robotFlags & 1) === 0
+      ? 'SEPARATED'
+      : ROBOT_BEHAVIORS[hud?.robotBehavior ?? 0] ?? 'IDLE';
+  const robotScoutStatus =
+    ((robotFlags & 2) !== 0 ? ' · ARRIVED' : '') +
+    ((robotFlags & 4) !== 0 ? ' · THREAT' : '');
 
   const activeWeaponTitle =
     equippedWeapon >= 0 && equippedWeapon < WEAPON_SLOTS.length
@@ -648,6 +668,25 @@ function Game() {
                 </View>
               </Pressable>
             </View>
+          </View>
+
+          <View pointerEvents="box-none" style={[styles.robotPanel, {top: insets.top + (compact ? 52 : 60)}]}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Robot commands"
+              onPress={() => setRobotOpen(open => !open)} style={styles.robotButton}>
+              <Text style={styles.robotText}>
+                {hud ? `ROBOT ${robotHealth} · ${robotMode} · ${robotActivity}${robotScoutStatus}` : 'ROBOT'}
+              </Text>
+            </Pressable>
+            {robotOpen && <View style={styles.robotCommands}>
+              {ROBOT_COMMANDS.map((label, command) => (
+                <Pressable key={label} accessibilityRole="button" accessibilityLabel={`Robot ${label.toLowerCase()}`}
+                  onPress={() => {
+                    if (surface.current) Commands.robotCommand(surface.current, command);
+                    setRobotOpen(false);
+                  }}
+                  style={styles.robotButton}><Text style={styles.robotText}>{label}</Text></Pressable>
+              ))}
+            </View>}
           </View>
 
           {/* Thumb-Adjacent Contextual Interact Button */}
@@ -1178,6 +1217,10 @@ const emerald = '#4FC08D';
 
 const styles = StyleSheet.create({
   screen: {flex: 1, backgroundColor: ink},
+  robotPanel: {position: 'absolute', alignSelf: 'center', alignItems: 'center'},
+  robotCommands: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', maxWidth: 350},
+  robotButton: {backgroundColor: '#252822', borderColor: '#a89668', borderWidth: 1, paddingHorizontal: 7, paddingVertical: 5},
+  robotText: {color: '#f0e6cb', fontSize: 10, fontWeight: '800'},
   top: {position: 'absolute', flexDirection: 'row', alignItems: 'flex-start', gap: 6},
   status: {
     flexDirection: 'row',

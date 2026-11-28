@@ -126,8 +126,9 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
 
     // Zero-allocation frame output and HUD diff state.
     private val frameOut = IntArray(13)
-    private val lastHudOut = IntArray(11)
+    private val lastHudOut = IntArray(12)
     private var hasLastHud = false
+    private var currentRobotStatus = 0
     private var controlKind = CONTROL_ON_FOOT
     private var recovering = false
     private val riding get() = controlKind == CONTROL_MOTORCYCLE
@@ -320,7 +321,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             val resolved = IntArray(4)
             val oldHandle = Runs.handle(this)
             val handle = if (preserve) oldHandle else NativeGame.createCountyV2(seedLong)
-            val ok = handle != 0L && NativeGame.teleportV2(handle, tx, ty, tf, resolved)
+            val ok = handle != 0L && if (preserve) NativeGame.teleportV2(handle, tx, ty, tf, resolved)
+                else NativeGame.deployV2(handle, tx, ty, tf, resolved)
             if (ok && !preserve) Runs.replaceWithCounty(this, targetId, seedLong, handle)
             else if (!ok && !preserve && handle != 0L) NativeGame.destroyV2(handle)
             Runs.main.post {
@@ -356,6 +358,15 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
 
     fun requestReload() {
         if (canPlay() && !riding && !recovering) reloadQueued = true
+    }
+
+    fun robotCommand(command: Int) {
+        if (!canPlay() || command !in 0..5) return
+        val token = generation
+        Runs.post {
+            val handle = Runs.handle(this)
+            if (token == generation && handle != 0L) NativeGame.robotCommand(handle, command)
+        }
     }
 
     fun requestHeal() {
@@ -567,10 +578,12 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
                 steer, (-pedal).coerceAtLeast(0f), pedal.coerceAtLeast(0f), lean, fixedCamera, output,
             )
             if (!advance && handle != 0L) NativeGame.resetClockV2(handle)
+            val robotStatus = if (ok) NativeGame.robotStatus(handle) else 0
             Runs.main.post {
                 framePending = false
                 if (token == generation && ok) {
                     output.copyInto(frameOut)
+                    currentRobotStatus = robotStatus
                     currentInteractKind = (frameOut[6] ushr 16) and 0xff
                     val ridingHud = frameOut[11]
                     val nextControl = ridingHud and 0xff
@@ -601,6 +614,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     private fun emitHudIfChanged() {
         if (id == NO_ID) return
         var changed = !hasLastHud ||
+            currentRobotStatus != lastHudOut[11] ||
             frameOut[11] != lastHudOut[9] ||
             frameOut[12] != lastHudOut[10] ||
             fpsValue != lastEmittedFps
@@ -617,6 +631,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         frameOut.copyInto(lastHudOut, endIndex = 9)
         lastHudOut[9] = frameOut[11]
         lastHudOut[10] = frameOut[12]
+        lastHudOut[11] = currentRobotStatus
         hasLastHud = true
         lastEmittedFps = fpsValue
         dispatcher.dispatchEvent(
@@ -1291,6 +1306,11 @@ internal class HudChangedEvent(surfaceId: Int, viewId: Int, private val words: I
         val equippedRaw = (w0 ushr 24) and 0xff
         val equippedWeapon = if (equippedRaw == 255) -1 else equippedRaw
 
+        val robot = words[11]
+        putInt("robotHealth", robot and 0xff)
+        putInt("robotMode", (robot ushr 8) and 0xff)
+        putInt("robotBehavior", (robot ushr 16) and 0xff)
+        putInt("robotFlags", robot ushr 24)
         putInt("health", w0 and 0xff)
         putInt("maxHealth", (w0 ushr 8) and 0xff)
         putInt("floor", (w0 ushr 16) and 0xff)

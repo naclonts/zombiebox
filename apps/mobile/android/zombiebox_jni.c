@@ -121,6 +121,26 @@ JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_teleportV2(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_deployV2(
+    JNIEnv *env, jclass type, jlong handle, jint x, jint y, jint floor,
+    jintArray out_resolved) {
+    (void)type;
+    ZbActionLocation resolved;
+    memset(&resolved, 0, sizeof resolved);
+    uint8_t clamped_floor = (uint8_t)(floor < 0 ? 0 : (floor > 255 ? 255 : floor));
+    bool ok = zb_action_v2_deploy((ZbAction *)(intptr_t)handle, (int32_t)x, (int32_t)y,
+                                    clamped_floor, &resolved);
+    if (ok && out_resolved != NULL && (*env)->GetArrayLength(env, out_resolved) >= 4) {
+        jint buf[4];
+        buf[0] = (jint)resolved.x;
+        buf[1] = (jint)resolved.y;
+        buf[2] = (jint)resolved.floor;
+        buf[3] = (jint)resolved.district;
+        (*env)->SetIntArrayRegion(env, out_resolved, 0, 4, buf);
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jbyteArray JNICALL Java_game_zombiebox_mobile_NativeGame_countySurvey(
     JNIEnv *env, jclass type, jlong seed) {
     (void)type;
@@ -206,4 +226,17 @@ JNIEXPORT jstring JNICALL Java_game_zombiebox_mobile_NativeGame_readableBody(
     (void)type;
     const char *text = zb_action_readable_body((uint8_t)id);
     return text ? (*env)->NewStringUTF(env, text) : NULL;
+}
+
+JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_robotCommand(
+    JNIEnv *env, jclass type, jlong handle, jint command) {
+    (void)env; (void)type;
+    return zb_action_robot_command((ZbAction *)(intptr_t)handle, (uint32_t)command) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_game_zombiebox_mobile_NativeGame_robotStatus(
+    JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    uint8_t status[4] = {0};
+    zb_action_robot_status((ZbAction *)(intptr_t)handle, status);
+    return pack_u8x4(status[0], status[1], status[2], status[3]);
 }

@@ -3,6 +3,10 @@ import type {CodegenTypes, HostComponent, ViewProps} from 'react-native';
 import {codegenNativeCommands, codegenNativeComponent} from 'react-native';
 
 type Hud = Readonly<{
+  robotHealth: CodegenTypes.Int32;
+  robotMode: CodegenTypes.Int32;
+  robotBehavior: CodegenTypes.Int32;
+  robotFlags: CodegenTypes.Int32;
   health: CodegenTypes.Int32;
   maxHealth: CodegenTypes.Int32;
   floor: CodegenTypes.Int32;
@@ -77,6 +81,7 @@ export interface NativeProps extends ViewProps {
 }
 
 interface NativeCommands {
+  robotCommand: (viewRef: React.ComponentRef<HostComponent<NativeProps>>, command: CodegenTypes.Int32) => void;
   openCounty: (viewRef: React.ComponentRef<HostComponent<NativeProps>>) => void;
   requestInteract: (
     viewRef: React.ComponentRef<HostComponent<NativeProps>>,
@@ -98,6 +103,7 @@ interface NativeCommands {
 
 export const Commands: NativeCommands = codegenNativeCommands<NativeCommands>({
   supportedCommands: [
+    'robotCommand',
     'openCounty',
     'requestInteract',
     'selectWeapon',

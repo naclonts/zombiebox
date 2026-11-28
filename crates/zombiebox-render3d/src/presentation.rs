@@ -1,3 +1,4 @@
+use crate::mesh::spot::{self, SpotMeshes};
 use glam::{Mat4, UVec2, Vec3};
 use std::time::Instant;
 use zombiebox_core::{ActionEvent, ActionGame, FLOOR_H, SpatialWorld, TileKind};
@@ -63,6 +64,11 @@ pub struct Presentation {
     prop_library: &'static PropMeshLibrary,
     prop_prototypes: Vec<(String, PrototypeMeshId)>,
     motorcycle_prototypes: [Option<MotorcyclePrototypeSet>; MOTORCYCLE_SLOT_COUNT],
+    spot_prototypes: [PrototypeMeshId; spot::PARTS],
+    spot_pivots: [Vec3; spot::PARTS],
+    spot_feet: [Vec<Vec3>; 4],
+    spot_attack_weight: f32,
+    spot_phase: f32,
     door_prototype: PrototypeMeshId,
     garage_door_prototype: PrototypeMeshId,
     doors: BTreeMap<ChunkCoord, Vec<AnimatedDoor>>,
@@ -89,7 +95,8 @@ struct MotorcyclePrototypeSet {
 
 const CACHE_BATCH_COUNT: usize = 2;
 const MOTORCYCLE_BATCH_COUNT: usize = MOTORCYCLE_SLOT_COUNT * MOTORCYCLE_PARTS.len();
-const DOOR_BATCH: usize = ActorPart::MESH_COUNT + CACHE_BATCH_COUNT + MOTORCYCLE_BATCH_COUNT;
+const SPOT_BATCH: usize = ActorPart::MESH_COUNT + CACHE_BATCH_COUNT + MOTORCYCLE_BATCH_COUNT;
+const DOOR_BATCH: usize = SPOT_BATCH + spot::PARTS;
 const GARAGE_DOOR_BATCH: usize = DOOR_BATCH + 1;
 const PROP_BATCH_BASE: usize = GARAGE_DOOR_BATCH + 1;
 const BATCH_COUNT: usize = PROP_BATCH_BASE + 64;
@@ -112,6 +119,70 @@ fn zombie_archetype_index(archetype: ZombieArchetype) -> usize {
         .iter()
         .position(|item| *item == archetype)
         .unwrap()
+}
+
+fn spot_instances(
+    robot: zombiebox_core::RobotView,
+    dt: f32,
+    phase: &mut f32,
+    attack_weight: &mut f32,
+    pivots: &[Vec3; spot::PARTS],
+    feet: &[Vec<Vec3>; 4],
+) -> [Vec<InstanceRaw>; spot::PARTS] {
+    let mut instances: [Vec<InstanceRaw>; spot::PARTS] = std::array::from_fn(|_| Vec::new());
+    if robot.active {
+        let disabled = robot.health == 0;
+        let speed = if disabled {
+            0.0
+        } else {
+            (robot.velocity.x * robot.velocity.x + robot.velocity.y * robot.velocity.y).sqrt()
+        };
+        if dt.is_finite() {
+            *phase += speed * dt.clamp(0.0, 0.1) * 7.0;
+        }
+        // The asset faces local -Z. Rotate it to the simulation facing vector.
+        let attack = !disabled && robot.behavior == zombiebox_core::RobotBehavior::Attack;
+        let elapsed = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let target = if attack { 1.0 } else { 0.0 };
+        *attack_weight += (target - *attack_weight) * (1.0 - (-12.0 * elapsed).exp());
+        let heading = robot.facing.x.atan2(robot.facing.y);
+        let root = Mat4::from_translation(Vec3::new(
+            robot.pose.position.x,
+            robot.base_z,
+            robot.pose.position.y,
+        )) * Mat4::from_rotation_y(heading + std::f32::consts::PI)
+            * Mat4::from_scale(Vec3::new(
+                1.0,
+                if disabled {
+                    0.65
+                } else {
+                    1.0 - 0.12 * *attack_weight
+                },
+                1.0,
+            ));
+        let meta = crate::mesh::VertexMeta::DEFAULT
+            .with_tag(crate::mesh::GeometryTag::Actor)
+            .with_floor(robot.pose.floor)
+            .with_flags(
+                crate::mesh::MaterialFlags::ACTOR_MIN_LIGHT
+                    | crate::mesh::MaterialFlags::CUTAWAY_EXEMPT,
+            );
+        for (i, transform) in spot::transforms(root, pivots, feet, *phase, speed / 2.0)
+            .into_iter()
+            .enumerate()
+        {
+            let mut instance = InstanceRaw::from_transform(transform).with_meta_override(meta);
+            if disabled {
+                instance = instance.with_tint([0.55, 0.55, 0.55, 1.0]);
+            }
+            instances[i].push(instance);
+        }
+    }
+    instances
 }
 
 impl Presentation {
@@ -176,6 +247,10 @@ impl Presentation {
             })
             .collect();
         let motorcycle_prototypes = [None; MOTORCYCLE_SLOT_COUNT];
+        let spot = SpotMeshes::load();
+        let spot_prototypes = std::array::from_fn(|i| {
+            renderer.register_prototype(ctx, &format!("spot_{i}"), &spot.meshes[i])
+        });
         Self {
             camera: CameraRig::new(width, height),
             scene: SceneManager::with_config(SceneConfig {
@@ -195,6 +270,11 @@ impl Presentation {
             prop_library,
             prop_prototypes,
             motorcycle_prototypes,
+            spot_prototypes,
+            spot_pivots: spot.pivots,
+            spot_feet: spot.feet,
+            spot_attack_weight: 0.0,
+            spot_phase: 0.0,
             door_prototype,
             garage_door_prototype,
             doors: BTreeMap::new(),
@@ -225,6 +305,8 @@ impl Presentation {
 
     pub fn reset(&mut self) {
         self.motorcycle_wheel_phase.clear();
+        self.spot_phase = 0.0;
+        self.spot_attack_weight = 0.0;
         self.doors.clear();
         self.scene.reset();
         self.renderer.chunks_mut().clear();
@@ -618,6 +700,19 @@ impl Presentation {
                     .push(InstanceRaw::from_transform(transforms.part_transform(part)));
             }
         }
+        for (index, part) in spot_instances(
+            game.robot(),
+            dt,
+            &mut self.spot_phase,
+            &mut self.spot_attack_weight,
+            &self.spot_pivots,
+            &self.spot_feet,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            instances[SPOT_BATCH + index] = part;
+        }
         (camera, frame, lighting, instances, zombies)
     }
 
@@ -625,6 +720,7 @@ impl Presentation {
         actor_prototypes: [PrototypeMeshId; ActorPart::MESH_COUNT],
         cache_prototypes: [PrototypeMeshId; 2],
         motorcycle_prototypes: &[Option<MotorcyclePrototypeSet>; MOTORCYCLE_SLOT_COUNT],
+        spot_prototypes: [PrototypeMeshId; spot::PARTS],
         door_prototype: PrototypeMeshId,
         garage_door_prototype: PrototypeMeshId,
         prop_prototypes: &[(String, PrototypeMeshId)],
@@ -661,6 +757,12 @@ impl Presentation {
                 });
             }
         }
+        for (index, mesh) in spot_prototypes.into_iter().enumerate() {
+            batches.push(InstanceBatch {
+                mesh,
+                instances: &instances[SPOT_BATCH + index],
+            });
+        }
         batches.push(InstanceBatch {
             mesh: door_prototype,
             instances: &instances[DOOR_BATCH],
@@ -695,6 +797,7 @@ impl Presentation {
             self.actor_prototypes,
             self.cache_prototypes,
             &self.motorcycle_prototypes,
+            self.spot_prototypes,
             self.door_prototype,
             self.garage_door_prototype,
             &self.prop_prototypes,
@@ -777,6 +880,7 @@ impl Presentation {
             self.actor_prototypes,
             self.cache_prototypes,
             &self.motorcycle_prototypes,
+            self.spot_prototypes,
             self.door_prototype,
             self.garage_door_prototype,
             &self.prop_prototypes,
@@ -810,6 +914,61 @@ impl Presentation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spot_visibility_floor_disabled_and_attack_appearance() {
+        let model = super::SpotMeshes::load();
+        let mut robot = zombiebox_core::ActionGame::residential(42).robot();
+        robot.active = true;
+        robot.pose.floor = 2;
+        robot.base_z = 6.0;
+        let mut phase = 0.0;
+        let mut attack = 0.0;
+        let healthy = super::spot_instances(
+            robot,
+            0.1,
+            &mut phase,
+            &mut attack,
+            &model.pivots,
+            &model.feet,
+        );
+        assert!(healthy.iter().all(|part| part.len() == 1));
+        assert_eq!((healthy[0][0].instance_meta[0] >> 8) & 0xff, 2);
+        assert_eq!(healthy[0][0].model_col3[1], 6.0);
+        robot.health = 0;
+        let disabled = super::spot_instances(
+            robot,
+            0.1,
+            &mut phase,
+            &mut attack,
+            &model.pivots,
+            &model.feet,
+        );
+        assert!(disabled.iter().all(|part| part.len() == 1));
+        assert_eq!(disabled[0][0].color_tint, [0.55, 0.55, 0.55, 1.0]);
+        assert!(disabled[0][0].model_col1[1] < healthy[0][0].model_col1[1]);
+        robot.health = 6;
+        robot.behavior = zombiebox_core::RobotBehavior::Attack;
+        let _ = super::spot_instances(
+            robot,
+            0.1,
+            &mut phase,
+            &mut attack,
+            &model.pivots,
+            &model.feet,
+        );
+        assert!(attack > 0.0);
+        robot.active = false;
+        let unloaded = super::spot_instances(
+            robot,
+            0.1,
+            &mut phase,
+            &mut attack,
+            &model.pivots,
+            &model.feet,
+        );
+        assert!(unloaded.iter().all(Vec::is_empty));
+    }
+
     use super::*;
     use zombiebox_core::{ActionGame, ActionInput, Tile3D};
 
@@ -974,7 +1133,7 @@ mod tests {
         assert_eq!(MOTORCYCLE_BATCH_COUNT, 16);
         assert_eq!(
             DOOR_BATCH,
-            ActorPart::MESH_COUNT + CACHE_BATCH_COUNT + MOTORCYCLE_BATCH_COUNT
+            ActorPart::MESH_COUNT + CACHE_BATCH_COUNT + MOTORCYCLE_BATCH_COUNT + spot::PARTS
         );
         for slot in 0..MOTORCYCLE_SLOT_COUNT {
             for part in 0..MOTORCYCLE_PARTS.len() {

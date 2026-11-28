@@ -1,20 +1,24 @@
 //! Smooth, fixed-step multi-level residential action runtime (`60 Hz`).
 //! The legacy 20 Hz tile-command `Game` in `lib.rs` remains unchanged.
 
+mod actors;
 pub mod ai;
 pub mod block;
 pub mod county;
 pub mod prop_catalog;
 pub mod props;
 pub mod readables;
+mod robot;
 pub mod types;
 pub mod vehicles;
 pub mod weapons;
 
+pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
 pub use prop_catalog::{PropCover, PropDef, PropId};
 pub use props::{CellAttachment, PropAnchor, PropFacing, PropSpan, PropState, PropView};
 pub use readables::{ReadableId, readable_text};
+pub use robot::{RobotBehavior, RobotCommand, RobotMode, RobotView};
 pub use types::*;
 pub use vehicles::{
     ControlMode, MotorcycleCrashKind, MotorcycleInput, MotorcyclePhase, MotorcycleView, MountedHud,
@@ -33,6 +37,7 @@ use crate::{District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 use block::{ResidentialBlock, SupplyCache};
 use county::CountyStage;
+use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
     compute_player_aim_3d, is_rocket_danger_close_3d, step_projectiles_3d, try_fire_or_swing_3d,
@@ -514,7 +519,9 @@ impl CombatWorld for StageWithProps<'_> {
         self.stage.bounds()
     }
     fn terrain_version(&self) -> u64 {
-        self.stage.terrain_version()
+        self.stage
+            .terrain_version()
+            .wrapping_add(*self.terrain_version)
     }
     fn obstruction(&self, tile: Tile3D) -> TileObstruction {
         if let Some(uid) = self.tile_index.get(&tile)
@@ -670,6 +677,7 @@ pub struct ActionGame {
     next_blast_id: u32,
     vehicles: Vehicles,
     ai: AiSystem,
+    robot: Robot,
     events: Vec<ActionEvent>,
     noises: Vec<NoiseEvent>,
     outcome: ActionOutcome,
@@ -731,6 +739,7 @@ impl ActionGame {
         });
 
         let stage = Stage::County(Box::new(county));
+        let robot = Self::spawn_robot(&stage, player, player_body);
         let readable = readable_fixtures(spawn, true);
         let prop_anchors = readable.iter().map(|(_, anchor)| *anchor).collect();
         let mut game = Self {
@@ -762,6 +771,7 @@ impl ActionGame {
             next_blast_id: 1,
             vehicles,
             ai: AiSystem::new(),
+            robot,
             events: Vec::new(),
             noises: Vec::new(),
             outcome: ActionOutcome::Playing,
@@ -810,6 +820,7 @@ impl ActionGame {
         block.update_visibility(player.position, player.floor);
 
         let stage = Stage::Residential(Box::new(block));
+        let robot = Self::spawn_robot(&stage, player, player_body);
         let readable = readable_fixtures(spawn, false);
         let prop_anchors = readable.iter().map(|(_, anchor)| *anchor).collect();
         Self {
@@ -841,6 +852,7 @@ impl ActionGame {
             next_blast_id: 1,
             vehicles: Vehicles::default(),
             ai: AiSystem::new(),
+            robot,
             events: Vec::new(),
             noises: Vec::new(),
             outcome: ActionOutcome::Playing,
@@ -857,6 +869,128 @@ impl ActionGame {
             readable_id: ReadableId::BirchDirectory,
             read_open: false,
         }
+    }
+
+    fn spawn_robot(stage: &Stage, player: Pose, player_body: BodyState) -> Robot {
+        let spawn = Tile3D::from_vec2(player.position, player.floor);
+        for (dx, dy) in [
+            (2, 0),
+            (-2, 0),
+            (0, 2),
+            (0, -2),
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+        ] {
+            let tile = Tile3D::new(spawn.x + dx, spawn.y + dy, spawn.floor);
+            if !stage.is_walkable(tile, false)
+                || !stage.circle_walkable(tile.center(), tile.floor, ROBOT_SHAPE.radius, false)
+            {
+                continue;
+            }
+            let (z, support, _) = resolve_tile_support(stage, tile);
+            let foot = tile.center().extend(z);
+            if (z - player_body.position.z).abs() > 0.7
+                || !ai::line_of_sight(
+                    stage,
+                    player_body.position + Vec3::Z * 0.5,
+                    foot + Vec3::Z * 0.5,
+                )
+            {
+                continue;
+            }
+            let pose = Pose {
+                position: tile.center(),
+                ..player
+            };
+            return Robot::new(
+                pose,
+                BodyState::from_pose_2d(pose.position, pose.facing, z, support),
+            );
+        }
+        Robot::new(player, player_body)
+    }
+
+    pub fn robot(&self) -> RobotView {
+        self.robot.view()
+    }
+
+    /// Compact HUD status used by both action clients.
+    pub fn robot_status(&self) -> [u8; 4] {
+        let view = self.robot();
+        [
+            view.health,
+            view.mode as u8,
+            view.behavior as u8,
+            u8::from(view.active)
+                | (u8::from(view.scout_complete) << 1)
+                | (u8::from(view.last_reported_threat.is_some()) << 2),
+        ]
+    }
+
+    pub fn command_robot(&mut self, command: RobotCommand) -> bool {
+        let robot = self.robot();
+        if self.outcome != ActionOutcome::Playing || robot.health == 0 {
+            return false;
+        }
+        let on_foot = self.control_mode() == ControlMode::OnFoot;
+        let combat = StageWithProps {
+            stage: &mut self.stage,
+            anchors: &self.prop_anchors,
+            tile_index: &self.prop_tile_index,
+            hp: &mut self.prop_hp,
+            terrain_version: &mut self.prop_revision,
+        };
+        match command {
+            RobotCommand::Repair => {
+                if !robot.active
+                    || !on_foot
+                    || self.inventory.medkits == 0
+                    || robot.health >= ROBOT_MAX_HEALTH
+                    || robot.pose.floor != self.player.floor
+                    || robot.pose.position.distance(self.player.position) > 2.4
+                    || !ai::line_of_sight(
+                        &combat,
+                        self.player_body.position + Vec3::Z * 0.5,
+                        robot.pose.position.extend(robot.base_z + 0.5),
+                    )
+                {
+                    return false;
+                }
+                self.inventory.medkits -= 1;
+            }
+            RobotCommand::Scout(tile) => {
+                if !combat.is_walkable(tile, false) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.robot.command(command);
+        true
+    }
+
+    /// Select a walkable rally point along the survivor's current aim.
+    pub fn command_robot_scout(&mut self) -> bool {
+        for distance in (2..=8).rev() {
+            let position = self.player.position + self.player.facing * distance as f32;
+            let tile = Tile3D::from_vec2(position, self.player.floor);
+            if self.command_robot(RobotCommand::Scout(tile)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn sync_robot_region(&mut self) {
+        let view = self.robot();
+        let tile = Tile3D::from_vec2(view.pose.position, view.pose.floor);
+        let active = match &self.stage {
+            Stage::County(county) => county.contains_world_tile(tile.pos()),
+            Stage::Residential(_) => true,
+        };
+        self.robot.set_active(active);
     }
 
     pub fn mode(&self) -> ActionMode {
@@ -954,6 +1088,16 @@ impl ActionGame {
         }
     }
 
+    /// Set the start location of a fresh run selected on the atlas.
+    pub fn deploy(&mut self, target: Tile3D) -> Option<Tile3D> {
+        if self.tick != 0 {
+            return None;
+        }
+        let destination = self.teleport(target)?;
+        self.robot = Self::spawn_robot(&self.stage, self.player, self.player_body);
+        Some(destination)
+    }
+
     pub fn teleport(&mut self, target: Tile3D) -> Option<Tile3D> {
         if self.mode() != ActionMode::County
             || self.outcome != ActionOutcome::Playing
@@ -988,6 +1132,7 @@ impl ActionGame {
         county.update_visibility(self.player.position, self.player.floor);
         self.sync_county_blueprint_props();
         self.sync_county_blueprint_readables();
+        self.sync_robot_region();
         Some(dest)
     }
 
@@ -1063,6 +1208,8 @@ impl ActionGame {
                 self.sync_county_blueprint_readables();
             }
         }
+
+        self.sync_robot_region();
 
         // 4. On-foot aim / facing update (right-stick retains facing on release).
         // Vehicle heading is authoritative while mounted; carried look input is ignored.
@@ -1141,6 +1288,7 @@ impl ActionGame {
             &mut self.monsters,
             &mut self.events,
             &mut self.noises,
+            Some(&mut self.robot),
         );
 
         // 8. Resolve any structural overhang collapses caused by breaching.
@@ -1164,6 +1312,29 @@ impl ActionGame {
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
+        if let Some(intent) = self.robot.step(
+            &combat,
+            &mut self.ai.pathfinder,
+            self.player,
+            self.player_body,
+            &self.monsters,
+            &self.noises,
+            self.seed,
+            self.tick,
+        ) && let Some(target) = self
+            .monsters
+            .iter_mut()
+            .find(|monster| monster.id == intent.target)
+        {
+            damage_monster(
+                target,
+                intent.damage,
+                intent.impulse,
+                6,
+                false,
+                &mut self.events,
+            );
+        }
         self.ai.step_monsters_3d(
             &mut combat,
             &mut self.monsters,
@@ -1180,6 +1351,7 @@ impl ActionGame {
             self.tick,
             &mut self.events,
             &mut self.noises,
+            Some(&mut self.robot),
         );
 
         // Any collapses from monster/bloater destruction.
@@ -3167,6 +3339,93 @@ mod tests {
     use crate::WORLD_SIZE;
 
     #[test]
+    fn robot_deploys_near_player_and_preserves_state_across_a_county_revisit() {
+        let mut game = ActionGame::county(42);
+        let start = game.player_tile();
+        let far = Tile3D::new(if start.x < 256 { 420 } else { 90 }, 250, 0);
+        game.deploy(far).expect("fresh deployment");
+        let robot = game.robot();
+        assert!(robot.active && robot.health == ROBOT_MAX_HEALTH);
+        assert!(robot.pose.position.distance(game.player.position) <= 2.0);
+        assert!(game.command_robot(RobotCommand::Stay));
+        game.robot.hurt(1, Vec2::ZERO);
+
+        let deployment = game.player_tile();
+        game.teleport(start).expect("leave the robot's chunk");
+        assert!(!game.robot().active);
+        assert_eq!(game.robot().pose, robot.pose);
+        game.step(ActionInput::default());
+        assert_eq!(game.robot().pose, robot.pose);
+        game.teleport(deployment)
+            .expect("return to the robot's chunk");
+        assert!(game.robot().active);
+        assert_eq!(game.robot().mode, RobotMode::Stay);
+        assert_eq!(game.robot().health, ROBOT_MAX_HEALTH - 1);
+        assert_eq!(game.robot().pose, robot.pose);
+        assert!(game.deploy(start).is_none());
+    }
+
+    #[test]
+    fn offensive_robot_winds_up_and_hits_an_infected_through_the_action_loop() {
+        let mut game = ActionGame::residential(42);
+        let robot = game.robot();
+        let away_from_player = (robot.pose.position - game.player.position).normalized();
+        let target_position = robot.pose.position + away_from_player * 0.72;
+        let tile = Tile3D::from_vec2(target_position, robot.pose.floor);
+        assert!(game.stage.is_walkable(tile, false));
+        let id = MonsterId(1000);
+        let mut infected = Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, &game.stage);
+        infected.pos = target_position;
+        infected.hitstun_ticks = 90;
+        game.monsters = vec![infected];
+        assert!(game.command_robot(RobotCommand::Offensive));
+
+        let mut windup = false;
+        for _ in 0..60 {
+            game.step(ActionInput::default());
+            windup |= game.robot().behavior == RobotBehavior::Attack;
+            if game.events().iter().any(|event| {
+                matches!(event, ActionEvent::MonsterHit { id: target, .. } if *target == id)
+            }) {
+                assert!(windup);
+                return;
+            }
+        }
+        panic!("the robot did not land its melee attack");
+    }
+
+    #[test]
+    fn shooter_bolt_hits_the_robot_before_the_survivor_and_repair_consumes_one_medkit() {
+        let mut game = ActionGame::residential(42);
+        let robot = game.robot();
+        let toward_player = (game.player.position - robot.pose.position).normalized();
+        assert!(toward_player.length_squared() > 0.5);
+        let from = (robot.pose.position - toward_player * (ROBOT_SHAPE.radius + 0.16))
+            .extend(robot.base_z + ROBOT_SHAPE.height * 0.5);
+        game.projectiles.push(Projectile {
+            id: ProjectileId(1),
+            kind: ProjectileKind::ShooterBolt,
+            owner: ActorId::Infected(MonsterId(1000)),
+            position: from,
+            velocity: toward_player.extend(0.0) * 180.0,
+            floor: robot.pose.floor,
+            radius: 0.03,
+            remaining_range: 4.0,
+        });
+        let health = game.health;
+        game.step(ActionInput::default());
+        assert!(game.projectiles.is_empty());
+        assert_eq!(game.robot().health, robot.health - 1);
+        assert_eq!(game.health, health);
+
+        game.inventory.medkits = 1;
+        assert!(game.command_robot(RobotCommand::Repair));
+        assert_eq!(game.inventory.medkits, 0);
+        assert_eq!(game.robot().health, robot.health);
+        assert!(!game.command_robot(RobotCommand::Repair));
+    }
+
+    #[test]
     fn motorcycle_crosses_the_seed_2_split_bank_bridge() {
         let world = World::new(2);
         let plan = world.town_plan().expect("seed 2 town plan");
@@ -3395,7 +3654,7 @@ mod tests {
         let base = Projectile {
             id: ProjectileId(1),
             kind: ProjectileKind::ShooterBolt,
-            owner_is_player: false,
+            owner: ActorId::Infected(MonsterId(0)),
             position: behind_wall,
             velocity: Vec3::new(1.0, 0.0, 0.0),
             floor: 0,

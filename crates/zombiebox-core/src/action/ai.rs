@@ -11,15 +11,16 @@ use crate::spatial::{
 };
 
 use super::PLAYER_SHAPE;
+use super::actors::{ActorId, CombatTarget, Faction, SurvivorDamage};
+use super::robot::Robot;
 use super::types::{
     ActionEvent, AwarenessIcon, CombatWorld, DT, DamageKind, Floor, MonsterId, MonsterKind,
     MonsterView, NoiseEvent, NoiseKind, Pose, ProjectileId, ProjectileKind, Tile3D,
     TileObstruction, Vec2, mix64,
 };
 use super::weapons::{
-    PLAYER_HURT_IFRAMES, Projectile, SHOOTER_BOLT_RADIUS, SHOOTER_BOLT_RANGE, SHOOTER_BOLT_SPEED,
-    SHOOTER_MUZZLE_HEIGHT, WEAPON_MUZZLE_HEIGHT, emit_tile_damage_effects, is_blast_occluded_3d,
-    semantic_floor_at_point,
+    Projectile, SHOOTER_BOLT_RADIUS, SHOOTER_BOLT_RANGE, SHOOTER_BOLT_SPEED, SHOOTER_MUZZLE_HEIGHT,
+    WEAPON_MUZZLE_HEIGHT, emit_tile_damage_effects, is_blast_occluded_3d, semantic_floor_at_point,
 };
 
 pub const BLOATER_SLAM_RANGE: f32 = 1.18;
@@ -222,6 +223,7 @@ pub struct Monster {
     pub path_dirty: bool,
     pub path: Vec<Tile3D>,
     pub has_los: bool,
+    target: ActorId,
 }
 
 impl Monster {
@@ -263,6 +265,7 @@ impl Monster {
             path_dirty: true,
             path: Vec::new(),
             has_los: false,
+            target: ActorId::Player,
         }
     }
 
@@ -660,6 +663,7 @@ pub fn detonate_bloater(
         events,
         noises,
         overkill_initial,
+        None,
     );
 }
 
@@ -676,6 +680,7 @@ pub(crate) fn detonate_bloater_3d(
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
     overkill_initial: bool,
+    mut robot: Option<&mut Robot>,
 ) {
     let mut queue = vec![(initial_index, overkill_initial)];
 
@@ -787,43 +792,58 @@ pub(crate) fn detonate_bloater_3d(
             }
         }
 
-        // Damage & knockback player if caught in the 3D unoccluded caustic burst.
-        let p_closest_z = center3.z.clamp(
-            player_foot.z + 0.15,
-            player_foot.z + PLAYER_SHAPE.height - 0.15,
-        );
-        let player_pt = player_foot.with_z(p_closest_z);
-        let dist3 = center3.distance(player_pt);
-        if dist3 <= BLOATER_BURST_RADIUS && !is_blast_occluded_3d(world, center3, player_pt) {
-            let (dmg, kb_mag) = if dist3 <= BLOATER_BURST_CORE_RADIUS {
+        let player = CombatTarget::player(player_pose, player_foot, PLAYER_SHAPE.radius);
+        let companion = robot.as_deref().and_then(CombatTarget::robot);
+        let mut survivors = SurvivorDamage {
+            health: player_health,
+            iframes: player_iframes,
+            knockback: player_knockback,
+            robot: robot.as_deref_mut(),
+        };
+        for target in [Some(player), companion].into_iter().flatten() {
+            let closest_z = center3.z.clamp(
+                target.foot.z + 0.15,
+                target.foot.z + target.shape.height - 0.15,
+            );
+            let point = target.foot.with_z(closest_z);
+            let distance = center3.distance(point);
+            if distance > BLOATER_BURST_RADIUS || is_blast_occluded_3d(world, center3, point) {
+                continue;
+            }
+            let (damage, magnitude) = if distance <= BLOATER_BURST_CORE_RADIUS {
                 (2, 0.22)
             } else {
                 (1, 0.12)
             };
-            let diff_xy = player_pose.position - pos;
-            let dist_xy = diff_xy.length();
-            let dir = if dist_xy > 0.001 {
-                diff_xy * (1.0 / dist_xy)
+            let delta = target.pose.position - pos;
+            let direction = if delta.length() > 0.001 {
+                delta.normalized()
             } else {
                 Vec2::new(1.0, 0.0)
             };
-            *player_knockback += dir * kb_mag;
-            if *player_iframes == 0 {
-                *player_health = player_health.saturating_sub(dmg);
-                *player_iframes = PLAYER_HURT_IFRAMES;
-                events.push(ActionEvent::PlayerHurt {
-                    at: player_foot,
-                    floor: player_pose.floor,
-                    damage: dmg,
-                    remaining_hp: *player_health,
-                    from: pos3,
-                });
-            }
+            survivors.hurt(target, pos3, damage, direction * magnitude, true, events);
         }
     }
 }
 
 /// Propagate noise events to monsters using 3D distance + `1.25` penalty per crossed wall/closed door.
+pub(super) fn audible_noise(
+    world: &dyn CombatWorld,
+    noise: &NoiseEvent,
+    foot: Vec3,
+    ear: Vec3,
+) -> bool {
+    let dx = foot.x - noise.origin.x;
+    let dy = foot.y - noise.origin.y;
+    let dz = (foot.z - noise.origin_z) * 1.44;
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    distance <= noise.radius
+        && distance
+            + count_solid_barriers_3d(world, noise.origin.extend(noise.origin_z + 0.68), ear) as f32
+                * NOISE_BARRIER_PENALTY
+            <= noise.radius
+}
+
 pub fn propagate_noise(
     world: &dyn CombatWorld,
     monsters: &mut [Monster],
@@ -836,23 +856,12 @@ pub fn propagate_noise(
 
     for noise in noises {
         let target_tile = Tile3D::from_vec2(noise.origin, noise.floor);
-        let noise_pt3 = noise.origin.extend(noise.origin_z + 0.68);
         for m in monsters.iter_mut() {
             if !m.is_targetable() {
                 continue;
             }
             m.ensure_body_synced(world);
-            let dx = m.pos.x - noise.origin.x;
-            let dy = m.pos.y - noise.origin.y;
-            let dz_eff = (m.body.position.z - noise.origin_z) * 1.44;
-            let dist_3d = (dx * dx + dy * dy + dz_eff * dz_eff).sqrt();
-            if dist_3d > noise.radius {
-                continue;
-            }
-
-            let barriers = count_solid_barriers_3d(world, noise_pt3, m.eye_pos());
-            let effective_dist = dist_3d + barriers as f32 * NOISE_BARRIER_PENALTY;
-            if effective_dist > noise.radius {
+            if !audible_noise(world, noise, m.body.position, m.eye_pos()) {
                 continue;
             }
 
@@ -925,6 +934,18 @@ pub fn can_see_player(
     )
 }
 
+pub(crate) fn perception_due(tick: u64, offset: u64) -> bool {
+    tick.wrapping_add(offset).is_multiple_of(4)
+}
+
+pub(crate) fn line_of_sight(world: &dyn CombatWorld, from: Vec3, to: Vec3) -> bool {
+    Ray3::from_points(from, to).is_none_or(|(ray, distance)| {
+        world
+            .raycast_filtered(ray, (distance - 0.04).max(0.0), QueryFilter::LINE_OF_SIGHT)
+            .is_none()
+    })
+}
+
 pub(crate) fn can_see_player_3d(
     world: &dyn CombatWorld,
     monster: &Monster,
@@ -932,26 +953,42 @@ pub(crate) fn can_see_player_3d(
     player_foot: Vec3,
     player_quiet_walking: bool,
 ) -> bool {
+    can_see_target(
+        world,
+        monster,
+        CombatTarget::player(player, player_foot, PLAYER_SHAPE.radius),
+        player_quiet_walking,
+    )
+}
+
+fn can_see_target(
+    world: &dyn CombatWorld,
+    monster: &Monster,
+    target: CombatTarget,
+    quiet: bool,
+) -> bool {
+    let target_pose = target.pose;
+    let target_foot = target.foot;
     if !monster.is_targetable() {
         return false;
     }
     let monster_foot = monster.resolved_body(world).position;
     let monster_eye = monster.spec().body_shape().eye_at(monster_foot);
-    let player_eye = PLAYER_SHAPE.eye_at(player_foot);
+    let target_eye = target.shape.eye_at(target_foot);
 
-    let player_tile = Tile3D::from_vec2(player.position, player.floor);
-    let light_scale = 0.42 + 0.58 * world.light_level(player_tile).clamp(0.0, 1.0);
-    let quiet_scale = if player_quiet_walking { 0.85 } else { 1.0 };
+    let target_tile = Tile3D::from_vec2(target_pose.position, target_pose.floor);
+    let light_scale = 0.42 + 0.58 * world.light_level(target_tile).clamp(0.0, 1.0);
+    let quiet_scale = if quiet { 0.85 } else { 1.0 };
     let max_range = monster.spec().sight_range * light_scale * quiet_scale;
 
-    let delta3 = player_eye - monster_eye;
+    let delta3 = target_eye - monster_eye;
     let dist3 = delta3.length();
     if dist3 > max_range {
         return false;
     }
 
     let in_fov =
-        if dist3 <= PROXIMITY_SENSE_RADIUS && (player_foot.z - monster_foot.z).abs() <= 0.85 {
+        if dist3 <= PROXIMITY_SENSE_RADIUS && (target_foot.z - monster_foot.z).abs() <= 0.85 {
             true
         } else {
             let horiz_len = delta3.xy().length();
@@ -972,18 +1009,12 @@ pub(crate) fn can_see_player_3d(
         return false;
     }
 
-    let clear_3d = match Ray3::from_points(monster_eye, player_eye) {
-        None => true,
-        Some((ray, d)) => world
-            .raycast_filtered(ray, (d - 0.04).max(0.0), QueryFilter::LINE_OF_SIGHT)
-            .is_none(),
-    };
-    if clear_3d {
+    if line_of_sight(world, monster_eye, target_eye) {
         return true;
     }
 
-    if monster.floor != player.floor && dist3 <= max_range * 0.75 {
-        return can_see_via_stair_glimpse(world, monster, monster_eye, player, player_eye);
+    if monster.floor != target_pose.floor && dist3 <= max_range * 0.75 {
+        return can_see_via_stair_glimpse(world, monster, monster_eye, target_pose, target_eye);
     }
 
     false
@@ -1054,6 +1085,12 @@ fn can_see_via_stair_glimpse(
 }
 
 /// Zero-allocation generation-stamped 3D A* pathfinder (reuses buffers across calls).
+#[derive(Clone, Copy)]
+enum NavigationProfile {
+    Infected { vault_windows: bool },
+    OpenPassages,
+}
+
 pub struct Pathfinder {
     min: Position,
     width: usize,
@@ -1174,6 +1211,41 @@ impl Pathfinder {
         can_vault_f0: bool,
         out_path: &mut Vec<Tile3D>,
     ) -> bool {
+        self.find_path_for(
+            world,
+            start,
+            goal,
+            NavigationProfile::Infected {
+                vault_windows: can_vault_f0,
+            },
+            out_path,
+        )
+    }
+
+    pub(super) fn find_open_path(
+        &mut self,
+        world: &dyn CombatWorld,
+        start: Tile3D,
+        goal: Tile3D,
+        out_path: &mut Vec<Tile3D>,
+    ) -> bool {
+        self.find_path_for(
+            world,
+            start,
+            goal,
+            NavigationProfile::OpenPassages,
+            out_path,
+        )
+    }
+
+    fn find_path_for(
+        &mut self,
+        world: &dyn CombatWorld,
+        start: Tile3D,
+        goal: Tile3D,
+        profile: NavigationProfile,
+        out_path: &mut Vec<Tile3D>,
+    ) -> bool {
         out_path.clear();
         if start == goal {
             return false;
@@ -1273,7 +1345,12 @@ impl Pathfinder {
                     }
                     TileObstruction::BrokenWindow => {
                         if diagonal
-                            || !can_vault_f0
+                            || !matches!(
+                                profile,
+                                NavigationProfile::Infected {
+                                    vault_windows: true
+                                }
+                            )
                             || next_tile.floor != 0
                             || !world.is_walkable(next_tile, true)
                         {
@@ -1282,7 +1359,10 @@ impl Pathfinder {
                         COST_BROKEN_WINDOW
                     }
                     TileObstruction::DoorClosed => {
-                        if diagonal || !world.has_floor(next_tile) {
+                        if diagonal
+                            || !matches!(profile, NavigationProfile::Infected { .. })
+                            || !world.has_floor(next_tile)
+                        {
                             continue;
                         }
                         COST_CLOSED_DOOR
@@ -1422,6 +1502,7 @@ impl AiSystem {
             tick,
             events,
             noises,
+            None,
         );
     }
 
@@ -1443,6 +1524,7 @@ impl AiSystem {
         tick: u64,
         events: &mut Vec<ActionEvent>,
         noises: &mut Vec<NoiseEvent>,
+        mut robot: Option<&mut Robot>,
     ) {
         let noise_start_len = noises.len();
         let player_foot = player_body.position;
@@ -1477,7 +1559,7 @@ impl AiSystem {
         compute_separation(monsters, &mut sep_vectors);
 
         let mut pending_bloater_bursts: Vec<usize> = Vec::new();
-        let player_tile = Tile3D::from_vec2(player.position, player.floor);
+        let player_target = CombatTarget::player(player, player_foot, player_radius);
 
         // Pass 1: timers, swelling fuses, knockback, staggered 15 Hz vision, attacks.
         for i in 0..monsters.len() {
@@ -1526,51 +1608,60 @@ impl AiSystem {
                 step_monster_kinematic(world, &mut monsters[i], Vec2::ZERO);
             }
 
-            // Staggered 15 Hz vision check `(tick + id) % 4 == 0`.
-            if (tick + monsters[i].id.0 as u64).is_multiple_of(4) {
-                let sees = can_see_player_3d(
-                    world,
-                    &monsters[i],
-                    player,
-                    player_foot,
-                    player_quiet_walking,
-                );
-                monsters[i].has_los = sees;
-                if sees {
-                    match monsters[i].state {
-                        AwarenessState::Wander { .. } | AwarenessState::Investigate { .. } => {
-                            monsters[i].state = AwarenessState::Alert {
-                                last_seen: player_tile,
-                                lose_sight_ticks: 0,
-                            };
-                            monsters[i].invalidate_path();
-                            events.push(ActionEvent::MonsterAlerted {
-                                id: monsters[i].id,
-                                kind: monsters[i].kind,
-                                at: monsters[i].body.position,
-                                floor: monsters[i].floor,
-                                by_sight: true,
-                            });
-                        }
-                        AwarenessState::Alert {
-                            ref mut last_seen,
-                            ref mut lose_sight_ticks,
-                        } => {
-                            *last_seen = player_tile;
-                            *lose_sight_ticks = 0;
-                        }
-                        AwarenessState::Attack { .. } | AwarenessState::DyingSwell { .. } => {}
+            let robot_target = robot.as_deref().and_then(CombatTarget::robot);
+            let is_attacking = matches!(monsters[i].state, AwarenessState::Attack { .. });
+            if perception_due(tick, monsters[i].id.0) {
+                let monster = &mut monsters[i];
+                let visible = [Some(player_target), robot_target]
+                    .into_iter()
+                    .flatten()
+                    .filter(|target| {
+                        (!is_attacking || target.id == monster.target)
+                            && Faction::Infected.hostile_to(target.id.faction())
+                            && can_see_target(
+                                world,
+                                monster,
+                                *target,
+                                target.id == ActorId::Player && player_quiet_walking,
+                            )
+                    })
+                    .min_by(|a, b| {
+                        monster
+                            .body
+                            .position
+                            .distance(a.foot)
+                            .total_cmp(&monster.body.position.distance(b.foot))
+                    });
+                monster.has_los = visible.is_some();
+                if let Some(target) = visible.filter(|_| !is_attacking) {
+                    let last_seen = Tile3D::from_vec2(target.pose.position, target.pose.floor);
+                    let newly_alert = !matches!(monster.state, AwarenessState::Alert { .. });
+                    if newly_alert || monster.target != target.id {
+                        monster.invalidate_path();
+                    }
+                    monster.target = target.id;
+                    monster.state = AwarenessState::Alert {
+                        last_seen,
+                        lose_sight_ticks: 0,
+                    };
+                    if newly_alert {
+                        events.push(ActionEvent::MonsterAlerted {
+                            id: monster.id,
+                            kind: monster.kind,
+                            at: monster.body.position,
+                            floor: monster.floor,
+                            by_sight: true,
+                        });
                     }
                 }
-            } else if monsters[i].has_los {
-                if let AwarenessState::Alert {
-                    ref mut last_seen,
-                    ref mut lose_sight_ticks,
-                } = monsters[i].state
-                {
-                    *last_seen = player_tile;
-                    *lose_sight_ticks = 0;
-                }
+            }
+            let target = if monsters[i].target == ActorId::Player {
+                Some(player_target)
+            } else {
+                robot_target
+            };
+            if target.is_none() {
+                monsters[i].has_los = false;
             }
 
             // Hitstun pauses voluntary action/movement.
@@ -1581,19 +1672,29 @@ impl AiSystem {
 
             // Active attack state machine (Windup -> Strike/Bolt -> Recovery -> Alert).
             if matches!(monsters[i].state, AwarenessState::Attack { .. }) {
-                step_monster_attack(
-                    world,
-                    &mut monsters[i],
-                    player,
-                    player_foot,
-                    player_health,
-                    player_iframes,
-                    player_knockback,
-                    projectiles,
-                    next_proj_id,
-                    events,
-                    noises,
-                );
+                if let Some(target) = target {
+                    step_monster_attack(
+                        world,
+                        &mut monsters[i],
+                        target,
+                        player_health,
+                        player_iframes,
+                        player_knockback,
+                        robot.as_deref_mut(),
+                        projectiles,
+                        next_proj_id,
+                        events,
+                        noises,
+                    );
+                } else {
+                    let monster = &mut monsters[i];
+                    monster.state = AwarenessState::Investigate {
+                        target: Tile3D::from_vec2(monster.pos, monster.floor),
+                        priority: 2,
+                        linger_ticks: 60,
+                    };
+                    monster.invalidate_path();
+                }
                 continue;
             }
 
@@ -1621,14 +1722,9 @@ impl AiSystem {
                 }
 
                 // Check whether to initiate an attack.
-                if try_start_attack(
-                    world,
-                    &mut monsters[i],
-                    player,
-                    player_foot,
-                    player_radius,
-                    events,
-                ) {
+                if let Some(target) = target
+                    && try_start_attack(world, &mut monsters[i], target, events)
+                {
                     continue;
                 }
             }
@@ -1638,8 +1734,8 @@ impl AiSystem {
             self.step_monster_movement(
                 world,
                 &mut monsters[i],
-                player,
-                player_foot,
+                target.unwrap_or(player_target).pose,
+                target.unwrap_or(player_target).foot,
                 sep,
                 seed,
                 tick,
@@ -1663,6 +1759,7 @@ impl AiSystem {
                 events,
                 noises,
                 false,
+                robot.as_deref_mut(),
             );
         }
 
@@ -1868,23 +1965,11 @@ impl AiSystem {
                 .find(|(paired, _)| *paired == next_wp)
             {
                 if monster.stair_cooldown == 0 {
-                    let exit_dir = pick_stair_exit_dir(world, paired, landing_dir);
                     monster.floor = paired.floor;
-                    let nudged = paired.center()
-                        + Vec2::new(exit_dir.0 as f32 * 0.72, exit_dir.1 as f32 * 0.72);
-                    let exit_tile = Tile3D::new(
-                        paired.x + exit_dir.0 as i32,
-                        paired.y + exit_dir.1 as i32,
-                        paired.floor,
-                    );
                     let can_vault = spec.can_vault_f0 && monster.floor == 0;
-                    monster.pos = if world.is_walkable(exit_tile, can_vault) {
-                        nudged
-                    } else {
-                        paired.center()
-                    };
-                    let (z, sup, _) = resolve_actor_support(world, monster.pos, monster.floor);
-                    monster.body = BodyState::from_pose_2d(monster.pos, monster.facing, z, sup);
+                    monster.body =
+                        actor_stair_landing(world, paired, landing_dir, monster.facing, can_vault);
+                    monster.pos = monster.body.position.xy();
                     monster.body_synced = true;
                     monster.stair_cooldown = STAIR_COOLDOWN_TICKS;
                     monster.path.pop();
@@ -1971,6 +2056,28 @@ impl AiSystem {
     }
 }
 
+pub(super) fn actor_stair_landing(
+    world: &dyn CombatWorld,
+    paired: Tile3D,
+    landing_dir: (i8, i8),
+    facing: Vec2,
+    can_vault: bool,
+) -> BodyState {
+    let exit_dir = pick_stair_exit_dir(world, paired, landing_dir);
+    let exit_tile = Tile3D::new(
+        paired.x + i32::from(exit_dir.0),
+        paired.y + i32::from(exit_dir.1),
+        paired.floor,
+    );
+    let position = if world.is_walkable(exit_tile, can_vault) {
+        paired.center() + Vec2::new(f32::from(exit_dir.0), f32::from(exit_dir.1)) * 0.72
+    } else {
+        paired.center()
+    };
+    let (z, support, _) = resolve_actor_support(world, position, paired.floor);
+    BodyState::from_pose_2d(position, facing, z, support)
+}
+
 fn pick_stair_exit_dir(world: &dyn CombatWorld, paired: Tile3D, landing_dir: (i8, i8)) -> (i8, i8) {
     let (pz, _, _) = resolve_tile_support(world, paired);
     let origin = paired.center().extend(pz + 0.30);
@@ -2010,21 +2117,13 @@ fn pick_stair_exit_dir(world: &dyn CombatWorld, paired: Tile3D, landing_dir: (i8
 fn step_monster_kinematic(world: &dyn CombatWorld, monster: &mut Monster, vel_xy: Vec2) {
     monster.ensure_body_synced(world);
     let spec = monster.spec();
-    let params = MoveParams {
-        can_vault_broken_windows: spec.can_vault_f0 && monster.floor == 0,
-        avoid_water: true,
-        doorway_assist: true,
-        ..MoveParams::default()
-    };
-    let res = move_kinematic_with_horizontal_vel(
+    monster.body = step_ground_actor(
         world,
-        spec.body_shape(),
         monster.body,
+        spec.body_shape(),
         vel_xy,
-        DT,
-        &params,
+        spec.can_vault_f0 && monster.floor == 0,
     );
-    monster.body = res.state;
     monster.pos = monster.body.position.xy();
     if monster.facing.length_squared() > 1e-6 {
         monster.body.heading = monster.facing.y.atan2(monster.facing.x);
@@ -2032,21 +2131,47 @@ fn step_monster_kinematic(world: &dyn CombatWorld, monster: &mut Monster, vel_xy
     monster.floor = semantic_floor_for_body(world, monster.body, monster.floor);
 }
 
+pub(crate) fn step_actor_kinematic(
+    world: &dyn CombatWorld,
+    body: BodyState,
+    _floor: Floor,
+    shape: BodyShape,
+    vel_xy: Vec2,
+) -> BodyState {
+    step_ground_actor(world, body, shape, vel_xy, false)
+}
+
+fn step_ground_actor(
+    world: &dyn CombatWorld,
+    body: BodyState,
+    shape: BodyShape,
+    vel_xy: Vec2,
+    vault_windows: bool,
+) -> BodyState {
+    let params = MoveParams {
+        can_vault_broken_windows: vault_windows,
+        avoid_water: true,
+        doorway_assist: true,
+        ..MoveParams::default()
+    };
+    move_kinematic_with_horizontal_vel(world, shape, body, vel_xy, DT, &params).state
+}
+
 fn try_start_attack(
     world: &dyn CombatWorld,
     monster: &mut Monster,
-    player: Pose,
-    player_foot: Vec3,
-    player_radius: f32,
+    target: CombatTarget,
     events: &mut Vec<ActionEvent>,
 ) -> bool {
     let spec = monster.spec();
+    let target_pose = target.pose;
+    let target_foot = target.foot;
     let monster_foot = monster.body.position;
 
     if monster.kind == MonsterKind::Shooter {
         let shooter_muzzle3 = monster.muzzle_pos();
-        let player_chest3 = player_foot.with_z(player_foot.z + WEAPON_MUZZLE_HEIGHT);
-        let delta3 = player_chest3 - shooter_muzzle3;
+        let target_chest = target.chest();
+        let delta3 = target_chest - shooter_muzzle3;
         let dist3 = delta3.length();
         if monster.ranged_cooldown > 0 || !monster.has_los || dist3 > spec.attack_range {
             return false;
@@ -2062,7 +2187,7 @@ fn try_start_attack(
             phase: AttackPhase::Windup,
             aim_dir,
             aim_dir3,
-            target_floor: player.floor,
+            target_floor: target_pose.floor,
             ticks_left: spec.windup_ticks,
             total_ticks: spec.windup_ticks,
         };
@@ -2079,16 +2204,16 @@ fn try_start_attack(
     }
 
     // Melee monsters require vertical band overlap, attack range, and unobstructed 3D chest LOS.
-    if (monster_foot.z - player_foot.z).abs() > 0.78 {
+    if (monster_foot.z - target_foot.z).abs() > 0.78 {
         return false;
     }
-    let dist_xy = monster.pos.distance(player.position);
-    if dist_xy > spec.attack_range + player_radius * 0.25 {
+    let dist_xy = monster.pos.distance(target_pose.position);
+    if dist_xy > spec.attack_range + target.shape.radius * 0.25 {
         return false;
     }
     let m_chest = monster_foot.with_z(monster_foot.z + WEAPON_MUZZLE_HEIGHT);
-    let p_chest = player_foot.with_z(player_foot.z + WEAPON_MUZZLE_HEIGHT);
-    if let Some((ray, d)) = Ray3::from_points(m_chest, p_chest)
+    let target_chest = target.chest();
+    if let Some((ray, d)) = Ray3::from_points(m_chest, target_chest)
         && world
             .raycast_filtered(ray, (d - 0.05).max(0.0), QueryFilter::LINE_OF_SIGHT)
             .is_some()
@@ -2097,11 +2222,11 @@ fn try_start_attack(
     }
 
     let aim_dir = if dist_xy > 0.001 {
-        (player.position - monster.pos) * (1.0 / dist_xy)
+        (target_pose.position - monster.pos) * (1.0 / dist_xy)
     } else {
         monster.facing
     };
-    let aim_dir3 = (p_chest - m_chest).normalized();
+    let aim_dir3 = (target_chest - m_chest).normalized();
     let aim_dir3 = if aim_dir3 == Vec3::ZERO {
         aim_dir.extend(0.0)
     } else {
@@ -2113,7 +2238,7 @@ fn try_start_attack(
         phase: AttackPhase::Windup,
         aim_dir,
         aim_dir3,
-        target_floor: player.floor,
+        target_floor: target_pose.floor,
         ticks_left: spec.windup_ticks,
         total_ticks: spec.windup_ticks,
     };
@@ -2133,17 +2258,19 @@ fn try_start_attack(
 fn step_monster_attack(
     world: &mut dyn CombatWorld,
     monster: &mut Monster,
-    player: Pose,
-    player_foot: Vec3,
+    target: CombatTarget,
     player_health: &mut u8,
     player_iframes: &mut u8,
     player_knockback: &mut Vec2,
+    robot: Option<&mut Robot>,
     projectiles: &mut Vec<Projectile>,
     next_proj_id: &mut u32,
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
 ) {
     let spec = monster.spec();
+    let target_pose = target.pose;
+    let target_foot = target.foot;
     let AwarenessState::Attack {
         phase,
         mut aim_dir,
@@ -2160,29 +2287,29 @@ fn step_monster_attack(
 
     match phase {
         AttackPhase::Windup => {
-            // Shooter tracks player for first 22 ticks (`ticks_left > 11`), then locks aim for final 11 ticks!
+            // Shooter tracks its target for the first 22 ticks (`ticks_left > 11`), then locks aim for final 11 ticks!
             if monster.kind == MonsterKind::Shooter && ticks_left > SHOOTER_WINDUP_LOCK_TICKS {
-                if can_see_player_3d(world, monster, player, player_foot, false) {
+                if can_see_target(world, monster, target, false) {
                     let shooter_muzzle3 = monster.muzzle_pos();
-                    let player_chest3 = player_foot.with_z(player_foot.z + WEAPON_MUZZLE_HEIGHT);
-                    let new_dir3 = (player_chest3 - shooter_muzzle3).normalized();
+                    let target_chest = target.chest();
+                    let new_dir3 = (target_chest - shooter_muzzle3).normalized();
                     let new_dir2 = new_dir3.xy().normalized();
                     if new_dir2.length_squared() > 0.01 {
                         aim_dir = new_dir2;
                         aim_dir3 = new_dir3;
-                        target_floor = player.floor;
+                        target_floor = target_pose.floor;
                         monster.facing = aim_dir;
                         monster.body.heading = aim_dir.y.atan2(aim_dir.x);
                     }
                 }
             } else if monster.kind != MonsterKind::Shooter
                 && ticks_left > total_ticks / 2
-                && (monster_foot.z - player_foot.z).abs() <= 0.78
+                && (monster_foot.z - target_foot.z).abs() <= 0.78
             {
-                let to_player = (player.position - monster.pos).normalized();
-                if to_player.length_squared() > 0.01 {
-                    aim_dir = to_player;
-                    aim_dir3 = to_player.extend(0.0);
+                let to_target = (target_pose.position - monster.pos).normalized();
+                if to_target.length_squared() > 0.01 {
+                    aim_dir = to_target;
+                    aim_dir3 = to_target.extend(0.0);
                     monster.facing = aim_dir;
                     monster.body.heading = aim_dir.y.atan2(aim_dir.x);
                 }
@@ -2214,7 +2341,7 @@ fn step_monster_attack(
                     projectiles.push(Projectile {
                         id,
                         kind: ProjectileKind::ShooterBolt,
-                        owner_is_player: false,
+                        owner: ActorId::Infected(monster.id),
                         position: shooter_muzzle3,
                         velocity,
                         floor: bolt_floor,
@@ -2239,69 +2366,40 @@ fn step_monster_attack(
                     });
                     monster.ranged_cooldown = SHOOTER_RANGED_COOLDOWN;
                 }
-                MonsterKind::Bloater => {
-                    let dist = monster.pos.distance(player.position);
-                    let m_chest = monster_foot.with_z(monster_foot.z + WEAPON_MUZZLE_HEIGHT);
-                    let p_chest = player_foot.with_z(player_foot.z + WEAPON_MUZZLE_HEIGHT);
-                    let blocked = Ray3::from_points(m_chest, p_chest).is_some_and(|(ray, d)| {
-                        world
-                            .raycast_filtered(ray, (d - 0.05).max(0.0), QueryFilter::LINE_OF_SIGHT)
-                            .is_some()
-                    });
-                    if (monster_foot.z - player_foot.z).abs() <= 0.78
-                        && dist <= BLOATER_SLAM_RANGE
-                        && !blocked
-                    {
-                        let kb_dir = if dist > 0.001 {
-                            (player.position - monster.pos) * (1.0 / dist)
-                        } else {
-                            aim_dir
-                        };
-                        *player_knockback += kb_dir * spec.attack_knockback;
-                        if *player_iframes == 0 {
-                            *player_health = player_health.saturating_sub(spec.attack_damage);
-                            *player_iframes = PLAYER_HURT_IFRAMES;
-                            events.push(ActionEvent::PlayerHurt {
-                                at: player_foot,
-                                floor: player.floor,
-                                damage: spec.attack_damage,
-                                remaining_hp: *player_health,
-                                from: monster_foot,
-                            });
-                        }
-                    }
-                }
-                MonsterKind::Shambler | MonsterKind::Brisk => {
-                    let dist = monster.pos.distance(player.position);
-                    let to_player = if dist > 0.001 {
-                        (player.position - monster.pos) * (1.0 / dist)
+                MonsterKind::Bloater | MonsterKind::Shambler | MonsterKind::Brisk => {
+                    let radial = monster.kind == MonsterKind::Bloater;
+                    let delta = target_pose.position - monster.pos;
+                    let distance = delta.length();
+                    let direction = if distance > 0.001 {
+                        delta * (1.0 / distance)
                     } else {
                         aim_dir
                     };
-                    let m_chest = monster_foot.with_z(monster_foot.z + WEAPON_MUZZLE_HEIGHT);
-                    let p_chest = player_foot.with_z(player_foot.z + WEAPON_MUZZLE_HEIGHT);
-                    let blocked = Ray3::from_points(m_chest, p_chest).is_some_and(|(ray, d)| {
-                        world
-                            .raycast_filtered(ray, (d - 0.05).max(0.0), QueryFilter::LINE_OF_SIGHT)
-                            .is_some()
-                    });
-                    if (monster_foot.z - player_foot.z).abs() <= 0.78
-                        && dist <= spec.attack_range + 0.18
-                        && (dist <= 0.55 || to_player.dot(aim_dir) >= 0.0)
-                        && !blocked
+                    let range = if radial {
+                        BLOATER_SLAM_RANGE
+                    } else {
+                        spec.attack_range + 0.18
+                    };
+                    let chest = monster_foot + Vec3::Z * WEAPON_MUZZLE_HEIGHT;
+                    if (monster_foot.z - target_foot.z).abs() <= 0.78
+                        && distance <= range
+                        && (radial || distance <= 0.55 || direction.dot(aim_dir) >= 0.0)
+                        && line_of_sight(world, chest, target.chest())
                     {
-                        *player_knockback += to_player * spec.attack_knockback;
-                        if *player_iframes == 0 {
-                            *player_health = player_health.saturating_sub(spec.attack_damage);
-                            *player_iframes = PLAYER_HURT_IFRAMES;
-                            events.push(ActionEvent::PlayerHurt {
-                                at: player_foot,
-                                floor: player.floor,
-                                damage: spec.attack_damage,
-                                remaining_hp: *player_health,
-                                from: monster_foot,
-                            });
+                        SurvivorDamage {
+                            health: player_health,
+                            iframes: player_iframes,
+                            knockback: player_knockback,
+                            robot,
                         }
+                        .hurt(
+                            target,
+                            monster_foot,
+                            spec.attack_damage,
+                            direction * spec.attack_knockback,
+                            true,
+                            events,
+                        );
                     }
                 }
             }
@@ -2327,7 +2425,7 @@ fn step_monster_attack(
                 };
             } else {
                 monster.state = AwarenessState::Alert {
-                    last_seen: Tile3D::from_vec2(player.position, player.floor),
+                    last_seen: Tile3D::from_vec2(target_pose.position, target_pose.floor),
                     lose_sight_ticks: 0,
                 };
             }
@@ -2931,6 +3029,177 @@ mod tests {
             _ttl_ticks: u8,
         ) {
         }
+    }
+
+    #[test]
+    fn scout_reports_a_closed_route_then_crosses_after_the_door_opens() {
+        let mut world = TestWorld::new(9, 3, 1);
+        for x in 0..9 {
+            for y in [0, 2] {
+                world.set_tile(
+                    Tile3D::new(x, y, 0),
+                    TileObstruction::Wall(Material::BrickMasonry),
+                    30,
+                );
+            }
+        }
+        let door = Tile3D::new(3, 1, 0);
+        world.set_tile(door, TileObstruction::DoorClosed, 30);
+        let pose = Pose {
+            position: Vec2::new(2.0, 1.0),
+            facing: Vec2::new(1.0, 0.0),
+            floor: 0,
+        };
+        let owner = Pose {
+            position: Vec2::new(0.0, 1.0),
+            ..pose
+        };
+        let body = |pose: Pose| {
+            BodyState::from_pose_2d(pose.position, pose.facing, 0.0, SupportId::Terrain)
+        };
+        let mut robot = Robot::new(pose, body(pose));
+        let mut pathfinder = Pathfinder::new();
+        robot.command(super::super::RobotCommand::Scout(Tile3D::new(7, 1, 0)));
+        for tick in 0..30 {
+            robot.step(
+                &world,
+                &mut pathfinder,
+                owner,
+                body(owner),
+                &[],
+                &[],
+                42,
+                tick,
+            );
+        }
+        assert!(robot.view().scout_blocked);
+        assert_eq!(
+            robot.view().behavior,
+            super::super::RobotBehavior::ScoutBlocked
+        );
+        assert_eq!(robot.view().pose, pose);
+        world.clear_tile(door);
+        for tick in 30..240 {
+            robot.step(
+                &world,
+                &mut pathfinder,
+                owner,
+                body(owner),
+                &[],
+                &[],
+                42,
+                tick,
+            );
+        }
+        assert!(robot.view().scout_complete);
+        assert!(!robot.view().scout_blocked);
+        assert!(robot.view().pose.position.x > door.x as f32);
+    }
+
+    #[test]
+    fn robot_follows_a_brisk_player_without_warping() {
+        let world = TestWorld::new(64, 16, 1);
+        let facing = Vec2::new(1.0, 0.0);
+        let mut player = Pose {
+            position: Vec2::new(6.0, 8.0),
+            facing,
+            floor: 0,
+        };
+        let start = Pose {
+            position: Vec2::new(3.0, 8.0),
+            ..player
+        };
+        let make_body = |pose: Pose| {
+            BodyState::from_pose_2d(pose.position, pose.facing, 0.0, SupportId::Terrain)
+        };
+        let mut robot = Robot::new(start, make_body(start));
+        let mut pathfinder = Pathfinder::new();
+        let mut saw_follow = false;
+        for tick in 0..360 {
+            let velocity = facing * super::super::PLAYER_MAX_SPEED;
+            player.position += velocity * DT;
+            let mut player_body = make_body(player);
+            player_body.velocity = velocity.extend(0.0);
+            let last_pos = robot.view().pose.position;
+            robot.step(
+                &world,
+                &mut pathfinder,
+                player,
+                player_body,
+                &[],
+                &[],
+                42,
+                tick,
+            );
+            let view = robot.view();
+            saw_follow |= view.behavior == super::super::RobotBehavior::Follow;
+            assert!(view.pose.position.distance(last_pos) < 0.14);
+            assert!(view.pose.position.distance(player.position) < 9.0);
+        }
+        assert!(saw_follow);
+    }
+
+    #[test]
+    fn infected_commits_its_melee_attack_to_the_visible_robot() {
+        let mut world = TestWorld::new(24, 24, 1);
+        let mut ai = AiSystem::new();
+        let mut infected = Monster::new_in_world(
+            MonsterId(4),
+            MonsterKind::Shambler,
+            0,
+            Tile3D::new(10, 10, 0),
+            &world,
+        );
+        infected.facing = Vec2::new(1.0, 0.0);
+        let mut player = Pose {
+            position: Vec2::new(12.0, 10.0),
+            facing: Vec2::new(-1.0, 0.0),
+            floor: 0,
+        };
+        let robot_pose = Pose {
+            position: Vec2::new(10.6, 10.0),
+            ..player
+        };
+        let make_body = |pose: Pose| {
+            BodyState::from_pose_2d(pose.position, pose.facing, 0.0, SupportId::Terrain)
+        };
+        let mut robot = Robot::new(robot_pose, make_body(robot_pose));
+        let robot_health = robot.view().health;
+        let mut health = 10;
+        let mut iframes = 0;
+        let mut knockback = Vec2::ZERO;
+        let mut projectiles = Vec::new();
+        let mut next_projectile = 1;
+        let mut events = Vec::new();
+        let mut noises = Vec::new();
+
+        for tick in 0..=infected.spec().windup_ticks as u64 {
+            ai.step_monsters_3d(
+                &mut world,
+                std::slice::from_mut(&mut infected),
+                player,
+                make_body(player),
+                PLAYER_SHAPE.radius,
+                false,
+                &mut health,
+                &mut iframes,
+                &mut knockback,
+                &mut projectiles,
+                &mut next_projectile,
+                42,
+                tick,
+                &mut events,
+                &mut noises,
+                Some(&mut robot),
+            );
+            if tick == 0 {
+                assert_eq!(infected.target, ActorId::Robot);
+                assert!(matches!(infected.state, AwarenessState::Attack { .. }));
+                player.position = Vec2::new(10.4, 10.0);
+            }
+        }
+        assert!(robot.view().health < robot_health);
+        assert_eq!(health, 10);
     }
 
     #[test]

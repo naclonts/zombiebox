@@ -9,6 +9,8 @@ final class NativeGame {
 
     private NativeGame() {}
 
+    static native boolean robotCommand(long handle, int command);
+    static native int robotStatus(long handle);
     static native byte[] countySurvey(long seed);
 
     static native long createV2(long seed);
@@ -16,6 +18,7 @@ final class NativeGame {
     static native void destroyV2(long handle);
     static native void resetClockV2(long handle);
     static native boolean locationV2(long handle, int[] outLoc);
+    static native boolean deployV2(long handle, int x, int y, int floor, int[] outResolved);
     static native boolean teleportV2(long handle, int x, int y, int floor, int[] outResolved);
     static native boolean attachSurface(long handle, Surface surface, int width, int height);
     static native void detachSurface(long handle);

@@ -276,6 +276,15 @@ bool zb_action_v2_location(const ZbAction *run, ZbActionLocation *out);
 bool zb_action_v2_teleport(ZbAction *run, int32_t x, int32_t y, uint8_t floor,
                            ZbActionLocation *out_resolved);
 
+/* Initial deployment relocates the companion along with the survivor. */
+bool zb_action_v2_deploy(ZbAction *run, int32_t x, int32_t y, uint8_t floor,
+                         ZbActionLocation *out_resolved);
+
+/* Robot commands: defensive, offensive, stay, scout, recall, repair (0–5).
+ * Status bytes: health, mode, behavior, flags. Exclusive run access required. */
+bool zb_action_robot_command(ZbAction *run, uint32_t command);
+bool zb_action_robot_status(const ZbAction *run, uint8_t out[4]);
+
 #ifdef __cplusplus
 }
 #endif

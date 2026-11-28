@@ -1167,3 +1167,8 @@ body.action-body {
 .is-reading .modal-footer { display:none; }
 .is-reading .action-modal h1 { font-size:clamp(22px, 3vw, 28px); }
 .is-reading .modal-copy { font-size:16px; line-height:1.6; margin:16px auto 20px; }
+
+.robot-panel { position: absolute; top: 58px; left: 50%; transform: translateX(-50%); z-index: 4; text-align: center; }
+.robot-status, .robot-commands button { color: #f0e6cb; background: #252822; border: 1px solid #a89668; padding: 6px 8px; font: bold 10px monospace; cursor: pointer; }
+.robot-commands { display: flex; flex-wrap: wrap; justify-content: center; max-width: 360px; }
+.robot-commands[hidden] { display: none; }

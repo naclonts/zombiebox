@@ -87,6 +87,8 @@ internal class ZombieboxSurfaceManager : SimpleViewManager<ZombieboxSurfaceView>
         view.mountedIsometric = mountedIsometric
     }
 
+    override fun robotCommand(view: ZombieboxSurfaceView, command: Int) = view.robotCommand(command)
+
     override fun openCounty(view: ZombieboxSurfaceView) = view.openCounty()
 
     override fun requestInteract(view: ZombieboxSurfaceView) = view.requestInteract()

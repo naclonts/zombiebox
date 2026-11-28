@@ -14,7 +14,7 @@ use std::{
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome,
     Command, Direction, Event, FloorTransition, Game, Ground, Material, MotorcycleInput, Position,
-    ProjectileKind, RideInput, Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
+    ProjectileKind, RideInput, RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
 };
 use zombiebox_render3d::{CameraFrame, CameraMode, GpuContext, Presentation};
 
@@ -169,7 +169,7 @@ impl ActionSession {
         self.advance_clock(frame_time_ns);
 
         self.pending_fire_pulse |= (action_flags & ZB_INPUT_FIRE_PULSE) != 0;
-        let request_mode_matches = self.frame_version != 3
+        let request_mode_matches = self.frame_version < 3
             || control_kind
                 == u8::from(self.game.control_mode() == zombiebox_core::ControlMode::Motorcycle);
         self.pending_interact |= (action_flags & ZB_INPUT_INTERACT) != 0 && request_mode_matches;
@@ -204,7 +204,7 @@ impl ActionSession {
                 quiet_walk: false,
                 ride: ride.map(RideInput::Motorcycle),
             };
-            if self.frame_version == 3 {
+            if self.frame_version >= 3 {
                 self.game.step(input);
             } else {
                 self.game.step_without_vehicle_interactions(input);
@@ -731,7 +731,7 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
         && let (Some(tx), Some(ty)) = (x, y)
     {
         let target = Tile3D::new(tx, ty, floor);
-        let Some(resolved) = game.teleport(target) else {
+        let Some(resolved) = game.deploy(target) else {
             return response_conn(
                 422,
                 "application/json",
@@ -844,7 +844,7 @@ fn handle_action_teleport(
 
     let world = state.county_world(seed);
     let mut fresh = ActionGame::county_with_world(world);
-    let Some(dest) = fresh.teleport(target) else {
+    let Some(dest) = fresh.deploy(target) else {
         return response_conn(
             422,
             "application/json",
@@ -901,17 +901,30 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
     let mut brake = 0.0f32;
     let mut lean = 0.0f32;
     let mut mounted_isometric = false;
+    let mut robot_command: Option<u8> = None;
 
     for (k, v) in fields {
         match k {
             "frame_version" => match v {
                 "2" => frame_version = 2,
                 "3" => frame_version = 3,
+                "4" => frame_version = 4,
                 _ => {
                     return response_conn(
                         400,
                         "text/plain",
                         b"invalid frame_version\n",
+                        keep_alive,
+                    );
+                }
+            },
+            "robot_command" => match v.parse::<u8>() {
+                Ok(command) if command <= 5 => robot_command = Some(command),
+                _ => {
+                    return response_conn(
+                        400,
+                        "text/plain",
+                        b"invalid robot command\n",
                         keep_alive,
                     );
                 }
@@ -1056,6 +1069,19 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
         .get_mut(&id)
         .expect("run checked above");
     session.frame_version = frame_version;
+    if advance == 1 && frame_version == 4 {
+        if let Some(command) = robot_command {
+            match command {
+                0 => session.game.command_robot(RobotCommand::Defensive),
+                1 => session.game.command_robot(RobotCommand::Offensive),
+                2 => session.game.command_robot(RobotCommand::Stay),
+                3 => session.game.command_robot_scout(),
+                4 => session.game.command_robot(RobotCommand::Recall),
+                5 => session.game.command_robot(RobotCommand::Repair),
+                _ => false,
+            };
+        }
+    }
     session.ensure_renderer(&gpu_context, u32::from(w), u32::from(h));
     let mounted_id = session.game.mounted_vehicle();
     let mounted_view = mounted_id.and_then(|id| {
@@ -1114,7 +1140,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 }
             }
         };
-        let ride = (frame_version == 3 && control_kind == 1).then_some(MotorcycleInput {
+        let ride = (frame_version >= 3 && control_kind == 1).then_some(MotorcycleInput {
             steer,
             throttle,
             brake,
@@ -1154,7 +1180,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 3 {
+    let payload = if session.frame_version == 4 {
+        encode_zbf4_frame(&session.game, w, h, audio_events, &pixels)
+    } else if session.frame_version == 3 {
         encode_zbf3_frame(&session.game, w, h, audio_events, &pixels)
     } else {
         encode_zbf2_frame(&session.game, w, h, audio_events, &pixels)
@@ -1271,6 +1299,19 @@ fn encode_zbf3_frame(
     ext[0] = u8::from(game.control_mode() == zombiebox_core::ControlMode::Motorcycle);
     // Preserve the v2 header and insert the v3 extension before its RGBA pixels.
     out.splice(64..64, ext);
+    out
+}
+
+fn encode_zbf4_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio_events: u64,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf3_frame(game, w, h, audio_events, pixels);
+    out[0..4].copy_from_slice(b"ZBF4");
+    out.splice(72..72, game.robot_status());
     out
 }
 
@@ -1555,6 +1596,22 @@ fn response_conn(status: u16, mime: &str, body: &[u8], keep_alive: bool) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v4_status_extends_v3_without_changing_legacy_frames() {
+        let mut game = ActionGame::residential(42);
+        assert!(game.command_robot(RobotCommand::Offensive));
+        let pixels = [1, 2, 3, 4];
+        let v2 = encode_zbf2_frame(&game, 1, 1, 0, &pixels);
+        let v3 = encode_zbf3_frame(&game, 1, 1, 0, &pixels);
+        let v4 = encode_zbf4_frame(&game, 1, 1, 0, &pixels);
+        assert_eq!(v2.len(), 68);
+        assert_eq!(v3.len(), 76);
+        assert_eq!(&v4[..4], b"ZBF4");
+        assert_eq!(&v4[4..72], &v3[4..72]);
+        assert_eq!(&v4[72..76], &game.robot_status());
+        assert_eq!(&v4[76..], &pixels);
+    }
 
     #[test]
     fn on_foot_readable_id_is_encoded_in_v3_frame() {

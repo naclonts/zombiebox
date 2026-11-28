@@ -10,6 +10,7 @@ pub mod motorcycle_appearance;
 pub mod primitives;
 pub mod props;
 pub mod signage;
+pub mod spot;
 #[allow(clippy::excessive_precision)] // generated authored mesh tables
 pub mod survivor;
 pub mod terrain;

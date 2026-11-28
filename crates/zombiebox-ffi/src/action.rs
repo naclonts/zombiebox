@@ -2,8 +2,8 @@ use std::mem;
 
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode,
-    FloorTransition, InteractPrompt, Material, MotorcycleInput, ProjectileKind, RideInput, Tile3D,
-    Vec2, Weapon,
+    FloorTransition, InteractPrompt, Material, MotorcycleInput, ProjectileKind, RideInput,
+    RobotCommand, Tile3D, Vec2, Weapon,
 };
 
 const TICK_UNIT: u64 = 1_000_000_000;
@@ -542,6 +542,38 @@ pub unsafe extern "C" fn zb_action_v2_reset_clock(run: *mut ZbAction) {
     }
 }
 
+/// Issue a robot order. Calls require exclusive access to the run.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_robot_command(run: *mut ZbAction, command: u32) -> bool {
+    let Some(run) = (unsafe { run.as_mut() }) else {
+        return false;
+    };
+    match command {
+        0 => run.game.command_robot(RobotCommand::Defensive),
+        1 => run.game.command_robot(RobotCommand::Offensive),
+        2 => run.game.command_robot(RobotCommand::Stay),
+        3 => run.game.command_robot_scout(),
+        4 => run.game.command_robot(RobotCommand::Recall),
+        5 => run.game.command_robot(RobotCommand::Repair),
+        _ => false,
+    }
+}
+
+/// Read health, mode, behavior and flags into four bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_robot_status(run: *const ZbAction, out: *mut u8) -> bool {
+    let Some(run) = (unsafe { run.as_ref() }) else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(run.game.robot_status().as_ptr(), out, 4);
+    }
+    true
+}
+
 /// Advance a run with simulation-space stick inputs without a display surface.
 ///
 /// # Safety
@@ -650,6 +682,35 @@ pub unsafe extern "C" fn zb_action_v2_teleport(
         return false;
     };
     let Some(dest) = run.game.teleport(Tile3D::new(x, y, floor)) else {
+        return false;
+    };
+    run.reset_clock_and_latches();
+    #[cfg(target_os = "android")]
+    if let Some(gpu) = &mut run.gpu {
+        gpu.presentation.notify_teleport();
+    }
+    if !out_resolved.is_null() {
+        unsafe { out_resolved.write(run.location_for(dest)) };
+    }
+    true
+}
+
+/// # Safety
+/// A non-null run must be live and exclusively accessible for this call.
+/// If `out_resolved` is non-null, it must address aligned, writable storage
+/// for one `ZbActionLocation`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_v2_deploy(
+    run: *mut ZbAction,
+    x: i32,
+    y: i32,
+    floor: u8,
+    out_resolved: *mut ZbActionLocation,
+) -> bool {
+    let Some(run) = (unsafe { run.as_mut() }) else {
+        return false;
+    };
+    let Some(dest) = run.game.deploy(Tile3D::new(x, y, floor)) else {
         return false;
     };
     run.reset_clock_and_latches();

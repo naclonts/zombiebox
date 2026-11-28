@@ -1,7 +1,9 @@
 //! Survival tools, firearms, melee, projectiles, and medkit system.
 
 use super::PLAYER_SHAPE;
+use super::actors::{ActorId, CombatTarget, SurvivorDamage};
 use super::ai::{self, Monster};
+use super::robot::Robot;
 use super::types::{
     ActionEvent, CacheLoot, CombatWorld, DT, DamageKind, Floor, Material, MaterialCategory,
     NoiseEvent, NoiseKind, Pose, ProjectileId, ProjectileKind, ProjectileView, Tile3D,
@@ -483,7 +485,7 @@ impl Inventory {
 pub struct Projectile {
     pub id: ProjectileId,
     pub kind: ProjectileKind,
-    pub owner_is_player: bool,
+    pub owner: ActorId,
     pub position: Vec3,
     pub velocity: Vec3,
     pub floor: Floor,
@@ -793,7 +795,7 @@ pub(crate) fn try_fire_or_swing_3d(
             projectiles.push(Projectile {
                 id,
                 kind: ProjectileKind::Rocket,
-                owner_is_player: true,
+                owner: ActorId::Player,
                 position: muzzle_pos,
                 velocity: aim_dir3 * ROCKET_SPEED,
                 floor: spawn_floor,
@@ -1462,6 +1464,7 @@ pub fn step_projectiles(
         monsters,
         events,
         noises,
+        None,
     );
 }
 
@@ -1478,6 +1481,7 @@ pub(crate) fn step_projectiles_3d(
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
+    mut robot: Option<&mut Robot>,
 ) {
     for m in monsters.iter_mut() {
         if m.is_alive() {
@@ -1551,6 +1555,7 @@ pub(crate) fn step_projectiles_3d(
                             monsters,
                             events,
                             noises,
+                            robot.as_deref_mut(),
                         );
                         remove = true;
                         break;
@@ -1570,6 +1575,7 @@ pub(crate) fn step_projectiles_3d(
                             monsters,
                             events,
                             noises,
+                            robot.as_deref_mut(),
                         );
                         remove = true;
                         break;
@@ -1578,36 +1584,45 @@ pub(crate) fn step_projectiles_3d(
                     break;
                 }
                 ProjectileKind::ShooterBolt => {
-                    let mut player_hit: Option<(f32, Vec3)> = None;
-                    if !proj.owner_is_player
-                        && let Some((u, n)) = sweep_sphere_cylinder(
-                            seg_from,
-                            end_pos,
-                            proj.radius,
-                            player_body.position.xy(),
-                            player_radius,
-                            player_body.position.z,
-                            player_body.position.z + PLAYER_SHAPE.height,
-                        )
+                    let player =
+                        CombatTarget::player(player_pose, player_body.position, player_radius);
+                    let companion = robot.as_deref().and_then(CombatTarget::robot);
+                    let hit = [Some(player), companion]
+                        .into_iter()
+                        .flatten()
+                        .filter(|target| proj.owner.faction().hostile_to(target.id.faction()))
+                        .filter_map(|target| {
+                            sweep_sphere_cylinder(
+                                seg_from,
+                                end_pos,
+                                proj.radius,
+                                target.foot.xy(),
+                                target.shape.radius,
+                                target.foot.z,
+                                target.foot.z + target.shape.height,
+                            )
+                            .map(|(u, _)| (u, target))
+                        })
+                        .min_by(|(a, _), (b, _)| a.total_cmp(b));
+                    if let Some((u, target)) = hit
+                        && u <= world_u
+                        && u <= 1.0
                     {
-                        player_hit = Some((u, n));
-                    }
-
-                    let p_u = player_hit.map_or(f32::INFINITY, |(u, _)| u);
-                    if p_u <= world_u && p_u <= 1.0 {
-                        let hit_pt = seg_from.lerp(end_pos, p_u);
-                        if *player_iframes == 0 {
-                            *player_health = player_health.saturating_sub(1);
-                            *player_iframes = PLAYER_HURT_IFRAMES;
-                            *player_knockback += vel_dir.xy().normalized() * SHOOTER_BOLT_KNOCKBACK;
-                            events.push(ActionEvent::PlayerHurt {
-                                at: player_body.position,
-                                floor: player_pose.floor,
-                                damage: 1,
-                                remaining_hp: *player_health,
-                                from: hit_pt,
-                            });
+                        let impulse = vel_dir.xy().normalized() * SHOOTER_BOLT_KNOCKBACK;
+                        SurvivorDamage {
+                            health: player_health,
+                            iframes: player_iframes,
+                            knockback: player_knockback,
+                            robot: robot.as_deref_mut(),
                         }
+                        .hurt(
+                            target,
+                            seg_from.lerp(end_pos, u),
+                            1,
+                            impulse,
+                            false,
+                            events,
+                        );
                         remove = true;
                         break;
                     }
@@ -1684,6 +1699,7 @@ pub(crate) fn step_projectiles_3d(
                         monsters,
                         events,
                         noises,
+                        robot.as_deref_mut(),
                     );
                 }
                 remove = true;
@@ -1729,6 +1745,7 @@ fn detonate_rocket_3d(
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
+    mut robot: Option<&mut Robot>,
 ) {
     let spec = weapon_spec(Weapon::RocketLauncher);
     let (_, _, num_floors) = world.bounds();
@@ -1898,6 +1915,7 @@ fn detonate_rocket_3d(
             events,
             noises,
             true,
+            robot.as_deref_mut(),
         );
     }
 }
@@ -3074,7 +3092,7 @@ mod tests {
         let proj = Projectile {
             id: ProjectileId(9),
             kind: ProjectileKind::ShooterBolt,
-            owner_is_player: false,
+            owner: ActorId::Infected(MonsterId(0)),
             position: Vec3::new(5.0, 5.0, SHOOTER_MUZZLE_HEIGHT),
             velocity: Vec3::new(SHOOTER_BOLT_SPEED, 0.0, 0.0),
             floor: 0,

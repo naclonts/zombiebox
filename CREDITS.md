@@ -78,6 +78,10 @@ When importing these assets, move the relevant entries to the included-assets se
 
 Other candidate assets mentioned in the prop asset catalog are not credited as included unless actually imported.
 
+## Spot robot dog
+
+“Spot(Boston Dynamic) High Poly” by [Julliani](https://sketchfab.com/Julliani), [source model](https://sketchfab.com/3d-models/spotboston-dynamic-high-poly-058b16a8c88047e18b1f081e0d15f883), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Modified for Zombiebox by decimating the rigid parts, baking texture colors into vertices, normalizing the model, and adding procedural articulation. See [asset notes](assets/spot/CREDITS.md).
+
 ## First-party code and other dependencies
 
 This file documents asset provenance; it does not establish a license for Zombiebox's first-party code or artwork. Third-party software dependencies retain their own licenses and notices.

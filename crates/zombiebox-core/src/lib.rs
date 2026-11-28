@@ -8,19 +8,19 @@ mod world;
 
 pub use action::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionHud, ActionInput, ActionMode,
-    ActionOutcome, AwarenessIcon, BLOCK_HEIGHT, BLOCK_WIDTH, BlastKind, BlastView, BuildingId,
-    BuildingInfo, BuildingStyle, BuildingUid, COUNTY_FLOORS, CacheId, CacheKind, CacheLoot,
-    CacheView, CellAttachment, CombatWorld, ControlMode, CustomCellSpec, DT, DamageKind, DoorAxis,
-    DynamicFlashView, Floor, FloorTransition, InteractPrompt, Inventory, LightKind,
+    ActionOutcome, ActorId, AwarenessIcon, BLOCK_HEIGHT, BLOCK_WIDTH, BlastKind, BlastView,
+    BuildingId, BuildingInfo, BuildingStyle, BuildingUid, COUNTY_FLOORS, CacheId, CacheKind,
+    CacheLoot, CacheView, CellAttachment, CombatWorld, ControlMode, CustomCellSpec, DT, DamageKind,
+    DoorAxis, DynamicFlashView, Floor, FloorTransition, InteractPrompt, Inventory, LightKind,
     LightSourceView, MAX_BUILDING_WINGS, MAX_COUNTY_FLOORS, Material, MaterialCategory, MonsterId,
     MonsterKind, MonsterSpec, MonsterView, MotorcycleCrashKind, MotorcycleInput, MotorcyclePhase,
     MotorcycleView, MountedHud, NUM_FLOORS, NoiseEvent, NoiseKind, ObjectiveKind, PLAYER_HEIGHT,
     PLAYER_MAX_HEALTH, PLAYER_RADIUS, PLAYER_SHAPE, PlayerRenderState, Pose, ProjectileId,
     ProjectileKind, ProjectileView, PropAnchor, PropDef, PropFacing, PropId, PropKind, PropSpan,
-    PropState, PropView, ReadableId, ReloadMode, RideInput, Surface, Tile3D, TileDamageResult,
-    TileKind, TileObstruction, TileRenderInfo, TileVisibility, VehicleId, VehicleView,
-    WEAPON_MUZZLE_HEIGHT, WallOrientation, Weapon, WeaponSpec, WingRect, mix64, monster_spec,
-    pack_chunk_slot_id, readable_text, weapon_spec,
+    PropState, PropView, ReadableId, ReloadMode, RideInput, RobotBehavior, RobotCommand, RobotMode,
+    RobotView, Surface, Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo,
+    TileVisibility, VehicleId, VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, Weapon,
+    WeaponSpec, WingRect, mix64, monster_spec, pack_chunk_slot_id, readable_text, weapon_spec,
 };
 pub use spatial::{
     Aabb3, ActionSpatialView, AirborneSupportHit, BRIDGE_PARAPET_HEIGHT, BRIDGE_SLAB_THICKNESS,
