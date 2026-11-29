@@ -21,11 +21,29 @@ help:
 	@echo 'make install  Install $(APK) on a USB device with `adb install -r`'
 	@echo 'make run      Run the browser playtest (cargo run --release --locked -p zombiebox-web)'
 
+# The Node version check matches the engines range in apps/mobile/package.json.
 apk:
 	@if [ -z "$(ANDROID_HOME)" ] || [ ! -d "$(ANDROID_HOME)/ndk" ]; then \
 		echo 'Set ANDROID_HOME to an Android SDK with NDK 27.1.12297006 installed.' >&2; \
 		exit 1; \
 	fi
+	@node_supported() { \
+		node -e " \
+			const [major, minor] = process.versions.node.split('.').map(Number); \
+			const supported = (major === 22 && minor >= 13) || (major === 24 && minor >= 3) || major >= 26; \
+			process.exit(supported ? 0 : 1);" >/dev/null 2>&1; \
+	}; \
+	if ! node_supported; then \
+		nvm_script="$${NVM_DIR:-$$HOME/.nvm}/nvm.sh"; \
+		if [ -r "$$nvm_script" ]; then \
+			. "$$nvm_script" --no-use && nvm use --silent >/dev/null 2>&1; \
+		fi; \
+		if ! node_supported; then \
+			echo 'Android requires a supported Node version (see apps/mobile/package.json).' >&2; \
+			echo 'Run nvm install from the repository root or activate Node 22.13 or later in the 22.x series.' >&2; \
+			exit 1; \
+		fi; \
+	fi; \
 	cd $(MOBILE_DIR)/android && ./gradlew :app:assembleRelease
 	mkdir -p $(MOBILE_DIR)/build
 	cp $(GRADLE_APK) $(APK)

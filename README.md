@@ -6,7 +6,7 @@ This is a wip zombie survival sandbox game for mobile or web browser. The world 
 
 To play in your browser, clone the repo and do `make run`. Tested on Linux.
 
-To play on Android, run `make build` and copy the APK to your device from `./apps/mobile/zombiebox-android.apk`.
+To play on Android, run `make build` and copy the APK to your device from `apps/mobile/build/zombiebox-android.apk`.
 
 > AI generated info below!
 
@@ -32,7 +32,7 @@ Select a landmark to inspect its approach, floor plans, supply caches, and basel
 
 ### Install the Android app
 
-Build a sideloadable release APK from the repository root. This requires Node 22, JDK 17, CMake 3.22.1, Android SDK platform 37, Build Tools 36.0.0 and 37.0.0, NDK 27.1.12297006, and the Rust Android targets. The Gradle release variant uses the local Android debug signing key for sideloading.
+Build a sideloadable release APK from the repository root. This requires Node 22.13 or later in the 22.x series, JDK 17, CMake 3.22.1, Android SDK platform 37, Build Tools 36.0.0 and 37.0.0, NDK 27.1.12297006, and the Rust Android targets. If you use nvm, run `nvm install` from the repository root. `make build` uses that Node installation when the active version is unsupported. The Gradle release variant uses the local Android debug signing key for sideloading.
 
 ```sh
 cd apps/mobile

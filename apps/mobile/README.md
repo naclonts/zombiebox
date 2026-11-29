@@ -4,7 +4,7 @@ The Android build runs the action game locally. A native rendering worker calls 
 
 ## Build and sideload
 
-Use Node 22, JDK 17, CMake 3.22.1, the Android SDK command-line tools, and Rust. Set `ANDROID_HOME` to the SDK installation. Install Android platform 37, Build Tools 36.0.0 and 37.0.0, CMake, NDK, and platform tools, plus the Rust targets used by the Gradle project:
+Use Node 22.13 or later in the 22.x series, JDK 17, CMake 3.22.1, the Android SDK command-line tools, and Rust. Run `nvm install` from the repository root if you use nvm. Set `ANDROID_HOME` to the SDK installation. Install Android platform 37, Build Tools 36.0.0 and 37.0.0, CMake, NDK, and platform tools, plus the Rust targets used by the Gradle project:
 
 ```sh
 sdkmanager 'platform-tools' 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;27.1.12297006'
