@@ -156,13 +156,14 @@ fn spot_instances(
             robot.pose.position.y,
         )) * Mat4::from_rotation_y(heading + std::f32::consts::PI)
             * Mat4::from_scale(Vec3::new(
-                1.0,
-                if disabled {
-                    0.65
-                } else {
-                    1.0 - 0.12 * *attack_weight
-                },
-                1.0,
+                spot::SCALE,
+                spot::SCALE
+                    * if disabled {
+                        0.65
+                    } else {
+                        1.0 - 0.12 * *attack_weight
+                    },
+                spot::SCALE,
             ));
         let meta = crate::mesh::VertexMeta::DEFAULT
             .with_tag(crate::mesh::GeometryTag::Actor)

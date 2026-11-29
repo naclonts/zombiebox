@@ -3,6 +3,9 @@ use super::{GeometryTag, MaterialFlags, MeshBuffer, VertexMeta, WorldVertex};
 use glam::{Mat4, Vec3};
 
 pub const PARTS: usize = 9;
+/// Uniform visual scale applied to the normalized asset (30% smaller).
+/// Kept in sync with the robot's collision shape in the core action module.
+pub const SCALE: f32 = 0.7;
 const DATA: &[u8] = include_bytes!("../../../../assets/spot/spot-lod1.zbsp");
 
 pub struct SpotMeshes {

@@ -15,7 +15,8 @@ use crate::world::MotorcycleSpawn;
 pub use motorcycle::MotorcycleCrashKind;
 pub use motorcycle::MotorcycleInput;
 pub(crate) use motorcycle::{
-    MotorcycleState, MotorcycleTuning, MotorcycleWipeout, VehicleContactBody, step_motorcycle,
+    MPH_PER_UNIT_PER_SECOND, MotorcycleState, MotorcycleTuning, MotorcycleWipeout,
+    VehicleContactBody, step_motorcycle,
 };
 
 /// Stable identity for one vehicle within a generated county run.

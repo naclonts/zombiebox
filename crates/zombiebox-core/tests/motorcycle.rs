@@ -419,7 +419,8 @@ fn sharp_steer_at_road_speed_ejects_rider_and_keeps_skidding_bike() {
     assert!(
         matches!(before, VehicleView::Motorcycle(b) if b.phase == zombiebox_core::MotorcyclePhase::Skidding && b.condition < 100)
     );
-    for _ in 0..30 {
+    // At 90 mph the ejected rider launches far; sample the skid before streaming drops it.
+    for _ in 0..5 {
         game.step(ActionInput::default());
     }
     let after = game.vehicle_views().find(|(got, _)| *got == id).unwrap().1;
@@ -436,7 +437,8 @@ fn full_handlebar_steer_wound_on_gradually_never_ejects() {
         interact: true,
         ..ActionInput::default()
     });
-    for _ in 0..220 {
+    // Keep the run on the seed-42 clear road now that the bike tops out at 90 mph.
+    for _ in 0..170 {
         game.step(ride(1.0, 0.0, 0.0, 0.0));
     }
     assert!(
@@ -447,7 +449,7 @@ fn full_handlebar_steer_wound_on_gradually_never_ejects() {
     for _ in 0..20 {
         game.step(ride(0.9, 0.0, 0.05, 0.0));
     }
-    for _ in 0..40 {
+    for _ in 0..20 {
         for steer in [0.25, 0.5, 0.75, 1.0] {
             game.step(ride(0.9, 0.0, steer, 0.0));
         }

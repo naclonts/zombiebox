@@ -15,7 +15,7 @@ use crate::spatial::{
 use super::MotorcyclePhase;
 
 /// World units per second converted to displayed miles per hour.
-pub(super) const MPH_PER_UNIT_PER_SECOND: f32 = 2.24;
+pub(crate) const MPH_PER_UNIT_PER_SECOND: f32 = 2.24;
 
 /// Conservative bike footprint used by the shared kinematic solver.
 pub(crate) const MOTORCYCLE_SHAPE: BodyShape = BodyShape::new(0.36, 0.92);
@@ -91,8 +91,8 @@ pub(crate) struct MotorcycleTuning {
 impl Default for MotorcycleTuning {
     fn default() -> Self {
         Self {
-            // ~40.1 mph at the top of the prototype range.
-            max_speed: 17.9,
+            // ~90 mph at the top of the prototype range.
+            max_speed: 90.0 / MPH_PER_UNIT_PER_SECOND,
             throttle_accel: 7.2,
             brake_decel: 14.0,
             // A walking-pace push backward; the rider's legs provide this instead of the engine.
