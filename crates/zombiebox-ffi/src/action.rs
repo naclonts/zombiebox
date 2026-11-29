@@ -540,6 +540,32 @@ pub extern "C" fn zb_action_v2_create_rain_trial(seed: u64) -> *mut ZbAction {
     }
 }
 
+/// Return the embedded catalog as a process-lifetime UTF-8 C string.
+#[unsafe(no_mangle)]
+pub extern "C" fn zb_scenario_catalog_json() -> *const std::ffi::c_char {
+    static JSON: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    JSON.get_or_init(|| std::ffi::CString::new(zombiebox_core::scenario::SCENARIO_CATALOG_JSON).unwrap()).as_ptr()
+}
+
+/// # Safety
+/// `id` must be a valid NUL-terminated UTF-8 string for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_v2_create_scenario(seed: u64, id: *const std::ffi::c_char) -> *mut ZbAction {
+    if id.is_null() { return std::ptr::null_mut(); }
+    let Ok(id) = (unsafe { std::ffi::CStr::from_ptr(id) }).to_str() else { return std::ptr::null_mut(); };
+    use zombiebox_core::scenario::ScenarioBackend;
+    match zombiebox_core::scenario::scenario(id).map(|s| s.backend) {
+        Some(ScenarioBackend::County) => zb_action_v2_create_county(seed),
+        Some(ScenarioBackend::Birch) => zb_action_v2_create(seed),
+        Some(ScenarioBackend::BirchEdited) => match zombiebox_core::scenario::edited_birch(seed) {
+            Ok(game) => Box::into_raw(Box::new(ZbAction::with_game(game))),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Some(ScenarioBackend::Rain) => zb_action_v2_create_rain_trial(seed),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// # Safety
 /// A non-null run must come from a zb_action_v2_create constructor and have no active users.
 #[unsafe(no_mangle)]

@@ -1496,7 +1496,9 @@ mod tests {
     #[test]
     fn unavailable_morphology_records_fallback() {
         let mut tiles = vec![Tile::default(); (WORLD_SIZE * WORLD_SIZE) as usize];
-        let (_, _, _, _, town) = generate_ribbon(24, &mut tiles);
+        // Seed 43 requests a split-bank crossing that fails the dry/validated
+        // route survey, so generation must record the ribbon fallback.
+        let (_, _, _, _, town) = generate_ribbon(43, &mut tiles);
         assert_eq!(
             town.requested_morphology,
             super::super::town_planner::TownMorphology::SplitBank
@@ -1513,7 +1515,9 @@ mod tests {
         for seed in [0, 2, 4, 20] {
             let mut tiles = vec![Tile::default(); (WORLD_SIZE * WORLD_SIZE) as usize];
             let (_, lots, _, natural, town) = generate_ribbon(seed, &mut tiles);
-            let road = town.roads.last().unwrap();
+            // The morphology route is added at index 3; the highway extension
+            // and western rural link are appended afterward.
+            let road = &town.roads[3];
             if town.morphology == super::super::town_planner::TownMorphology::Lakeshore {
                 for &p in road.centerline.iter().rev().take(30) {
                     let d = natural.sample(p).unwrap().water_distance;

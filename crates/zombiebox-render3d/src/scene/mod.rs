@@ -439,6 +439,7 @@ impl SceneManager {
             vehicles: game.vehicle_views().collect(),
             mounted_vehicle: game.mounted_vehicle(),
             monsters: game.monster_views(),
+            survivors: game.survivor_views(),
             projectiles: game.projectiles(),
             caches,
             props,

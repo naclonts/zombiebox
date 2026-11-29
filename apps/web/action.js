@@ -88,7 +88,8 @@
   const modalTitle = $("modal-title");
   const modalCopy = $("modal-copy");
   const setupHeading = $("setup-heading");
-  const scenarioButtons = Array.from(document.querySelectorAll(".scenario-btn"));
+  let scenarioButtons = Array.from(document.querySelectorAll(".scenario-btn"));
+  let scenarioCatalog = [];
   const seedInput = $("seed-input");
   const btnRandomSeed = $("btn-random-seed");
   const seedError = $("seed-error");
@@ -553,9 +554,9 @@
       case 4:
         return "Explore county & scavenge supplies";
       case 5:
-        return "Read the directory at the starter house";
+        return scenarioCatalog.find((entry) => entry.id === state.runMode)?.objective_stages[0] || "Read the directory at the starter house";
       case 6:
-        return "Reach the fuel price sign at the gas station";
+        return scenarioCatalog.find((entry) => entry.id === state.runMode)?.objective_stages[1] || "Reach the fuel price sign at the gas station";
       case 0:
       default:
         return hud.mode === 1
@@ -699,23 +700,20 @@
     const valid = validateSeed(seedInput.value) !== null;
     seedError.hidden = valid;
     if (state.modalKind === "start") {
-      btnPrimary.textContent = {
-        county: "Enter the county", birch: "Enter the block", rain: "Start rain trial",
-      }[state.setupMode];
+      const scenario = scenarioCatalog.find((item) => item.id === state.setupMode);
+      btnPrimary.textContent = scenario?.action || "Start";
       modalEyebrow.textContent = scenarioLabel(state.setupMode, valid ? seedInput.value.trim() : state.setupSeed);
-      modalCopy.textContent = {
-        county: "Scavenge buildings and survive across a seed-driven county.",
-        birch: "Read the directory at the starter house, then reach the gas station's fuel price sign.",
-        rain: "Use slot 5 to compare the exposed and sheltered crates. Break the shelter support to let rain reach both.",
-      }[state.setupMode];
+      modalCopy.textContent = scenario?.description || "Choose a scenario.";
     }
   }
 
   function scenarioMode(mode) {
-    return mode === "rain" || mode === "birch" ? mode : "county";
+    return typeof mode === "string" && (scenarioCatalog.length === 0 || scenarioCatalog.some((item) => item.id === mode)) ? mode : "county";
   }
 
   function scenarioLabel(mode, seed) {
+    const item = scenarioCatalog.find((entry) => entry.id === mode);
+    if (item && item.id !== "county" && item.id !== "birch" && item.id !== "rain") return item.title.toUpperCase() + (item.seed_label ? ` · SEED ${seed}` : "");
     if (mode === "rain") return `RAIN TRIAL · SEED ${seed}`;
     if (mode === "birch") return "BIRCH STREET · RESIDENTIAL BLOCK";
     return `PROCEDURAL COUNTY · SEED ${seed}`;
@@ -1125,7 +1123,7 @@
       const created = await createActionRun(mode, validSeed, null);
       state.runId = String(created.id);
       state.runSeed = String(created.seed);
-      state.runMode = scenarioMode(created.mode);
+      state.runMode = scenarioMode(mode);
       state.started = true;
       state.dead = false;
       state.hud = null;
@@ -1718,12 +1716,32 @@
     });
   });
 
-  scenarioButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
+  function bindScenarioButtons() {
+    scenarioButtons.forEach((btn) => btn.addEventListener("click", () => {
       state.setupMode = scenarioMode(btn.dataset.scenario);
       syncSetupUi();
-    });
-  });
+    }));
+  }
+  bindScenarioButtons();
+  fetch("/api/scenarios").then((response) => {
+    if (!response.ok) throw new Error("scenario catalog unavailable");
+    return response.json();
+  }).then((catalog) => {
+    scenarioCatalog = catalog;
+    const container = scenarioButtons[0].parentElement;
+    container.replaceChildren(...catalog.map((entry) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "scenario-btn";
+      button.id = `scenario-${entry.id}`;
+      button.dataset.scenario = entry.id;
+      button.textContent = entry.title.toUpperCase();
+      return button;
+    }));
+    scenarioButtons = Array.from(container.querySelectorAll(".scenario-btn"));
+    bindScenarioButtons();
+    syncSetupUi();
+  }).catch((error) => console.error(error));
 
   seedInput.addEventListener("input", () => {
     const valid = validateSeed(seedInput.value);

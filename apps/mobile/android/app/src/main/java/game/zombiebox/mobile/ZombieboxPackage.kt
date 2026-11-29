@@ -2,6 +2,8 @@ package game.zombiebox.mobile
 
 import com.facebook.react.ReactPackage
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.NativeModule
 import com.facebook.react.module.annotations.ReactModule
 import com.facebook.react.uimanager.SimpleViewManager
 import com.facebook.react.uimanager.ThemedReactContext
@@ -12,8 +14,16 @@ import com.facebook.react.viewmanagers.ZombieboxSurfaceManagerDelegate
 import com.facebook.react.viewmanagers.ZombieboxSurfaceManagerInterface
 
 class ZombieboxPackage : ReactPackage {
+    override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
+        listOf(ScenarioCatalogModule(reactContext))
+
     override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
         listOf(ZombieboxSurfaceManager())
+}
+
+internal class ScenarioCatalogModule(context: ReactApplicationContext) : ReactContextBaseJavaModule(context) {
+    override fun getName() = "ScenarioCatalog"
+    override fun getConstants(): Map<String, Any> = mapOf("json" to NativeGame.scenarioCatalog())
 }
 
 @ReactModule(name = ZombieboxSurfaceManager.NAME)
@@ -39,10 +49,7 @@ internal class ZombieboxSurfaceManager : SimpleViewManager<ZombieboxSurfaceView>
 
     @ReactProp(name = "scenario")
     override fun setScenario(view: ZombieboxSurfaceView, scenario: String?) {
-        view.scenario = when (scenario) {
-            "birch", "rain" -> scenario
-            else -> "county"
-        }
+        view.scenario = scenario ?: "county"
     }
 
     @ReactProp(name = "runStarted", defaultBoolean = false)

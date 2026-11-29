@@ -13,6 +13,8 @@ final class NativeGame {
     static native int robotStatus(long handle);
     static native byte[] countySurvey(long seed);
 
+    static native String scenarioCatalog();
+    static native long createScenarioV2(long seed, String scenario);
     static native long createV2(long seed);
     static native long createCountyV2(long seed);
     static native long createRainTrialV2(long seed);

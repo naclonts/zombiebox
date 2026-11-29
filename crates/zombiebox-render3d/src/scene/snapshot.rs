@@ -2,6 +2,7 @@ use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
     CHUNK_SIZE, CHUNK_VERTICES, CHUNKS_PER_SIDE, CacheView, District, FLOOR_H, Feature, Floor,
     Ground, LightSourceView, Material, MonsterView, Position, ProjectileView, PropKind, PropView,
+    SurvivorView,
     Surface, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
     VehicleView, WORLD_SIZE, WallOrientation, World,
 };
@@ -502,6 +503,10 @@ pub struct DynamicSceneState {
     pub vehicles: Vec<(VehicleId, VehicleView)>,
     pub mounted_vehicle: Option<VehicleId>,
     pub monsters: Vec<MonsterView>,
+    /// Friendly county survivors are published separately from infected so
+    /// hosts can use the existing human survivor rig and HUD threat counts do
+    /// not include allies.
+    pub survivors: Vec<SurvivorView>,
     pub projectiles: Vec<ProjectileView>,
     pub caches: Vec<CacheSnapshot>,
     /// Persistent furnishing/retail props. These remain dynamic instances so

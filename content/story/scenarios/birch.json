@@ -1,0 +1,1 @@
+{"id": "birch", "title": "Birch Street", "backend": "birch", "description": "Read the directory at the starter house, then reach the gas station's fuel price sign.", "action": "Enter the block", "atlas": false, "seed_label": false, "objective_stages": ["Read the directory at the starter house", "Reach the fuel price sign at the gas station"]}

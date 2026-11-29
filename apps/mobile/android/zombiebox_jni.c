@@ -20,6 +20,23 @@ static jint pack_u16x2(uint16_t lo, uint16_t hi) {
     return (jint)value;
 }
 
+JNIEXPORT jstring JNICALL Java_game_zombiebox_mobile_NativeGame_scenarioCatalog(
+    JNIEnv *env, jclass type) {
+    (void)type;
+    return (*env)->NewStringUTF(env, zb_scenario_catalog_json());
+}
+
+JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createScenarioV2(
+    JNIEnv *env, jclass type, jlong seed, jstring scenario) {
+    (void)type;
+    if (!scenario) return 0;
+    const char *id = (*env)->GetStringUTFChars(env, scenario, NULL);
+    if (!id) return 0;
+    ZbAction *run = zb_action_v2_create_scenario((uint64_t)seed, id);
+    (*env)->ReleaseStringUTFChars(env, scenario, id);
+    return (jlong)(intptr_t)run;
+}
+
 JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createV2(
     JNIEnv *env, jclass type, jlong seed) {
     (void)env;

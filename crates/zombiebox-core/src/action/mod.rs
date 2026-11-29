@@ -44,9 +44,12 @@ use crate::spatial::{
 };
 use crate::{District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
+pub(crate) use block::BirchContent;
 use block::{ResidentialBlock, SupplyCache};
 use county::CountyStage;
-use objectives::{Objective, ObjectiveDef};
+use objectives::Objective;
+#[cfg(test)]
+use objectives::ObjectiveDef;
 use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
@@ -809,7 +812,8 @@ impl ActionGame {
         });
         if population {
             let reserved: Vec<_> = vehicle_spawns.iter().map(|vehicle| vehicle.tile).collect();
-            county.install_road_pack(&world, spawn.pos(), &reserved, &mut monsters);
+            county.install_road_packs(&world, spawn.pos(), &reserved, &mut monsters);
+            county.install_survivor_pack(&world, spawn.pos(), &reserved);
         }
         let zombies_total = county.total_monsters_spawned();
 
@@ -874,19 +878,19 @@ impl ActionGame {
     }
 
     pub fn residential(seed: u64) -> Self {
-        static OBJECTIVE: std::sync::OnceLock<ObjectiveDef> = std::sync::OnceLock::new();
-        let definition = OBJECTIVE.get_or_init(|| {
-            serde_json::from_str(include_str!(
-                "../../../../content/story/scenarios/birch/objective.json"
-            ))
-            .expect("valid bundled Birch objective")
-        });
-        Self::residential_with_objective(seed, definition)
+        Self::authored_birch(seed, &BirchContent::bundled()).expect("valid bundled Birch scenario")
     }
 
+    #[cfg(test)]
     fn residential_with_objective(seed: u64, definition: &ObjectiveDef) -> Self {
+        let mut content = BirchContent::bundled();
+        content.objective = Some(definition.clone());
+        Self::authored_birch(seed, &content).expect("valid Birch objective")
+    }
+
+    pub(crate) fn authored_birch(seed: u64, content: &BirchContent) -> Result<Self, String> {
         let world = World::birch_street(seed);
-        let mut block = ResidentialBlock::new(&world, seed);
+        let mut block = ResidentialBlock::from_content(&world, seed, content);
         let spawn = block.player_spawn();
         let player = Pose {
             position: spawn.center(),
@@ -908,11 +912,9 @@ impl ActionGame {
         block.update_visibility(player.position, player.floor);
 
         let origin = block.origin();
-        let mut sprinkler_route: Vec<_> = [(21, 2), (22, 2), (21, 3), (22, 3)]
-            .into_iter()
-            .map(|(x, y)| Tile3D::new(origin.x + x, origin.y + y, 0))
+        let sprinkler_route: Vec<_> = content.sprinkler_tiles.iter()
+            .map(|[x, y]| Tile3D::new(origin.x + *x as i32, origin.y + *y as i32, 0))
             .collect();
-        sprinkler_route.extend((7..=11).map(|x| Tile3D::new(origin.x + x, origin.y + 20, 0)));
 
         let stage = Stage::Residential(Box::new(block));
         let robot = Self::spawn_robot(&stage, player, player_body);
@@ -925,7 +927,7 @@ impl ActionGame {
         let station_at = |x, y| Tile3D::new(origin.x + x, origin.y + y, 0);
         let fuel_pylon = PropAnchor {
             anchor_uid: 0x4655_454c_0000_0003,
-            tile: station_at(29, 9),
+            tile: station_at(content.pylon[0] as i32, content.pylon[1] as i32),
             id: PropId::FuelPylon,
             span: PropSpan::new(1, 1),
             attachment: CellAttachment::Floor,
@@ -937,42 +939,33 @@ impl ActionGame {
             .find(|(id, _)| *id == ReadableId::BirchDirectory)
             .expect("Birch directory at spawn")
             .1;
-        let objective = definition
+        let objective = content.objective.as_ref().ok_or("missing objective")?
             .bind(
                 &[
                     ("starter.directory", directory),
                     ("station.price_sign", fuel_pylon),
                 ],
-                "block.infected",
+                &content.group_export,
                 &monsters,
             )
-            .expect("valid Birch objective bindings");
+            ?;
         readable.push((ReadableId::FuelPrices, fuel_pylon));
         prop_anchors.push(fuel_pylon);
         // The catalog meshes sit on the existing Birch Street roadside station pad.
-        prop_anchors.extend([
-            PropAnchor {
-                anchor_uid: 0x4655_454c_0000_0001,
-                tile: station_at(25, 7),
+        for (index, [x, y]) in content.pumps.iter().enumerate() {
+            prop_anchors.push(PropAnchor {
+                anchor_uid: 0x4655_454c_0000_0001 + index as u64,
+                tile: station_at(*x as i32, *y as i32),
                 id: PropId::FuelPump,
                 span: PropSpan::new(1, 1),
                 attachment: CellAttachment::Floor,
                 facing: PropFacing::North,
                 offset: Vec3::ZERO,
-            },
-            PropAnchor {
-                anchor_uid: 0x4655_454c_0000_0002,
-                tile: station_at(27, 7),
-                id: PropId::FuelPump,
-                span: PropSpan::new(1, 1),
-                attachment: CellAttachment::Floor,
-                facing: PropFacing::North,
-                offset: Vec3::ZERO,
-            },
-        ]);
+            });
+        }
         prop_anchors.push(PropAnchor {
             anchor_uid: 0x5350_5249_4e4b_0001,
-            tile: station_at(23, 3),
+            tile: station_at(content.panel[0] as i32, content.panel[1] as i32),
             id: PropId::Sign,
             span: PropSpan::new(1, 1),
             attachment: CellAttachment::WallMount,
@@ -988,7 +981,7 @@ impl ActionGame {
                     .map(move |tile| (tile, anchor.anchor_uid))
             })
             .collect();
-        Self {
+        Ok(Self {
             seed,
             world,
             stage,
@@ -1038,7 +1031,7 @@ impl ActionGame {
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route,
-        }
+        })
     }
 
     fn spawn_robot(stage: &Stage, player: Pose, player_body: BodyState) -> Robot {
@@ -1402,6 +1395,9 @@ impl ActionGame {
                 self.sync_county_blueprint_props();
                 self.sync_county_blueprint_readables();
             }
+        }
+        if let Stage::County(county) = &mut self.stage {
+            county.step_survivor_pack(self.tick, &mut self.monsters, &mut self.events);
         }
 
         self.sync_robot_region();
@@ -3398,6 +3394,13 @@ impl ActionGame {
             .collect()
     }
 
+    pub fn survivor_views(&self) -> Vec<SurvivorView> {
+        match &self.stage {
+            Stage::County(county) => county.survivor_views(),
+            Stage::Residential(_) => Vec::new(),
+        }
+    }
+
     pub fn zombie_poses(&self) -> Vec<Pose> {
         self.monsters
             .iter()
@@ -3597,6 +3600,31 @@ impl ActionGame {
 mod tests {
     use super::*;
     use crate::WORLD_SIZE;
+
+    /// A far corner whose streaming window omits `pos`. The expanded view
+    /// distance means the world's central band is part of every possible
+    /// window, so positions inside it cannot be streamed out.
+    fn far_corner_excluding(pos: Position) -> Option<Tile3D> {
+        let always_loaded_start =
+            (crate::CHUNKS_PER_SIDE - 1 - 2 * super::county::ACTIVE_CHUNK_RADIUS)
+                * crate::CHUNK_SIZE;
+        let always_loaded_end = super::county::WINDOW_SIZE - 1;
+        let (x, x_outside) = if pos.x < always_loaded_start {
+            (WORLD_SIZE - 2, true)
+        } else if pos.x > always_loaded_end {
+            (1, true)
+        } else {
+            (pos.x, false)
+        };
+        let (y, y_outside) = if pos.y < always_loaded_start {
+            (WORLD_SIZE - 2, true)
+        } else if pos.y > always_loaded_end {
+            (1, true)
+        } else {
+            (pos.y, false)
+        };
+        (x_outside || y_outside).then_some(Tile3D::new(x, y, 0))
+    }
 
     /// The cheap 2D reject in `prop_collider_may_hit` gate-keeps the expensive
     /// support lookup, so it must never discard a fixture whose resolved collider
@@ -3819,14 +3847,16 @@ mod tests {
     #[test]
     fn disabled_motorcycle_skid_remains_in_registry_across_streaming_revisit() {
         let mut game = ActionGame::county(42);
-        let (id, spawn) = game
+        let (id, spawn, away) = game
             .vehicles
             .iter()
             .find_map(|(id, state)| {
                 let bike = state.motorcycle()?;
-                (id.0 & 0xff == 0).then(|| (id, Tile3D::from_vec2(bike.body.position.xy(), 0)))
+                let spawn = Tile3D::from_vec2(bike.body.position.xy(), 0);
+                far_corner_excluding(spawn.pos()).map(|away| (id, spawn, away))
             })
-            .expect("starter bike");
+            .expect("a bike outside the always-loaded window");
+        assert!(game.teleport(spawn).is_some());
         let bike = game.vehicles.motorcycle_mut(id).unwrap();
         bike.condition = 0;
         bike.phase = MotorcyclePhase::Skidding;
@@ -3839,10 +3869,7 @@ mod tests {
             "disabled bike should finish its skid"
         );
         assert_eq!(game.vehicles.motorcycle(id).unwrap().condition, 0);
-        assert!(
-            game.teleport(Tile3D::new(spawn.x + 100, spawn.y, 0))
-                .is_some()
-        );
+        assert!(game.teleport(away).is_some());
         assert!(game.vehicle_views().all(|(view_id, _)| view_id != id));
         assert!(game.teleport(spawn).is_some());
         let restored = game
@@ -4356,39 +4383,55 @@ mod tests {
         assert!(hud.read_open);
         assert_eq!(hud.read_id, readable as u8);
 
-        let (wall_local, _) = structure
-            .blueprint
-            .cells
-            .iter()
-            .find(|(local, cell)| {
-                local.floor == 0 && cell.kind == crate::BlueprintKind::ExteriorWall
+        // The reference Craftsman sits inside the band that the expanded view
+        // distance always keeps materialized. Breach a streamable structure
+        // instead so the revisit actually crosses an unloaded window.
+        let (wall, inside, away) = game
+            .world
+            .fixture_plans()
+            .into_iter()
+            .flat_map(|plan| plan.structures.iter())
+            .find_map(|structure| {
+                structure
+                    .blueprint
+                    .cells
+                    .iter()
+                    .find_map(|(wall_local, cell)| {
+                        if wall_local.floor != 0 || cell.kind != crate::BlueprintKind::ExteriorWall
+                        {
+                            return None;
+                        }
+                        let inside_local = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                            .into_iter()
+                            .find_map(|(du, dv)| {
+                                let local =
+                                    crate::LocalCell::new(wall_local.u + du, wall_local.v + dv, 0);
+                                structure
+                                    .blueprint
+                                    .cells
+                                    .iter()
+                                    .find(|(candidate, _)| **candidate == local)
+                                    .filter(|(_, cell)| {
+                                        matches!(cell.kind, crate::BlueprintKind::Floor)
+                                    })
+                                    .map(|_| local)
+                            })?;
+                        let wall =
+                            Tile3D::from_pos(structure.transform.local_to_world(*wall_local), 0);
+                        let inside =
+                            Tile3D::from_pos(structure.transform.local_to_world(inside_local), 0);
+                        let away = far_corner_excluding(wall.pos())?;
+                        Some((wall, inside, away))
+                    })
             })
-            .expect("Craftsman exterior wall");
-        let wall = Tile3D::from_pos(structure.transform.local_to_world(*wall_local), 0);
-        let inside = Tile3D::from_pos(
-            structure.transform.local_to_world(crate::LocalCell::new(
-                wall_local.u,
-                wall_local.v + 1,
-                0,
-            )),
-            0,
-        );
+            .expect("a streamable exterior wall");
         game.teleport(inside).expect("interior approach streams");
         let result = game
             .damage_tile(wall, DamageKind::RocketBlast)
             .expect("wall takes rocket damage");
         assert!(result.destroyed);
         assert_eq!(game.stage.tile_kind(wall), TileKind::Rubble);
-        let distant_road = game
-            .world
-            .landmarks()
-            .iter()
-            .filter(|l| l.kind == crate::LandmarkKind::Cabin)
-            .max_by_key(|l| l.entrance.distance(structure.front_door))
-            .expect("distant woodland cabin")
-            .entrance;
-        game.teleport(Tile3D::from_pos(distant_road, 0))
-            .expect("teleport away from the breach");
+        game.teleport(away).expect("teleport away from the breach");
         let (min, max, _) = game.stage.bounds();
         assert!(
             wall.x < min.x || wall.x > max.x || wall.y < min.y || wall.y > max.y,

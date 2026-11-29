@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
   BackHandler,
+  NativeModules,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -27,7 +28,8 @@ const MAX_U64 = BigInt('18446744073709551615');
 
 type Hud = Parameters<NonNullable<NativeProps['onHudChanged']>>[0]['nativeEvent'];
 type Menu = 'start' | 'paused' | 'won' | 'dead' | 'read';
-type ScenarioId = 'county' | 'birch' | 'rain';
+type ScenarioId = string;
+type ScenarioBackend = 'county' | 'birch' | 'birch_edited' | 'rain';
 type ControlSchemeId = 'tap_stick' | 'outer_ring' | 'release_fire';
 type CameraMode = 'isometric' | 'overhead' | 'orbit' | 'chase' | 'first_person';
 const CAMERA_OPTIONS: ReadonlyArray<{id: CameraMode; label: string}> = [
@@ -97,11 +99,11 @@ function getInteractLabel(interactKind: number, floor: number): string | null {
   }
 }
 
-const SCENARIO_OPTIONS: ReadonlyArray<{id: ScenarioId; label: string}> = [
-  {id: 'county', label: 'COUNTY'},
-  {id: 'birch', label: 'BIRCH STREET'},
-  {id: 'rain', label: 'RAIN TRIAL'},
-];
+type ScenarioInfo = {id: ScenarioId; title: string; backend: ScenarioBackend; description: string; action: string; atlas: boolean; seed_label: boolean; objective_stages: string[]};
+const SCENARIO_OPTIONS: ReadonlyArray<ScenarioInfo> = JSON.parse(
+  NativeModules.ScenarioCatalog.json,
+);
+
 
 const SCHEME_OPTIONS: ReadonlyArray<{
   id: ControlSchemeId;
@@ -138,7 +140,7 @@ const WEAPON_SLOTS: ReadonlyArray<{
 ];
 
 const menuContentByScenario: Record<
-  ScenarioId,
+  Exclude<ScenarioBackend, 'birch_edited'>,
   Record<Menu, {title: string; description: string | null; action: string}>
 > = {
   county: {
@@ -211,6 +213,8 @@ function Game() {
 
   const [run, setRun] = useState(1);
   const [scenario, setScenario] = useState<ScenarioId>('county');
+  const selectedScenario = SCENARIO_OPTIONS.find(item => item.id === scenario) ?? SCENARIO_OPTIONS.find(item => item.id === 'county')!;
+  const scenarioKind = selectedScenario.backend === 'birch_edited' ? 'birch' : selectedScenario.backend;
   const [seed, setSeed] = useState<string>(DEFAULT_SEED);
   const [seedInput, setSeedInput] = useState<string>(DEFAULT_SEED);
   const [runStarted, setRunStarted] = useState<boolean>(false);
@@ -398,9 +402,9 @@ function Game() {
   const floorLabel = `${floor + 1}F`;
   const equippedWeapon = hud?.equippedWeapon ?? -1;
   const ownedMask = hud?.ownedWeaponsMask ?? 0;
-  const zombies = hud?.zombies ?? (scenario === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
+  const zombies = hud?.zombies ?? (scenarioKind === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
   const zombiesTotal =
-    hud?.zombiesTotal ?? (scenario === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
+    hud?.zombiesTotal ?? (scenarioKind === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
   const cachesFound = hud?.cachesFound ?? 0;
   const cachesTotal = hud?.cachesTotal ?? 0;
   const interactKind = hud?.interactKind ?? 0;
@@ -449,27 +453,27 @@ function Game() {
 
   const objectiveEyebrow = dangerClose
     ? 'DANGER CLOSE'
-    : scenario === 'rain'
+    : scenarioKind === 'rain'
       ? 'RAIN TRIAL'
-      : scenario === 'county'
+      : scenarioKind === 'county'
         ? `${districtName} · ${coordLabel}`
         : 'OBJECTIVE';
 
   const objectiveText =
     hud?.objectiveKind === 3
       ? 'Survivor lost'
-      : scenario === 'rain'
+      : scenarioKind === 'rain'
         ? 'Compare wet and sheltered crates'
-      : scenario === 'county'
+      : scenarioKind === 'county'
         ? hud?.objectiveKind === 0
           ? 'Scavenge nearby buildings for gear'
           : 'Explore county & scavenge supplies'
         : hud?.objectiveKind === 2
           ? 'Station reached'
           : hud?.objectiveKind === 5
-            ? 'Read the directory at the starter house'
+            ? selectedScenario.objective_stages[0]
             : hud?.objectiveKind === 6
-              ? 'Reach the fuel price sign at the gas station'
+              ? selectedScenario.objective_stages[1]
           : hud?.objectiveKind === 1
             ? `Clear Birch Street (${zombies} left)`
             : 'Scavenge houses for gear';
@@ -486,16 +490,18 @@ function Game() {
     return String(hud.flameFuel);
   };
 
-  const content = activeMenu ? menuContentByScenario[scenario][activeMenu] : null;
+  const content = activeMenu ? (activeMenu === 'start' && selectedScenario
+    ? {...menuContentByScenario[scenarioKind].start, description: selectedScenario.description, action: selectedScenario.action}
+    : menuContentByScenario[scenarioKind][activeMenu]) : null;
   const showGameplayHud = !simPaused;
   const menuLocationLabel =
-    scenario === 'county'
+    scenarioKind === 'county'
       ? activeMenu === 'start'
         ? `PROCEDURAL COUNTY · SEED ${seed}`
         : `${districtName} · SEED ${seed}`
-      : scenario === 'rain'
+      : scenarioKind === 'rain'
         ? `RAIN TRIAL · SEED ${seed}`
-        : 'BIRCH STREET · RESIDENTIAL BLOCK';
+        : `${selectedScenario.title.toUpperCase()} · RESIDENTIAL BLOCK`;
 
   return (
     <View style={styles.screen}>
@@ -622,17 +628,17 @@ function Game() {
               <View
                 accessible
                 accessibilityLabel={
-                  scenario !== 'birch'
+                  scenarioKind !== 'birch'
                     ? `${zombies} infected nearby`
                     : `${zombies} of ${zombiesTotal} infected remaining`
                 }
                 pointerEvents="none"
                 style={[styles.threats, compact && styles.threatsCompact]}>
                 <Text style={styles.statusLabel}>
-                  {scenario === 'birch' ? 'INFECTED' : 'NEARBY'}
+                  {scenarioKind === 'birch' ? 'INFECTED' : 'NEARBY'}
                 </Text>
                 <Text style={styles.threatCount}>
-                  {scenario === 'birch' ? `${zombies}/${zombiesTotal}` : zombies}
+                  {scenarioKind === 'birch' ? `${zombies}/${zombiesTotal}` : zombies}
                 </Text>
               </View>
 
@@ -892,14 +898,14 @@ function Game() {
                             styles.scenarioPillText,
                             selected && styles.scenarioPillTextSelected,
                           ]}>
-                          {opt.label}
+                          {opt.title.toUpperCase()}
                         </Text>
                       </Pressable>
                     );
                   })}
                 </View>
 
-                {scenario !== 'birch' && (
+                {selectedScenario.seed_label && (
                   <View style={styles.seedRow}>
                     <Text style={styles.seedLabel}>SEED</Text>
                     <TextInput
@@ -1521,9 +1527,10 @@ const styles = StyleSheet.create({
   titleCompact: {fontSize: 32, lineHeight: 35},
   description: {color: bone, fontSize: 13, lineHeight: 18},
   startSetup: {gap: 6, marginTop: 4},
-  scenarioRow: {flexDirection: 'row', gap: 6},
+  scenarioRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 6},
   scenarioPill: {
-    flex: 1,
+    flexBasis: '48%',
+    flexGrow: 1,
     minHeight: 34,
     borderWidth: 1,
     borderColor: outline,

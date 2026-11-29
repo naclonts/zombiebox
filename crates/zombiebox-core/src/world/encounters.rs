@@ -4,7 +4,6 @@ use super::town_planner::Road;
 use super::{Feature, Position, World};
 use crate::action::types::mix64;
 
-pub(crate) const ROAD_PACK_SIZE: usize = 3;
 const ROAD_PACK_REVISION: u64 = 1;
 const SAFE_DISTANCE: u32 = 20;
 const LEG_SAMPLES: usize = 12;

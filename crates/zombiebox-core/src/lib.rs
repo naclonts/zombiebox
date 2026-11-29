@@ -1,6 +1,7 @@
 //! Deterministic single-player rules. One call to `step` consumes one tick.
 
 mod action;
+pub mod scenario;
 pub mod spatial;
 mod survey;
 pub use survey::county_survey_json;
@@ -19,7 +20,7 @@ pub use action::{
     PLAYER_MAX_HEALTH, PLAYER_RADIUS, PLAYER_SHAPE, PlayerRenderState, Pose, ProjectileId,
     ProjectileKind, ProjectileView, PropAnchor, PropDef, PropFacing, PropId, PropKind, PropSpan,
     PropState, PropView, ROCKET_HEAT_PULSE, RainTrial, ReadableId, ReloadMode, RideInput,
-    RobotBehavior, RobotCommand, RobotMode, RobotView, Surface, ThermalProfile, Tile3D,
+    RobotBehavior, RobotCommand, RobotMode, RobotView, SurvivorView, Surface, ThermalProfile, Tile3D,
     TileDamageResult, TileKind, TileObstruction, TileRenderInfo, TileVisibility, VehicleId,
     VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, Weapon, WeaponSpec, WingRect, mix64,
     monster_spec, pack_chunk_slot_id, readable_text, weapon_spec,

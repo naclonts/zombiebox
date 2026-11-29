@@ -192,6 +192,18 @@ pub struct Pose {
     pub floor: Floor,
 }
 
+/// Lightweight county survivor presentation/state view. Survivors are kept
+/// outside the infected roster so HUD threat counts and infected AI remain
+/// unchanged while hosts can render the existing human rig.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurvivorView {
+    pub id: u64,
+    pub pose: Pose,
+    pub hp: u8,
+    pub max_hp: u8,
+    pub variant: u8,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Surface {
     Air,

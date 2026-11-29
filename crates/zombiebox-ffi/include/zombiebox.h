@@ -239,6 +239,10 @@ typedef struct {
     uint8_t reserved;
 } ZbActionFrameOutputV3;
 
+/* Catalog JSON remains valid for the process lifetime. Unknown IDs return NULL. */
+const char *zb_scenario_catalog_json(void);
+ZbAction *zb_action_v2_create_scenario(uint64_t seed, const char *id);
+
 /* Create either the Birch Street encounter or the procedural county run. */
 ZbAction *zb_action_v2_create(uint64_t seed);
 ZbAction *zb_action_v2_create_county(uint64_t seed);

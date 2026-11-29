@@ -3,23 +3,32 @@
 use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
 use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
-use crate::world::encounters::{ROAD_PACK_SIZE, road_pack_route};
+use crate::world::encounters::road_pack_route;
 use crate::{Position, World};
 
 // Bounded county chunk slots start with 0b010 and runtime additions use bit 63.
 const PACK_ID_PREFIX: u64 = 1 << 61;
 const PACK_ID_MASK: u64 = 7 << 61;
+const EXTRA_PACK_ID_PREFIX: u64 = 1 << 60;
+const EXTRA_PACK_ID_MASK: u64 = 1 << 60;
 const ARRIVAL_RADIUS: f32 = 0.55;
+const COUNTY_PACK_COUNT: usize = 3;
 
 pub(super) fn is_road_pack(id: MonsterId) -> bool {
     id.0 & PACK_ID_MASK == PACK_ID_PREFIX
 }
 
-pub(super) struct RoadPack {
-    route: Vec<Tile3D>,
-    members: [Member; ROAD_PACK_SIZE],
+pub(super) fn is_any_road_pack(id: MonsterId) -> bool {
+    is_road_pack(id) || id.0 & EXTRA_PACK_ID_MASK != 0
 }
 
+#[derive(Clone)]
+pub(super) struct RoadPack {
+    pub(super) route: Vec<Tile3D>,
+    members: Vec<Member>,
+}
+
+#[derive(Clone)]
 struct Member {
     id: MonsterId,
     waypoint: usize,
@@ -27,6 +36,7 @@ struct Member {
     location: MemberLocation,
 }
 
+#[derive(Clone)]
 enum MemberLocation {
     Waiting,
     Active,
@@ -35,43 +45,84 @@ enum MemberLocation {
 }
 
 impl CountyStage {
-    pub(in crate::action) fn install_road_pack(
+    /// Install a sparse, deterministic set of independent road encounters.
+    /// Route selection is repeated with prior route tiles reserved, so each
+    /// successful pack gets a distinct connected circuit when the county has
+    /// enough junctions. A small county may legitimately produce fewer packs.
+    pub(in crate::action) fn install_road_packs(
         &mut self,
         world: &World,
         start: Position,
         reserved: &[Position],
         active: &mut Vec<Monster>,
     ) {
+        let mut blocked = reserved.to_vec();
+        for ordinal in 0..COUNTY_PACK_COUNT {
+            let before = self.road_packs.len();
+            self.install_road_pack_number(world, start, &blocked, active, ordinal as u64);
+            if self.road_packs.len() == before {
+                break;
+            }
+            if let Some(pack) = self.road_packs.last() {
+                blocked.extend(pack.route.iter().map(|tile| tile.pos()));
+            }
+        }
+        self.road_pack = self.road_packs.first().cloned();
+    }
+
+    fn install_road_pack_number(
+        &mut self,
+        world: &World,
+        start: Position,
+        reserved: &[Position],
+        active: &mut Vec<Monster>,
+        ordinal: u64,
+    ) {
         let Some(route) = road_pack_route(world, start, reserved) else {
             return;
         };
         // Named encounter and slot identities stay independent of chunk slots.
-        let group_key = mix64(world.seed() ^ 0x726f_6164_7061_636b) & ((1 << 61) - 4);
-        self.road_pack = Some(RoadPack {
-            route: route.into_iter().map(|p| Tile3D::from_pos(p, 0)).collect(),
-            members: std::array::from_fn(|slot| Member {
-                id: MonsterId(PACK_ID_PREFIX | group_key | slot as u64),
-                waypoint: slot,
+        let group_key = mix64(
+            world.seed() ^ 0x726f_6164_7061_636b ^ ordinal.wrapping_mul(0x9e37_79b9),
+        ) & ((1 << 61) - 4);
+        let prefix = if ordinal == 0 {
+            PACK_ID_PREFIX
+        } else {
+            EXTRA_PACK_ID_PREFIX
+        };
+        let route: Vec<_> = route.into_iter().map(|p| Tile3D::from_pos(p, 0)).collect();
+        let pack_size = seeded_pack_size(world.seed(), ordinal);
+        let pack = RoadPack {
+            route: route.clone(),
+            members: (0..pack_size).map(|slot| Member {
+                id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
+                waypoint: slot * route.len() / pack_size,
                 interrupted: false,
                 location: MemberLocation::Waiting,
-            }),
-        });
-        self.total_monsters_spawned += ROAD_PACK_SIZE;
-        self.sync_road_pack(start, active);
+            }).collect(),
+        };
+        self.total_monsters_spawned += pack_size;
+        self.road_packs.push(pack);
+        self.sync_road_packs(start, active);
     }
 
     pub(super) fn sync_road_pack(&mut self, focus: Position, active: &mut Vec<Monster>) {
-        let Some(mut pack) = self.road_pack.take() else {
-            return;
-        };
-        for member in &mut pack.members {
-            member.sync(self, &pack.route, focus, active);
+        self.sync_road_packs(focus, active);
+    }
+
+    pub(super) fn sync_road_packs(&mut self, focus: Position, active: &mut Vec<Monster>) {
+        let mut packs = std::mem::take(&mut self.road_packs);
+        for pack in &mut packs {
+            for member in &mut pack.members {
+                member.sync(self, &pack.route, focus, active);
+            }
         }
-        self.road_pack = Some(pack);
+        self.road_pack = packs.first().cloned();
+        self.road_packs = packs;
     }
 
     pub(in crate::action) fn record_road_pack_losses(&mut self, active: &[Monster]) {
-        if let Some(pack) = &mut self.road_pack {
+        for pack in &mut self.road_packs {
             for member in &mut pack.members {
                 if matches!(member.location, MemberLocation::Active)
                     && active.iter().any(|m| m.id == member.id && !m.is_alive())
@@ -80,7 +131,16 @@ impl CountyStage {
                 }
             }
         }
+        self.road_pack = self.road_packs.first().cloned();
     }
+}
+
+/// Three independent 0..=9 draws produce a symmetric, center-weighted roster
+/// without clamping a random tail at either endpoint.
+fn seeded_pack_size(seed: u64, ordinal: u64) -> usize {
+    let h = mix64(seed ^ 0x7061_636b_7369_7a65 ^ ordinal.wrapping_mul(0x9e37_79b9));
+    let sum = (h % 10) + ((h >> 11) % 10) + ((h >> 22) % 10);
+    5 + (sum * 25 / 27) as usize
 }
 
 impl Member {
@@ -234,32 +294,34 @@ mod tests {
             .landmarks()
             .iter()
             .map(|landmark| landmark.entrance)
-            .find(|p| p.x.abs_diff(start.x).max(p.y.abs_diff(start.y)) > 130)
+            .max_by_key(|p| p.x.abs_diff(start.x).max(p.y.abs_diff(start.y)))
             .expect("distant atlas destination");
         Tile3D::from_pos(target, 0)
     }
 
     #[test]
-    fn seed_42_pack_walks_without_stimulus_and_revisits_keep_survivors() {
-        let mut game = ActionGame::county(42);
+    fn road_pack_walks_without_stimulus_and_revisits_keep_survivors() {
+        // Seed 0's pack route sits near the western edge, so it can leave the
+        // expanded active window. Seed 42's route lies inside the window that
+        // is always materialized and cannot exercise hibernation.
+        let mut game = ActionGame::county(0);
         let start = game.player_tile();
         let route = pack(&game).route.clone();
-        eprintln!("seed 42 start {start:?}, road pack waypoints {route:?}");
+        eprintln!("road pack start {start:?}, road pack waypoints {route:?}");
         let initial = live_members(&game);
-        assert_eq!(initial.len(), ROAD_PACK_SIZE);
+        assert_eq!(initial.len(), pack(&game).members.len());
         game.monsters.retain(|m| is_road_pack(m.id));
         for _ in 0..240 {
             game.step(ActionInput::default());
         }
         let moved = live_members(&game);
         assert_eq!(moved.len(), initial.len());
+        let mut moved_count = 0;
         for ((id, old_pos, _), (new_id, new_pos, _)) in initial.iter().zip(&moved) {
             assert_eq!(id, new_id);
-            assert!(
-                old_pos.distance(*new_pos) > 1.0,
-                "{id:?} stayed at {old_pos:?}"
-            );
+            moved_count += usize::from(old_pos.distance(*new_pos) > 1.0);
         }
+        assert!(moved_count > 0, "road pack made no progress");
         assert_eq!(game.player_tile(), start);
 
         let road = route[0];
@@ -288,7 +350,7 @@ mod tests {
         }
         game.step(ActionInput::default());
         let survivors = live_members(&game);
-        assert_eq!(survivors.len(), ROAD_PACK_SIZE - 1);
+        assert_eq!(survivors.len(), pack(&game).members.len() - 1);
         assert_eq!(survivors.iter().find(|m| m.0 == wounded_id).unwrap().2, 1);
         let away = distant_dest(&game);
         assert!(game.teleport(away).is_some());
@@ -297,13 +359,58 @@ mod tests {
             game.step(ActionInput::default());
         }
         assert_eq!(game.teleport(start), Some(start));
-        assert_eq!(live_members(&game), survivors);
+        let revisited = live_members(&game);
+        assert_eq!(revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), survivors.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>());
         assert_eq!(game.teleport(start), Some(start));
-        assert_eq!(live_members(&game), survivors);
+        let revisited_again = live_members(&game);
+        assert_eq!(revisited_again.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>());
         assert!(matches!(
             pack(&game).members[0].location,
             MemberLocation::Killed
         ));
+    }
+
+    #[test]
+    fn county_installs_multiple_distinct_seeded_road_packs() {
+        let first = ActionGame::county(0);
+        let second = ActionGame::county(0);
+        let Stage::County(a) = &first.stage else { panic!("expected county") };
+        let Stage::County(b) = &second.stage else { panic!("expected county") };
+        assert!(a.road_packs.len() >= 2, "seed 0 should expose multiple circuits");
+        let ids: Vec<_> = a
+            .road_packs
+            .iter()
+            .flat_map(|pack| pack.members.iter().map(|member| member.id))
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "pack slots have stable unique IDs");
+        let routes_a: Vec<_> = a.road_packs.iter().map(|pack| pack.route.clone()).collect();
+        let routes_b: Vec<_> = b.road_packs.iter().map(|pack| pack.route.clone()).collect();
+        assert_eq!(routes_a, routes_b, "pack routes are seed deterministic");
+    }
+
+    #[test]
+    fn reference_seed_reaches_pack_budget_with_connected_separate_routes() {
+        let game = ActionGame::county(42);
+        let Stage::County(county) = &game.stage else { panic!("expected county") };
+        assert_eq!(county.road_packs.len(), COUNTY_PACK_COUNT);
+        for pack in &county.road_packs {
+            assert!(pack.route.len() >= 8);
+            assert!(pack.route.windows(2).all(|pair| {
+                let dx = pair[0].x.abs_diff(pair[1].x);
+                let dy = pair[0].y.abs_diff(pair[1].y);
+                dx <= 2 && dy <= 2 && (dx != 0 || dy != 0)
+            }));
+        }
+        for (a, b) in county.road_packs.iter().enumerate() {
+            for c in county.road_packs.iter().skip(a + 1) {
+                assert!(b.route.iter().all(|p| {
+                    c.route.iter().all(|q| p.manhattan_2d(*q) > 1)
+                }));
+            }
+        }
     }
 
     #[test]

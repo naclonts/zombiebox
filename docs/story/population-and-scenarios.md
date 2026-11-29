@@ -2,13 +2,13 @@
 
 ## First playable milestone
 
-On a normal county run, the player can walk from the starting neighborhood to an occupied building and see who holds it. Farther along a road, a patrol moves even when the player makes no noise. Bring an enemy within sight of the guards and the two sides fight. Leave by motorcycle or atlas and come back to find the survivors. From the same game menu, start Birch Street as a separate authored area with its own roster, weather, fixtures and objective.
+The current MVP places multiple infected road packs in a seeded county. They move without player stimulus, retain their members and casualties during a run, and can be revisited by walking, motorcycle or atlas. From the same scenario registry, start Birch Street as a separate authored area and select an edited example. A small survivor pack is optional for this cut.
 
-Friendly groups defend their site or follow their patrol and engage nearby enemies. Recruitment belongs to the campaign. Birch Street's chosen objective is a rendezvous. Read the starter house directory and reach the fuel price sign at the gas station. If the directory breaks, the HUD reveals the meeting place. If the pylon breaks, its original position still marks the rendezvous. Player death takes precedence over arrival.
+Birch Street's chosen objective is a rendezvous. Read the starter house directory and reach the fuel price sign at the gas station. If the directory breaks, the HUD reveals the meeting place. If the pylon breaks, its original position still marks the rendezvous. Player death takes precedence over arrival.
 
-This is an implementation proposal for the real-time Rust action game on browser and offline Android. The scenario manifest, semantic bindings and event-driven objectives follow the [story architecture](architecture.md) and [Birch Street authoring note](plan.md). Spot's command behavior has its own [implementation and verification record](../npc/implementation-plan.md).
+The sections below retain the broader implementation proposal as follow-on work: allied lookouts, occupied sites, security patrols, faction combat, recruitment and a general story framework are not required for this MVP. The scenario manifest and future semantic bindings follow the [story architecture](architecture.md) and [Birch Street authoring note](plan.md). Spot's command behavior has its own [implementation and verification record](../npc/implementation-plan.md).
 
-### Starting encounter set
+### Proposed follow-on encounter set
 
 The following names, sizes and placement targets are proposed playtest data. The interesting part to tune is who the player encounters on a trip and what they see that group doing.
 

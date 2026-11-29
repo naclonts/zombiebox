@@ -381,6 +381,40 @@ impl ActorAnimator {
                 None,
             );
         }
+        // County survivor packs reuse the human survivor rig, but are emitted
+        // as independent tinted actors so they remain readable as allies.
+        for survivor in &scene.survivors {
+            let before: BTreeMap<ActorPart, usize> = out
+                .iter()
+                .map(|(part, instances)| (*part, instances.len()))
+                .collect();
+            let root = Mat4::from_translation(Vec3::new(
+                survivor.pose.position.x,
+                survivor.pose.floor as f32 * zombiebox_core::FLOOR_H,
+                survivor.pose.position.y,
+            )) * Mat4::from_rotation_y(survivor.pose.facing.x.atan2(survivor.pose.facing.y));
+            draw_survivor(
+                &mut out,
+                root,
+                self.phase + survivor.variant as f32 * 0.7,
+                0.6,
+                0.0,
+                0.0,
+                None,
+                actor_meta(survivor.pose.floor),
+                CombatPose::Ready,
+                false,
+                InteractionPose::default(),
+                0.0,
+                None,
+            );
+            for (part, instances) in &mut out {
+                let start = before.get(part).copied().unwrap_or(0);
+                for instance in instances.iter_mut().skip(start) {
+                    instance.color_tint = [0.35, 0.85, 0.52, 1.0];
+                }
+            }
+        }
         if let (Some(camera), Some(part), None) = (&self.first_person, weapon, mounted) {
             let view_meta = VertexMeta::DEFAULT
                 .with_tag(GeometryTag::Actor)

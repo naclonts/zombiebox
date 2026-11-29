@@ -514,6 +514,9 @@ fn static_route(path: &str) -> Vec<u8> {
 
 fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
     let path = path.split('?').next().unwrap_or(path);
+    if path == "/api/scenarios" {
+        return response_conn(200, "application/json", zombiebox_core::scenario::SCENARIO_CATALOG_JSON.as_bytes(), keep_alive);
+    }
     if let Some(id) = path
         .strip_prefix("/api/action/readable/")
         .and_then(|v| v.parse::<u8>().ok())
@@ -679,7 +682,7 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
     for (k, v) in fields {
         match k {
             "mode" => {
-                if !matches!(v, "county" | "birch" | "rain") {
+                if zombiebox_core::scenario::scenario(v).is_none() {
                     return response_conn(400, "text/plain", b"invalid mode\n", keep_alive);
                 }
                 mode = v;
@@ -719,19 +722,25 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
         return response_conn(400, "text/plain", b"incomplete coordinates\n", keep_alive);
     }
 
-    let mut game = match mode {
-        "birch" => ActionGame::residential(seed),
-        "rain" => match ActionGame::rain_trial(seed) {
+    use zombiebox_core::scenario::ScenarioBackend;
+    let selected = zombiebox_core::scenario::scenario(mode).expect("validated scenario");
+    let mut game = match selected.backend {
+        ScenarioBackend::Birch => ActionGame::residential(seed),
+        ScenarioBackend::BirchEdited => match zombiebox_core::scenario::edited_birch(seed) {
+            Ok(game) => game,
+            Err(message) => return response_conn(422, "text/plain", message.as_bytes(), keep_alive),
+        },
+        ScenarioBackend::Rain => match ActionGame::rain_trial(seed) {
             Ok((game, _)) => game,
             Err(message) => {
                 return response_conn(422, "text/plain", message.as_bytes(), keep_alive);
             }
         },
-        _ => ActionGame::county_with_world(state.county_world(seed)),
+        ScenarioBackend::County => ActionGame::county_with_world(state.county_world(seed)),
     };
 
     let mut snapped = false;
-    if mode == "county"
+    if selected.atlas
         && let (Some(tx), Some(ty)) = (x, y)
     {
         let target = Tile3D::new(tx, ty, floor);
@@ -1824,6 +1833,23 @@ mod tests {
             split.game.player_pose(),
             "the final same-request tick should use the neutralized input after recovery expires"
         );
+    }
+
+    #[test]
+    fn catalog_serves_and_launches_exact_ids() {
+        let response = static_route("/api/scenarios");
+        let (head, body) = split_http_response(&response);
+        assert!(head.contains("200"));
+        let body = std::str::from_utf8(body).unwrap();
+        assert!(body.contains("birch-edited"));
+        let mut state = HostState::default();
+        for id in ["county", "birch", "birch-edited", "rain"] {
+            let body = format!("mode={id}&seed=42");
+            let response = route("POST", "/api/action/runs", body.as_bytes(), &mut state);
+            assert!(split_http_response(&response).0.contains("201"), "{id}");
+        }
+        let response = route("POST", "/api/action/runs", b"mode=unknown&seed=42", &mut state);
+        assert!(split_http_response(&response).0.contains("400"));
     }
 
     #[test]

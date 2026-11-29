@@ -36,148 +36,88 @@ pub(super) const MAX_DYNAMIC_FLASHES: usize = 32;
 mod roster;
 const EXTERIOR_MAP: &str = include_str!("../../../../content/story/scenarios/birch/exterior.txt");
 
-struct HouseBlueprint {
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HouseDef {
     id: BuildingId,
+    x: usize, y: usize, width: usize, height: usize,
+    front_door: [usize; 2],
+    f0: Vec<String>, f1: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BirchContent {
+    schema_version: u16,
+    houses: Vec<HouseDef>,
+    streetlights: Vec<[usize; 2]>,
+    porch_lights: Vec<[usize; 2]>,
+    caches: Vec<[usize; 3]>,
+    pub(super) spawn: [usize; 2],
+    canopy: [usize; 4],
+    service: [usize; 4],
+    service_lamp: [usize; 2],
+    pub(super) pylon: [usize; 2],
+    pub(super) pumps: Vec<[usize; 2]>,
+    pub(super) panel: [usize; 2],
+    pub(super) sprinkler_tiles: Vec<[usize; 2]>,
+    pub(super) group_export: String,
+    #[serde(skip)] exterior: String,
+    #[serde(skip)] members: Vec<roster::Member>,
+    #[serde(skip)] pub(super) objective: Option<super::objectives::ObjectiveDef>,
+}
+
+impl BirchContent {
+    pub(crate) fn parse(block: &str, exterior: &str, roster: &str, objective: &str) -> Result<Self, String> {
+        let mut data: Self = serde_json::from_str(block).map_err(|e| format!("block: {e}"))?;
+        if data.schema_version != 1 { return Err(format!("unsupported block schema {}", data.schema_version)); }
+        let valid = |p: [usize; 2]| p[0] < BLOCK_WIDTH && p[1] < BLOCK_HEIGHT;
+        let rect = |r: [usize; 4]| r[2] >= 3 && r[3] >= 3 && r[0].checked_add(r[2]).is_some_and(|v| v <= BLOCK_WIDTH) && r[1].checked_add(r[3]).is_some_and(|v| v <= BLOCK_HEIGHT);
+        if !rect(data.canopy) || !rect(data.service) || !valid(data.spawn) || !valid(data.service_lamp) || !valid(data.pylon) || !valid(data.panel) || data.pumps.len() != 2 || data.caches.len() != 8 || data.caches.iter().any(|p| p[0] >= BLOCK_WIDTH || p[1] >= BLOCK_HEIGHT || p[2] >= NUM_FLOORS) || data.pumps.iter().chain(&data.sprinkler_tiles).chain(&data.streetlights).chain(&data.porch_lights).any(|p| !valid(*p)) || data.group_export.is_empty() {
+            return Err("invalid Birch placement or empty group".into());
+        }
+        if data.houses.len() != HOUSE_BLUEPRINTS.len() { return Err("expected three house definitions".into()); }
+        for (i, house) in data.houses.iter().enumerate() {
+            if house.id as usize != i + 1 || !rect([house.x, house.y, house.width, house.height]) || !valid(house.front_door)
+                || [&house.f0, &house.f1].iter().any(|floor| floor.len() != house.height || floor.iter().any(|row| row.len() != house.width || !row.bytes().all(|c| b"P#WODidUV.k,ctqsb".contains(&c)))) {
+                return Err(format!("invalid house {} geometry", house.id));
+            }
+            for y in 0..house.height { for x in 0..house.width {
+                let up = house.f0[y].as_bytes()[x] == b'U';
+                let down = house.f1[y].as_bytes()[x] == b'V';
+                if up != down || (up && (x == 0 || !b".k,".contains(&house.f0[y].as_bytes()[x - 1]) || !b".k,".contains(&house.f1[y].as_bytes()[x - 1]))) {
+                    return Err(format!("invalid stairs in house {}", house.id));
+                }
+            }}
+        }
+        let rows: Vec<_> = exterior.lines().collect();
+        if rows.len() != BLOCK_HEIGHT || rows.iter().any(|row| row.len() != BLOCK_WIDTH || !row.bytes().all(|c| b"Rs dpg.LTfbmMcS".contains(&c) && c != b' ')) {
+            return Err("invalid Birch exterior dimensions or glyph".into());
+        }
+        data.exterior = exterior.to_owned();
+        data.members = roster::parse(roster)?;
+        data.objective = Some(serde_json::from_str(objective).map_err(|e| format!("objective: {e}"))?);
+        Ok(data)
+    }
+    pub(super) fn bundled() -> Self {
+        Self::parse(include_str!("../../../../content/story/scenarios/birch/block.json"), EXTERIOR_MAP, include_str!("../../../../content/story/scenarios/birch/roster.json"), include_str!("../../../../content/story/scenarios/birch/objective.json")).expect("valid bundled Birch content")
+    }
+}
+
+struct HouseAppearance {
     name: &'static str,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
     style: BuildingStyle,
     wall_mat: Material,
     corner_mat: Material,
-    front_door: (usize, usize),
-    f0: &'static [&'static str],
-    f1: &'static [&'static str],
 }
 
-// House blueprint legend:
-//   'P' = Corner Pillar (corner_mat, load_bearing on F0)
-//   '#' = Exterior Wall (wall_mat, load_bearing on F0)
-//   'W' = Exterior Window (Glass)
-//   'O' = Open Exterior Door (WoodDoor)
-//   'D' = Closed Exterior Door (WoodDoor)
-//   'i' = Interior Wall (Drywall)
-//   'd' = Closed Interior Door (WoodDoor)
-//   'U' = StairsUp (WoodFloor, landing West (-1, 0))
-//   'V' = StairsDown (WoodFloor, landing West (-1, 0))
-//   '.' = WoodFloor (Empty)
-//   'k' = KitchenTile (Empty)
-//   ',' = Carpet (Empty)
-//   'c' = Counter on KitchenTile
-//   't' = Table on WoodFloor
-//   'q' = Table on KitchenTile
-//   's' = Sofa on WoodFloor
-//   'b' = Bed on Carpet
-const HOUSE_BLUEPRINTS: [HouseBlueprint; 3] = [
-    // House 1 — Birch Bungalow: 9x8 at local (5, 16)
-    // Front open door (9, 23), stairs (12, 21), Cache 1 (7, 20, F0), Cache 2 (11, 17, F1)
-    HouseBlueprint {
-        id: 1,
-        name: "Birch Bungalow",
-        x: 5,
-        y: 16,
-        width: 9,
-        height: 8,
-        style: BuildingStyle::BirchSage,
-        wall_mat: Material::WoodSiding,
-        corner_mat: Material::WoodSiding,
-        front_door: (9, 23),
-        f0: &[
-            "P#W###D#P", // y=16: N window (7,16), back door (11,16)
-            "#ckqi...#", // y=17: Kitchen (6..=8,17..=18), counter (6,17), table (8,17)
-            "Wkkkd...W", // y=18: W window (5,18), interior door (9,18), E window (13,18)
-            "#iiii...#", // y=19: Interior divider wall
-            "#s...t..#", // y=20: Living room: sofa (6,20), Cache 1 at (7,20), table (10,20)
-            "W......U#", // y=21: W window (5,21), StairsUp (12,21), clear west landing (11,21)
-            "#.......#", // y=22: Clear front entry
-            "P#W#O#W#P", // y=23: Open front door (9,23), windows (7,23) & (11,23)
-        ],
-        f1: &[
-            "P#W#####P", // y=16: N window (7,16)
-            "#b,,it..#", // y=17: Master bedroom (6..=8), Study (10..=12,17..=18): table (10,17), Cache 2 (11,17)
-            "#,,,i...W", // y=18: E window (13,18)
-            "#,,,iidi#", // y=19: Study interior door (11,19)
-            "W,,,i...#", // y=20: W window (5,20)
-            "#,,,d..V#", // y=21: Master bedroom door (9,21), StairsDown (12,21), clear west landing (11,21)
-            "#t,,i...#", // y=22: SW desk (6,22)
-            "P#W###W#P", // y=23: S windows (7,23) & (11,23)
-        ],
-    },
-    // House 2 — Elm Corner Duplex: 10x9 at local (20, 15)
-    // Front doors (22, 23) & (27, 23), stairs (28, 17), Cache 3 (26, 17, F0), Cache 4 (22, 21, F1)
-    HouseBlueprint {
-        id: 2,
-        name: "Elm Corner Duplex",
-        x: 20,
-        y: 15,
-        width: 10,
-        height: 9,
-        style: BuildingStyle::ColonialBrick,
-        wall_mat: Material::BrickMasonry,
-        corner_mat: Material::BrickMasonry,
-        front_door: (22, 23),
-        f0: &[
-            "P#W##W#D#P", // y=15: N windows (22,15),(25,15), back door (27,15)
-            "#ckqi...c#", // y=16: W kitchenette (21..=23,16..=17), E unit north (25..=28,16..=19)
-            "Wkkki...U#", // y=17: W window (20,17), Cache 3 (26,17), landing (27,17), StairsUp (28,17)
-            "#idii....W", // y=18: Interior door (22,18), E window (29,18)
-            "#...d....#", // y=19: Duplex connecting door (24,19)
-            "W...iidii#", // y=20: W window (20,20), East divider with door (26,20)
-            "#s..i....W", // y=21: W lounge sofa (21,21), E window (29,21)
-            "#...i...s#", // y=22: Clear entries, E sofa (28,22)
-            "P#D##W#D#P", // y=23: Front doors (22,23) & (27,23), window (25,23)
-        ],
-        f1: &[
-            "P#W###W##P", // y=15: N windows (22,15),(26,15)
-            "#b,,i....#", // y=16: NW bedroom (21..=23,16..=18), NE landing (25..=28,16..=19)
-            "W,,,d...V#", // y=17: W window (20,17), door (24,17), landing (27,17), StairsDown (28,17)
-            "#,,,i....W", // y=18: E window (29,18)
-            "#idii....#", // y=19: Door (22,19) to SW study
-            "W...iidii#", // y=20: W window (20,20), door (26,20) to SE bedroom
-            "#...i,,,,W", // y=21: SW study Cache 4 (22,21), SE bedroom (25..=28,21..=22), E window (29,21)
-            "#..ti,,,b#", // y=22: SW desk (23,22), SE bed (28,22)
-            "P#W###W##P", // y=23: S windows (22,23),(26,23)
-        ],
-    },
-    // House 3 — Oak Ridge Split-Level: 10x8 at local (6, 2)
-    // Corner pillars BrickMasonry, walls WoodSiding, front door (10, 9), stairs (14, 5),
-    // Cache 5 (8, 4, F1), Cache 6 (13, 4, F0)
-    HouseBlueprint {
-        id: 3,
-        name: "Oak Ridge Split-Level",
-        x: 6,
-        y: 2,
-        width: 10,
-        height: 8,
-        style: BuildingStyle::BlueClapboard,
-        wall_mat: Material::WoodSiding,
-        corner_mat: Material::BrickMasonry,
-        front_door: (10, 9),
-        f0: &[
-            "P#W####W#P", // y=2: N windows (8,2),(13,2)
-            "#s...ickc#", // y=3: Living sofa (7,3), Kitchen counters (12,3),(14,3)
-            "#....dkkk#", // y=4: Interior door (11,4), Kitchen Cache 6 (13,4)
-            "D....i..U#", // y=5: W ext door (6,5), StairsUp (14,5), landing (13,5)
-            "#..t.idii#", // y=6: Table (9,6), door (12,6) to SE dining
-            "W....d...W", // y=7: W window (6,7), door (11,7), E window (15,7)
-            "#....i.t.#", // y=8: SE dining table (13,8)
-            "P#W#D#W##P", // y=9: S windows (8,9),(12,9), front door (10,9)
-        ],
-        f1: &[
-            "P#W####W#P", // y=2: N windows (8,2),(13,2)
-            "#b,,,i...#", // y=3: Master Suite NW (7..=10,3..=5): bed (7,3); NE hall (12..=14,3..=5)
-            "#,,,,d...#", // y=4: Cache 5 Rocket Launcher (8,4), door (11,4)
-            "W,,,,i..V#", // y=5: W window (6,5), StairsDown (14,5), landing (13,5)
-            "#idiiidii#", // y=6: Doors (8,6) & (12,6) to south bedrooms
-            "W,,,,i,,,W", // y=7: W window (6,7), E window (15,7)
-            "#,,,bi,,b#", // y=8: SW bed (10,8), SE bed (14,8)
-            "P#W###W##P", // y=9: S windows (8,9),(12,9)
-        ],
-    },
+const HOUSE_BLUEPRINTS: [HouseAppearance; 3] = [
+    HouseAppearance { name: "Birch Bungalow", style: BuildingStyle::BirchSage, wall_mat: Material::WoodSiding, corner_mat: Material::WoodSiding },
+    HouseAppearance { name: "Elm Corner Duplex", style: BuildingStyle::ColonialBrick, wall_mat: Material::BrickMasonry, corner_mat: Material::BrickMasonry },
+    HouseAppearance { name: "Oak Ridge Split-Level", style: BuildingStyle::BlueClapboard, wall_mat: Material::WoodSiding, corner_mat: Material::BrickMasonry },
 ];
 
-// Streetlights (6) at exact local coordinates specified for the residential block.
+#[cfg(test)]
 const STREETLIGHT_POSITIONS: [(usize, usize); 7] = [
     (16, 26),
     (18, 28),
@@ -188,8 +128,6 @@ const STREETLIGHT_POSITIONS: [(usize, usize); 7] = [
     (26, 5),
 ];
 
-// Porch lights (5): House 1 front, House 2 west & east fronts, House 3 front, NE Park shed.
-const PORCH_LIGHT_POSITIONS: [(usize, usize); 5] = [(9, 23), (22, 23), (27, 23), (10, 9), (26, 5)];
 
 /// Material specification `(Material, max_hp)` for any tile kind.
 pub fn tile_spec(kind: TileKind, wall_mat: Material) -> (Material, u16) {
@@ -406,10 +344,16 @@ pub struct ResidentialBlock {
     light_cache: RefCell<StaticLightCache>,
     terrain_version: u64,
     pending_collapses: Vec<Tile3D>,
+    spawn: [usize; 2],
+    houses: Vec<HouseDef>,
 }
 
 impl ResidentialBlock {
     pub fn new(world: &World, seed: u64) -> Self {
+        Self::from_content(world, seed, &BirchContent::bundled())
+    }
+
+    pub(super) fn from_content(world: &World, seed: u64, content: &BirchContent) -> Self {
         let wake = world.wake_position();
         let cx = wake.x.div_euclid(CHUNK_SIZE) * CHUNK_SIZE;
         let cy = wake.y.div_euclid(CHUNK_SIZE) * CHUNK_SIZE;
@@ -431,14 +375,16 @@ impl ResidentialBlock {
             }),
             terrain_version: 1,
             pending_collapses: Vec::new(),
+            spawn: content.spawn,
+            houses: content.houses.clone(),
         };
 
-        block.stamp_exterior();
+        block.stamp_exterior(content);
         block.stamp_houses();
         block.buildings.rotate_left(2);
-        block.init_lights();
-        block.init_caches();
-        block.init_monster_spawns();
+        block.init_lights(content);
+        block.init_caches(content);
+        block.init_monster_spawns(&content.members);
         block.apply_seeded_scatter(seed);
         block.recompute_rooms();
         block
@@ -449,19 +395,19 @@ impl ResidentialBlock {
     }
 
     pub fn player_spawn(&self) -> Tile3D {
-        self.local_to_world(9, 25, 0)
+        self.local_to_world(self.spawn[0], self.spawn[1], 0)
     }
 
     pub fn starter_house(&self) -> House {
-        let bp = &HOUSE_BLUEPRINTS[0];
+        let bp = &self.houses[0];
         House {
             x: self.origin.x + bp.x as i32,
             y: self.origin.y + bp.y as i32,
             width: bp.width as i32,
             height: bp.height as i32,
             door: Position::new(
-                self.origin.x + bp.front_door.0 as i32,
-                self.origin.y + bp.front_door.1 as i32,
+                self.origin.x + bp.front_door[0] as i32,
+                self.origin.y + bp.front_door[1] as i32,
             ),
         }
     }
@@ -822,13 +768,13 @@ impl ResidentialBlock {
         Some((lx as usize, ly as usize, tile.floor as usize))
     }
 
-    fn stamp_exterior(&mut self) {
+    fn stamp_exterior(&mut self, content: &BirchContent) {
         assert_eq!(
-            EXTERIOR_MAP.lines().count(),
+            content.exterior.lines().count(),
             BLOCK_HEIGHT,
             "birch/exterior.txt height"
         );
-        for (ly, row) in EXTERIOR_MAP.lines().enumerate() {
+        for (ly, row) in content.exterior.lines().enumerate() {
             assert_eq!(row.len(), BLOCK_WIDTH, "birch/exterior.txt row {ly}");
             for (lx, ch) in row.bytes().enumerate() {
                 let cell = self.cell_mut(lx, ly, 0);
@@ -860,7 +806,7 @@ impl ResidentialBlock {
         // Open, flat canopy over the forecourt. Its cells retain their authored
         // ground surfaces and contents, while the building roof supplies the
         // actual overhead support used by rain and rendering queries.
-        let (x, y, width, height) = (21usize, 5usize, 7usize, 4usize);
+        let [x, y, width, height] = content.canopy;
         let (wx, wy) = (self.origin.x + x as i32, self.origin.y + y as i32);
         let (wings, wing_count) =
             BuildingInfo::single_wing_array(wx, wy, width as i32, height as i32, 1);
@@ -887,7 +833,7 @@ impl ResidentialBlock {
 
         // Compact service kiosk faces the pump apron. It gives the sprinkler
         // control and electrical service panel a genuinely indoor fire route.
-        let (kx, ky, kw, kh) = (20usize, 1usize, 4usize, 4usize);
+        let [kx, ky, kw, kh] = content.service;
         let (kwx, kwy) = (self.origin.x + kx as i32, self.origin.y + ky as i32);
         let (wings, wing_count) =
             BuildingInfo::single_wing_array(kwx, kwy, kw as i32, kh as i32, 1);
@@ -934,13 +880,14 @@ impl ResidentialBlock {
                 }
             }
         }
-        let service_lamp = self.cell_mut(26, 5, 0);
+        let service_lamp = self.cell_mut(content.service_lamp[0], content.service_lamp[1], 0);
         service_lamp.surface = Surface::Sidewalk;
         service_lamp.set_kind(TileKind::Streetlight, Material::MetalPole);
     }
 
     fn stamp_houses(&mut self) {
-        for bp in &HOUSE_BLUEPRINTS {
+        for bp in self.houses.clone() {
+            let appearance = &HOUSE_BLUEPRINTS[(bp.id - 1) as usize];
             self.buildings.push(BuildingInfo {
                 id: bp.id,
                 uid: BuildingUid::from_coords(
@@ -948,16 +895,16 @@ impl ResidentialBlock {
                     self.origin.y + bp.y as i32,
                     bp.id,
                 ),
-                name: bp.name,
+                name: appearance.name,
                 x: self.origin.x + bp.x as i32,
                 y: self.origin.y + bp.y as i32,
                 width: bp.width as i32,
                 height: bp.height as i32,
                 floors: NUM_FLOORS as u8,
-                style: bp.style,
+                style: appearance.style,
                 front_door: Position::new(
-                    self.origin.x + bp.front_door.0 as i32,
-                    self.origin.y + bp.front_door.1 as i32,
+                    self.origin.x + bp.front_door[0] as i32,
+                    self.origin.y + bp.front_door[1] as i32,
                 ),
                 foundation_z: 0.0,
                 wings: {
@@ -973,7 +920,7 @@ impl ResidentialBlock {
                 wing_count: 1,
             });
 
-            for (floor, grid) in [bp.f0, bp.f1].iter().enumerate() {
+            for (floor, grid) in [&bp.f0, &bp.f1].iter().enumerate() {
                 debug_assert_eq!(grid.len(), bp.height);
                 for (by, row) in grid.iter().enumerate() {
                     debug_assert_eq!(row.len(), bp.width);
@@ -988,21 +935,21 @@ impl ResidentialBlock {
                             b'P' => (
                                 Surface::WoodFloor,
                                 TileKind::Pillar,
-                                bp.corner_mat,
+                                appearance.corner_mat,
                                 floor == 0,
                                 (0, 0),
                             ),
                             b'#' => (
                                 Surface::WoodFloor,
                                 TileKind::ExteriorWall,
-                                bp.wall_mat,
+                                appearance.wall_mat,
                                 floor == 0,
                                 (0, 0),
                             ),
                             b'W' => (
                                 Surface::WoodFloor,
                                 TileKind::Window,
-                                bp.wall_mat,
+                                appearance.wall_mat,
                                 false,
                                 (0, 0),
                             ),
@@ -1012,7 +959,7 @@ impl ResidentialBlock {
                                     open: true,
                                     exterior: true,
                                 },
-                                bp.wall_mat,
+                                appearance.wall_mat,
                                 false,
                                 (0, 0),
                             ),
@@ -1022,7 +969,7 @@ impl ResidentialBlock {
                                     open: false,
                                     exterior: true,
                                 },
-                                bp.wall_mat,
+                                appearance.wall_mat,
                                 false,
                                 (0, 0),
                             ),
@@ -1129,8 +1076,8 @@ impl ResidentialBlock {
         }
     }
 
-    fn init_lights(&mut self) {
-        for &(lx, ly) in &STREETLIGHT_POSITIONS {
+    fn init_lights(&mut self, content: &BirchContent) {
+        for &[lx, ly] in &content.streetlights {
             self.static_lights.push(StaticLight {
                 lx,
                 ly,
@@ -1141,7 +1088,7 @@ impl ResidentialBlock {
                 kind: LightKind::Streetlight,
             });
         }
-        for &(lx, ly) in &PORCH_LIGHT_POSITIONS {
+        for &[lx, ly] in &content.porch_lights {
             self.static_lights.push(StaticLight {
                 lx,
                 ly,
@@ -1154,12 +1101,9 @@ impl ResidentialBlock {
         }
     }
 
-    fn init_caches(&mut self) {
+    fn init_caches(&mut self, content: &BirchContent) {
         struct CacheSpec {
             id: CacheId,
-            lx: usize,
-            ly: usize,
-            floor: Floor,
             kind: CacheKind,
             loot: CacheLoot,
         }
@@ -1167,9 +1111,6 @@ impl ResidentialBlock {
         let specs = [
             CacheSpec {
                 id: 0,
-                lx: 10,
-                ly: 24,
-                floor: 0,
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
                     weapon: Some(Weapon::Axe),
@@ -1178,9 +1119,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 1,
-                lx: 7,
-                ly: 20,
-                floor: 0,
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
                     weapon: Some(Weapon::Pistol),
@@ -1190,9 +1128,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 2,
-                lx: 11,
-                ly: 17,
-                floor: 1,
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
                     medkits: 1,
@@ -1202,9 +1137,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 3,
-                lx: 26,
-                ly: 17,
-                floor: 0,
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
                     weapon: Some(Weapon::Shotgun),
@@ -1214,9 +1146,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 4,
-                lx: 22,
-                ly: 21,
-                floor: 1,
                 kind: CacheKind::Ammo,
                 loot: CacheLoot {
                     pistol_ammo: 8,
@@ -1226,9 +1155,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 5,
-                lx: 8,
-                ly: 4,
-                floor: 1,
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
                     weapon: Some(Weapon::RocketLauncher),
@@ -1238,9 +1164,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 6,
-                lx: 13,
-                ly: 4,
-                floor: 0,
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
                     medkits: 1,
@@ -1250,9 +1173,6 @@ impl ResidentialBlock {
             },
             CacheSpec {
                 id: 7,
-                lx: 26,
-                ly: 6,
-                floor: 0,
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
                     weapon: Some(Weapon::Flamethrower),
@@ -1264,10 +1184,10 @@ impl ResidentialBlock {
             },
         ];
 
-        for spec in specs {
+        for (spec, &[x, y, floor]) in specs.into_iter().zip(&content.caches) {
             self.caches.push(SupplyCache {
                 id: spec.id,
-                pos: self.local_to_world(spec.lx, spec.ly, spec.floor),
+                pos: self.local_to_world(x, y, floor as Floor),
                 kind: spec.kind,
                 loot: spec.loot,
                 opened: false,
@@ -1275,8 +1195,8 @@ impl ResidentialBlock {
         }
     }
 
-    fn init_monster_spawns(&mut self) {
-        for member in roster::members() {
+    fn init_monster_spawns(&mut self, members: &[roster::Member]) {
+        for member in members {
             let [x, y, floor] = member.at;
             self.monster_spawns.push(MonsterSpawn {
                 id: super::MonsterId(member.id.into()),
@@ -1318,7 +1238,7 @@ impl ResidentialBlock {
         if world_tile.x.abs_diff(spawn.x) <= 2 && world_tile.y.abs_diff(spawn.y) <= 2 {
             return false;
         }
-        for bp in &HOUSE_BLUEPRINTS {
+        for bp in &self.houses {
             let min_x = bp.x.saturating_sub(2);
             let max_x = bp.x + bp.width + 1;
             let min_y = bp.y.saturating_sub(2);
@@ -2370,6 +2290,18 @@ mod tests {
         let world = World::birch_street(seed);
         let block = ResidentialBlock::new(&world, seed);
         (world, block)
+    }
+
+    #[test]
+    fn authored_content_rejects_invalid_geometry_and_links() {
+        let source = include_str!("../../../../content/story/scenarios/birch/block.json");
+        let roster = include_str!("../../../../content/story/scenarios/birch/roster.json");
+        let objective = include_str!("../../../../content/story/scenarios/birch/objective.json");
+        assert!(BirchContent::parse(source, EXTERIOR_MAP, roster, objective).is_ok());
+        assert!(BirchContent::parse(source, &EXTERIOR_MAP.replace('R', "?"), roster, objective).is_err());
+        assert!(BirchContent::parse(&source.replace("\"schema_version\": 1", "\"schema_version\": 2"), EXTERIOR_MAP, roster, objective).is_err());
+        assert!(BirchContent::parse(&source.replace("W......U#", "W.......#"), EXTERIOR_MAP, roster, objective).is_err());
+        assert!(BirchContent::parse(source, EXTERIOR_MAP, roster, "{} ").is_err());
     }
 
     #[test]

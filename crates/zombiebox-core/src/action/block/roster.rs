@@ -1,6 +1,6 @@
 use super::{BLOCK_HEIGHT, BLOCK_WIDTH, MonsterKind, NUM_FLOORS};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::OnceLock};
+use std::collections::HashSet;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +18,7 @@ pub(super) struct Member {
     pub at: [usize; 3],
 }
 
-fn parse(source: &str) -> Result<Vec<Member>, String> {
+pub(super) fn parse(source: &str) -> Result<Vec<Member>, String> {
     let roster: Roster = serde_json::from_str(source).map_err(|e| e.to_string())?;
     if roster.schema_version != 1 {
         return Err(format!(
@@ -45,16 +45,6 @@ fn parse(source: &str) -> Result<Vec<Member>, String> {
         }
     }
     Ok(roster.members)
-}
-
-pub(super) fn members() -> &'static [Member] {
-    static MEMBERS: OnceLock<Vec<Member>> = OnceLock::new();
-    MEMBERS.get_or_init(|| {
-        parse(include_str!(
-            "../../../../../content/story/scenarios/birch/roster.json"
-        ))
-        .unwrap_or_else(|error| panic!("birch/roster.json: {error}"))
-    })
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use super::{Monster, MonsterId, ObjectiveKind, Pose, PropAnchor, Tile3D};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ObjectiveDef {
     ReadThenReach {

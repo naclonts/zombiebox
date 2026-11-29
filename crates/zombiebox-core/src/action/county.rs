@@ -1,6 +1,7 @@
 //! Streaming `512 × 512 × 3` procedural county runtime implementing `CombatWorld`.
 
 mod road_pack;
+mod survivor_pack;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,7 +22,8 @@ use crate::{
 use super::ai::Monster;
 use super::prop_catalog::PropId;
 use super::props::{CellAttachment, PropFacing, PropSpan};
-use road_pack::{RoadPack, is_road_pack};
+use road_pack::{RoadPack, is_any_road_pack};
+use survivor_pack::SurvivorPack;
 
 fn road_sign_readable(destination: RoadDestination, arrow: RoadArrow) -> ReadableId {
     match (destination, arrow) {
@@ -143,6 +145,11 @@ pub struct CountyStage {
     chunks: Vec<Option<Box<CountyChunk>>>,
     hibernated_monsters: Vec<Vec<Monster>>,
     road_pack: Option<RoadPack>,
+    /// Additional named road packs. `road_pack` remains as a compatibility
+    /// handle for the original single-pack encounter and always refers to the
+    /// first entry in this collection.
+    road_packs: Vec<RoadPack>,
+    survivor_pack: Option<SurvivorPack>,
     window_cx: i32,
     window_cy: i32,
     window_origin: Position,
@@ -193,6 +200,8 @@ impl CountyStage {
             chunks,
             hibernated_monsters,
             road_pack: None,
+            road_packs: Vec::new(),
+            survivor_pack: None,
             window_cx: wcx,
             window_cy: wcy,
             window_origin,
@@ -481,7 +490,7 @@ impl CountyStage {
     fn hibernate_outside_monsters(&mut self, active_monsters: &mut Vec<Monster>) {
         let mut kept = Vec::with_capacity(active_monsters.len());
         for m in active_monsters.drain(..) {
-            if is_road_pack(m.id) {
+            if is_any_road_pack(m.id) {
                 kept.push(m);
                 continue;
             }

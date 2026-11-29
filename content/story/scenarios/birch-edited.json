@@ -1,0 +1,1 @@
+{"id": "birch-edited", "title": "Birch Street: altered", "backend": "birch_edited", "description": "Explore an altered Birch Street and follow the directory to the gas station.", "action": "Enter the altered block", "atlas": false, "seed_label": false, "objective_stages": ["Read the directory at the starter house", "Reach the fuel price sign at the gas station"]}
