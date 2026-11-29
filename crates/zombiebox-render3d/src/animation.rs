@@ -390,7 +390,7 @@ impl ActorAnimator {
                 .collect();
             let root = Mat4::from_translation(Vec3::new(
                 survivor.pose.position.x,
-                survivor.pose.floor as f32 * zombiebox_core::FLOOR_H,
+                survivor.base_z,
                 survivor.pose.position.y,
             )) * Mat4::from_rotation_y(survivor.pose.facing.x.atan2(survivor.pose.facing.y));
             draw_survivor(
@@ -565,6 +565,21 @@ mod tests {
                 "legacy actor {removed:?} emitted"
             );
         }
+    }
+
+    #[test]
+    fn county_survivors_emit_visible_tinted_human_rig_batches() {
+        let game = ActionGame::county(42);
+        let scene = SceneManager::new()
+            .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
+            .dynamic;
+        assert_eq!(scene.survivors.len(), 3);
+        let mut animator = ActorAnimator::new();
+        let batches = animator.prepare(&scene, 0.016);
+        let pelvis = &batches[&ActorPart::Survivor(SurvivorNode::Pelvis)];
+        assert_eq!(pelvis.len(), 4, "player plus three county survivors");
+        assert!(pelvis.iter().skip(1).all(|instance| instance.color_tint[1] > 0.8));
+        assert!(pelvis.iter().skip(1).all(|instance| instance.model[3][1] > 5.0));
     }
 
     #[test]

@@ -202,6 +202,8 @@ pub struct SurvivorView {
     pub hp: u8,
     pub max_hp: u8,
     pub variant: u8,
+    /// Absolute support elevation used by the 3D actor renderer.
+    pub base_z: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -3,6 +3,7 @@ use crate::action::{ActionEvent, SurvivorView, Tile3D, Vec2, Weapon, damage_mons
 use crate::action::ai::Monster;
 use crate::world::encounters::road_pack_route;
 use crate::{MonsterId, Position, World};
+use crate::spatial::resolve_tile_support;
 
 const SURVIVOR_ID_PREFIX: u64 = 1 << 59;
 const SURVIVOR_COUNT: usize = 3;
@@ -98,7 +99,11 @@ impl CountyStage {
     pub(in crate::action) fn survivor_views(&self) -> Vec<SurvivorView> {
         let Some(pack) = &self.survivor_pack else { return Vec::new(); };
         pack.members.iter().filter(|m| m.hp > 0 && self.contains_world_tile(Tile3D::from_vec2(m.pos, 0).pos()))
-            .map(|m| SurvivorView { id: m.id.0, pose: crate::action::Pose { position: m.pos, facing: Vec2::new(1.0, 0.0), floor: 0 }, hp: m.hp, max_hp: 4, variant: m.variant })
+            .map(|m| {
+                let tile = Tile3D::from_vec2(m.pos, 0);
+                let (base_z, _, _) = resolve_tile_support(self, tile);
+                SurvivorView { id: m.id.0, pose: crate::action::Pose { position: m.pos, facing: Vec2::new(1.0, 0.0), floor: 0 }, hp: m.hp, max_hp: 4, variant: m.variant, base_z }
+            })
             .collect()
     }
 }
