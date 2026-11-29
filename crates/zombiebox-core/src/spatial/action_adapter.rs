@@ -11,7 +11,7 @@ use crate::action::block::is_room_barrier;
 use crate::action::types::{CombatWorld, SpatialCell};
 use crate::{
     ActionGame, BuildingId, BuildingInfo, BuildingStyle, Floor, Ground, Material, Position,
-    PropKind, Surface, Tile3D, TileKind, WORLD_SIZE, WallOrientation, World,
+    PropKind, Surface, Tile3D, TileKind, WallOrientation, World,
 };
 
 const STAIR_RAILING_THICKNESS: f32 = 0.08;
@@ -254,7 +254,7 @@ impl SpatialWorld for WorldSpatialView<'_> {
         let (min_tile, max_tile) = bounds.tile_bounds();
         for ty in min_tile.y..=max_tile.y {
             for tx in min_tile.x..=max_tile.x {
-                if !(0..WORLD_SIZE).contains(&tx) || !(0..WORLD_SIZE).contains(&ty) {
+                if !self.world.contains_tile(Position::new(tx, ty)) {
                     emit_border_wall(tx, ty, bounds, out);
                     continue;
                 }

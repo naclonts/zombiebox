@@ -256,6 +256,9 @@ impl Presentation {
             camera: CameraRig::new(width, height),
             scene: SceneManager::with_config(SceneConfig {
                 active_chunk_radius: 8,
+                // World::contains_chunk is authoritative here: expanding
+                // County accepts signed chunks while authored fixtures retain
+                // their bounded extents.
                 clamp_to_world_bounds: true,
                 sync_mode: crate::CacheSyncMode::EventDriven,
                 ..SceneConfig::default()

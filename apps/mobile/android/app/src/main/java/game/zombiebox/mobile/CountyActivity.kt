@@ -59,7 +59,17 @@ class CountyActivity : Activity() {
                     val value = path.removePrefix("/api/county/")
                     val seed = value.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toULongOrNull()
                         ?: return error(400, "Invalid seed")
-                    return WebResourceResponse("application/json", "UTF-8", NativeGame.countySurvey(seed.toLong()).inputStream())
+                    val originX = url.getQueryParameter("ox")?.toIntOrNull()
+                    val originY = url.getQueryParameter("oy")?.toIntOrNull()
+                    val body = if (originX != null && originY != null) {
+                        val width = url.getQueryParameter("w")?.toIntOrNull() ?: 128
+                        val height = url.getQueryParameter("h")?.toIntOrNull() ?: 128
+                        NativeGame.countySurveyPage(seed.toLong(), originX, originY, width, height)
+                    } else {
+                        NativeGame.countySurvey(seed.toLong())
+                    }
+                    if (body == null) return error(422, "Page outside world")
+                    return WebResourceResponse("application/json", "UTF-8", body.inputStream())
                 }
                 val (file, mime) = when (path) {
                     "/county", "/county.html" -> "county.html" to "text/html"

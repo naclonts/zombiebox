@@ -4,6 +4,7 @@ pub mod archetypes;
 pub mod blueprint;
 mod dressing;
 pub(crate) mod encounters;
+mod expansion;
 mod floorplan;
 mod frontage;
 pub mod furnish;
@@ -40,9 +41,12 @@ use std::sync::Arc;
 pub const CHUNK_SIZE: i32 = 16;
 pub const CHUNKS_PER_SIDE: i32 = 32;
 pub const WORLD_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_SIDE;
+/// Supported signed tile coordinates are [-WORLD_LIMIT, WORLD_LIMIT).
+/// The corresponding corner-vertex range includes WORLD_LIMIT.
+pub const WORLD_LIMIT: i32 = 1 << 18;
 pub use town_planner::{BridgeSpan, RoadClass, RoadJunction, TownMorphology};
 
-pub const GENERATOR_VERSION: u32 = 4;
+pub const GENERATOR_VERSION: u32 = 5;
 const LEGACY_WORLD_NOISE_VERSION: u64 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -181,6 +185,15 @@ pub struct ChunkSites<'a> {
     pub infected: Vec<&'a InfectedSite>,
 }
 
+/// Type of a small discoverable expansion encounter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpansionEncounterKind {
+    ForestCamp,
+    MountainCache,
+    CityBlock,
+    RuralCamp,
+}
+
 #[derive(Debug)]
 struct County {
     tiles: Vec<Tile>,
@@ -199,12 +212,16 @@ pub struct World {
     // The original encounter uses its authored grid as a low-cost backdrop.
     // Only the two fixed encounter constructors use this variant.
     county: Option<Arc<County>>,
+    expanding: bool,
 }
 
 impl World {
     /// Default highway-ribbon county with all five furnished house families.
     pub fn new(seed: u64) -> Self {
-        Self::with_fixture(seed, CountyFixture::ResidentialStreet)
+        let mut world = Self::with_fixture(seed, CountyFixture::ResidentialStreet);
+        world.expanding = true;
+        world.open_exits();
+        world
     }
 
     /// Select the generation fixture explicitly. `ResidentialStreet` uses
@@ -318,6 +335,7 @@ impl World {
         });
         Self {
             seed,
+            expanding: false,
             county: Some(Arc::new(County {
                 tiles,
                 landmarks,
@@ -331,6 +349,116 @@ impl World {
         }
     }
 
+    /// Cut graded road connections through the starter county's mountain rim.
+    fn open_exits(&mut self) {
+        let Some(county) = self.county.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        for side in 0..4 {
+            let tile_pos = |x: i32, y: i32| match side {
+                0 => Position::new(x, y),
+                1 => Position::new(WORLD_SIZE - 1 - x, y),
+                2 => Position::new(y, x),
+                _ => Position::new(y, WORLD_SIZE - 1 - x),
+            };
+            let vertex_pos = |x: i32, y: i32| match side {
+                0 => Position::new(x, y),
+                1 => Position::new(WORLD_SIZE - x, y),
+                2 => Position::new(y, x),
+                _ => Position::new(y, WORLD_SIZE - x),
+            };
+            let mut exit = None;
+            'search: for x in (1..WORLD_SIZE - 1).rev() {
+                for y in 3..WORLD_SIZE - 3 {
+                    let p = tile_pos(x, y);
+                    let anchor =
+                        county
+                            .parcels
+                            .tile_at(p, p.index().unwrap(), self.seed, &county.tiles);
+                    if !anchor.ground.is_road() || anchor.water.is_some() {
+                        continue;
+                    }
+                    if !(y - 1..=y + 1).all(|py| {
+                        let q = tile_pos(x, py);
+                        let t =
+                            county
+                                .parcels
+                                .tile_at(q, q.index().unwrap(), self.seed, &county.tiles);
+                        t.ground.is_road() && t.water.is_none()
+                    }) {
+                        continue;
+                    }
+                    let clear = (x + 1..WORLD_SIZE).all(|px| {
+                        (y - 1..=y + 1).all(|py| {
+                            let q = tile_pos(px, py);
+                            let t = county.parcels.tile_at(
+                                q,
+                                q.index().unwrap(),
+                                self.seed,
+                                &county.tiles,
+                            );
+                            t.water.is_none()
+                                && matches!(
+                                    t.feature,
+                                    Feature::Empty | Feature::Tree | Feature::Path
+                                )
+                        })
+                    });
+                    if clear {
+                        exit = Some((x, y));
+                        break 'search;
+                    }
+                }
+            }
+            let Some((start, y)) = exit else {
+                continue;
+            };
+            let mut exit_tiles = Vec::new();
+            for x in start + 1..WORLD_SIZE {
+                for py in y - 1..=y + 1 {
+                    exit_tiles.push(tile_pos(x, py));
+                    let tile = &mut county.tiles[tile_pos(x, py).index().unwrap()];
+                    tile.ground = Ground::Road;
+                    tile.feature = Feature::Empty;
+                }
+            }
+            if let Some(layout) = county.road_layout.as_mut() {
+                layout.add_exit(tile_pos(start, y), tile_pos(WORLD_SIZE - 1, y), &exit_tiles);
+            }
+            let mut heights = Vec::with_capacity(((WORLD_SIZE + 1) * (WORLD_SIZE + 1)) as usize);
+            for gy in 0..=WORLD_SIZE {
+                for gx in 0..=WORLD_SIZE {
+                    let original = county.terrain.grid_height(gx, gy).unwrap();
+                    let (along, across) = match side {
+                        0 => (gx, gy),
+                        1 => (WORLD_SIZE - gx, gy),
+                        2 => (gy, gx),
+                        _ => (WORLD_SIZE - gy, gx),
+                    };
+                    let lateral = ((across - y).abs() - 2).max(0) as f32;
+                    let blend = if along < start {
+                        0.0
+                    } else {
+                        (1.0 - lateral / 8.0).clamp(0.0, 1.0)
+                    };
+                    let anchor = vertex_pos(start, across);
+                    let z = county.terrain.grid_height(anchor.x, anchor.y).unwrap();
+                    heights.push(original * (1.0 - blend) + z * blend);
+                }
+            }
+            let mut bridges = std::collections::HashMap::new();
+            for gy in 0..WORLD_SIZE {
+                for gx in 0..WORLD_SIZE {
+                    let p = Position::new(gx, gy);
+                    if let Some(quad) = county.terrain.bridge_quad(p) {
+                        bridges.insert(p, quad);
+                    }
+                }
+            }
+            county.terrain = TerrainGrid::new(heights.into_boxed_slice(), bridges);
+        }
+    }
+
     pub fn road_layout(&self) -> Option<&roads::RoadLayout> {
         self.county.as_ref()?.road_layout.as_ref()
     }
@@ -341,7 +469,11 @@ impl World {
     }
 
     pub fn birch_street(seed: u64) -> Self {
-        Self { seed, county: None }
+        Self {
+            seed,
+            county: None,
+            expanding: false,
+        }
     }
 
     pub fn fixture(&self) -> CountyFixture {
@@ -371,29 +503,67 @@ impl World {
         self.county.is_none()
     }
 
-    fn resolve_cell(xy: Vec2) -> Option<(Position, f32, f32)> {
+    pub fn is_expanding(&self) -> bool {
+        self.expanding
+    }
+
+    pub fn contains_tile(&self, p: Position) -> bool {
+        p.index().is_some()
+            || (self.expanding
+                && (-WORLD_LIMIT..WORLD_LIMIT).contains(&p.x)
+                && (-WORLD_LIMIT..WORLD_LIMIT).contains(&p.y))
+    }
+
+    pub fn contains_chunk(&self, cx: i32, cy: i32) -> bool {
+        if !self.expanding {
+            return (0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy);
+        }
+        let limit = WORLD_LIMIT / CHUNK_SIZE;
+        (-limit..limit).contains(&cx) && (-limit..limit).contains(&cy)
+    }
+
+    fn resolve_cell(&self, xy: Vec2) -> Option<(Position, f32, f32)> {
         let max = WORLD_SIZE as f32 - 0.5;
         if !xy.x.is_finite()
             || !xy.y.is_finite()
-            || xy.x < -0.5
-            || xy.x > max
-            || xy.y < -0.5
-            || xy.y > max
+            || (!self.expanding && xy.x < -0.5)
+            || (!self.expanding && xy.x > max)
+            || (!self.expanding && xy.y < -0.5)
+            || (!self.expanding && xy.y > max)
         {
             return None;
         }
         let gx_f = xy.x + 0.5;
         let gy_f = xy.y + 0.5;
-        let tx = (gx_f.floor() as i32).clamp(0, WORLD_SIZE - 1);
-        let ty = (gy_f.floor() as i32).clamp(0, WORLD_SIZE - 1);
+        let tx = if self.expanding {
+            gx_f.floor() as i32
+        } else {
+            (gx_f.floor() as i32).clamp(0, WORLD_SIZE - 1)
+        };
+        let ty = if self.expanding {
+            gy_f.floor() as i32
+        } else {
+            (gy_f.floor() as i32).clamp(0, WORLD_SIZE - 1)
+        };
+        if !self.contains_tile(Position::new(tx, ty)) {
+            return None;
+        }
         let u = (gx_f - tx as f32).clamp(0.0, 1.0);
         let v = (gy_f - ty as f32).clamp(0.0, 1.0);
         Some((Position::new(tx, ty), u, v))
     }
 
     pub fn grid_height(&self, gx: i32, gy: i32) -> Option<f32> {
-        if !(0..=WORLD_SIZE).contains(&gx) || !(0..=WORLD_SIZE).contains(&gy) {
+        if self.expanding
+            && (!(-WORLD_LIMIT..=WORLD_LIMIT).contains(&gx)
+                || !(-WORLD_LIMIT..=WORLD_LIMIT).contains(&gy))
+        {
             return None;
+        }
+        if !(0..=WORLD_SIZE).contains(&gx) || !(0..=WORLD_SIZE).contains(&gy) {
+            return self
+                .expanding
+                .then(|| expansion::height(self.seed, self.county.as_ref().unwrap(), gx, gy));
         }
         Some(self.county.as_ref().map_or(0.0, |c| {
             c.terrain
@@ -403,8 +573,20 @@ impl World {
     }
 
     pub fn grid_normal(&self, gx: i32, gy: i32) -> Option<Vec3> {
-        if !(0..=WORLD_SIZE).contains(&gx) || !(0..=WORLD_SIZE).contains(&gy) {
+        if self.expanding
+            && (!(-WORLD_LIMIT..=WORLD_LIMIT).contains(&gx)
+                || !(-WORLD_LIMIT..=WORLD_LIMIT).contains(&gy))
+        {
             return None;
+        }
+        if !(0..=WORLD_SIZE).contains(&gx) || !(0..=WORLD_SIZE).contains(&gy) {
+            if !self.expanding {
+                return None;
+            }
+            let h = |x, y| expansion::height(self.seed, self.county.as_ref().unwrap(), x, y);
+            let dx = h((gx + 1).min(WORLD_LIMIT), gy) - h((gx - 1).max(-WORLD_LIMIT), gy);
+            let dy = h(gx, (gy + 1).min(WORLD_LIMIT)) - h(gx, (gy - 1).max(-WORLD_LIMIT));
+            return Some(Vec3::new(-dx * 0.5, -dy * 0.5, 1.0).normalized());
         }
         Some(self.county.as_ref().map_or(Vec3::Z, |c| {
             c.terrain
@@ -414,7 +596,17 @@ impl World {
     }
 
     pub fn terrain_quad(&self, p: Position) -> Option<[f32; 4]> {
-        p.index()?;
+        if p.index().is_none() {
+            if !self.contains_tile(p) {
+                return None;
+            }
+            return Some([
+                self.grid_height(p.x, p.y)?,
+                self.grid_height(p.x + 1, p.y)?,
+                self.grid_height(p.x, p.y + 1)?,
+                self.grid_height(p.x + 1, p.y + 1)?,
+            ]);
+        }
         Some(
             self.county
                 .as_ref()
@@ -423,14 +615,12 @@ impl World {
     }
 
     pub fn water_level_at(&self, p: Position) -> Option<f32> {
-        let idx = p.index()?;
-        let c = self.county.as_ref()?;
-        c.tiles[idx].water.map(|_| WATER_SURFACE_Z)
+        self.tile_at(p)?.water.map(|_| WATER_SURFACE_Z)
     }
 
     pub fn terrain_at(&self, xy: Vec2) -> Option<TerrainSample> {
-        let (tile, u, v) = Self::resolve_cell(xy)?;
-        let Some(county) = &self.county else {
+        let (tile, u, v) = self.resolve_cell(xy)?;
+        let Some(_county) = &self.county else {
             let triangle = if u >= v {
                 TerrainTriangle::LowerRight
             } else {
@@ -444,7 +634,7 @@ impl World {
                 triangle,
             });
         };
-        let [z00, z10, z01, z11] = county.terrain.quad(tile)?;
+        let [z00, z10, z01, z11] = self.terrain_quad(tile)?;
         let (z, normal, triangle) = sample_quad_00_11(z00, z10, z01, z11, u, v);
         Some(TerrainSample {
             z,
@@ -467,11 +657,18 @@ impl World {
 
     #[inline]
     pub fn bridge_quad(&self, p: Position) -> Option<[f32; 4]> {
+        if p.index().is_none() {
+            if self.tile_at(p)?.ground != Ground::Bridge {
+                return None;
+            }
+            let bed = self.terrain_quad(p)?;
+            return Some(bed.map(|z| z.max(0.5)));
+        }
         self.county.as_ref()?.terrain.bridge_quad(p)
     }
 
     pub fn bridge_deck_at(&self, xy: Vec2) -> Option<TerrainSample> {
-        let (tile, u, v) = Self::resolve_cell(xy)?;
+        let (tile, u, v) = self.resolve_cell(xy)?;
         let [z00, z10, z01, z11] = self.bridge_quad(tile)?;
         let (z, normal, triangle) = sample_quad_00_11(z00, z10, z01, z11, u, v);
         Some(TerrainSample {
@@ -489,7 +686,7 @@ impl World {
         cx: i32,
         cy: i32,
     ) -> Option<[[f32; CHUNK_VERTICES]; CHUNK_VERTICES]> {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+        if !self.contains_chunk(cx, cy) {
             return None;
         }
         Some(std::array::from_fn(|ly| {
@@ -507,7 +704,7 @@ impl World {
         cx: i32,
         cy: i32,
     ) -> Option<[[Vec3; CHUNK_VERTICES]; CHUNK_VERTICES]> {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+        if !self.contains_chunk(cx, cy) {
             return None;
         }
         Some(std::array::from_fn(|ly| {
@@ -546,14 +743,38 @@ impl World {
     /// Resolve only the parcels intersecting this 16 × 16 chunk. Individual
     /// spawn sites belong to exactly one chunk, even when a building spans several.
     pub fn chunk_sites(&self, cx: i32, cy: i32) -> Option<ChunkSites<'_>> {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+        if !self.contains_chunk(cx, cy) {
             return None;
+        }
+        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+            return Some(ChunkSites::default());
         }
         let min = Position::new(cx * CHUNK_SIZE, cy * CHUNK_SIZE);
         let max = Position::new(min.x + CHUNK_SIZE - 1, min.y + CHUNK_SIZE - 1);
         Some(self.county.as_ref().map_or_else(ChunkSites::default, |c| {
             c.parcels.chunk_sites(min, max, self.seed, &c.tiles)
         }))
+    }
+
+    pub fn expansion_encounter(&self, cx: i32, cy: i32) -> Option<ExpansionEncounterKind> {
+        if !self.expanding
+            || !self.contains_chunk(cx, cy)
+            || ((0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy))
+        {
+            return None;
+        }
+        expansion::kind(self.seed, self.county.as_ref().unwrap(), cx, cy)
+    }
+
+    /// Regenerate chunk-owned expansion encounters without retaining pristine chunks.
+    pub fn expansion_sites(&self, cx: i32, cy: i32) -> Sites {
+        if !self.expanding
+            || !self.contains_chunk(cx, cy)
+            || ((0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy))
+        {
+            return Sites::default();
+        }
+        expansion::sites(self.seed, self.county.as_ref().unwrap(), cx, cy)
     }
 
     pub fn walkable_at(&self, p: Position, floor: u8) -> bool {
@@ -569,16 +790,15 @@ impl World {
     }
 
     pub fn district_at(&self, p: Position) -> Option<District> {
-        let i = p.index()?;
-        Some(
-            self.county
-                .as_ref()
-                .map_or(District::Residential, |c| c.tiles[i].district),
-        )
+        Some(self.tile_at(p)?.district)
     }
 
     pub fn tile_at(&self, p: Position) -> Option<Tile> {
-        let index = p.index()?;
+        let Some(index) = p.index() else {
+            return self
+                .contains_tile(p)
+                .then(|| expansion::tile(self.seed, self.county.as_ref().unwrap(), p));
+        };
         if let Some(county) = &self.county {
             return Some(county.parcels.tile_at(p, index, self.seed, &county.tiles));
         }
@@ -605,7 +825,7 @@ impl World {
         cx: i32,
         cy: i32,
     ) -> Option<[[Tile; CHUNK_SIZE as usize]; CHUNK_SIZE as usize]> {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+        if !self.contains_chunk(cx, cy) {
             return None;
         }
         Some(std::array::from_fn(|y| {
@@ -656,6 +876,242 @@ mod tests {
                 plain.town_plan().unwrap().canonical_hash(),
                 "seed {seed}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+
+    #[test]
+    fn signed_expansion_is_deterministic_and_fixtures_remain_bounded() {
+        let a = World::new(42);
+        let b = World::new(42);
+        let fixture = World::with_fixture(42, CountyFixture::ResidentialStreet);
+        assert!(a.is_expanding());
+        assert!(!fixture.is_expanding());
+        assert!(!fixture.contains_tile(Position::new(-1, 10)));
+        assert!(a.contains_tile(Position::new(-WORLD_LIMIT, WORLD_LIMIT - 1)));
+        assert!(!a.contains_tile(Position::new(WORLD_LIMIT, 0)));
+        assert!(!a.contains_tile(Position::new(i32::MIN, 0)));
+        assert!(!a.contains_chunk(i32::MAX, 0));
+        assert!(a.grid_normal(WORLD_LIMIT, -WORLD_LIMIT).is_some());
+        assert!(a.grid_height(WORLD_LIMIT + 1, 0).is_none());
+        for (cx, cy) in [(-7, -3), (-1, 8), (32, 10), (81, -33)] {
+            assert!(a.contains_chunk(cx, cy));
+            assert_eq!(a.chunk(cx, cy), b.chunk(cx, cy));
+            assert_eq!(a.expansion_sites(cx, cy), b.expansion_sites(cx, cy));
+            assert_eq!(a.chunk_heights(cx, cy), b.chunk_heights(cx, cy));
+        }
+        assert_eq!(a.wake_position(), fixture.wake_position());
+    }
+
+    #[test]
+    fn terrain_and_corridors_join_across_signed_chunk_and_starter_edges() {
+        let world = World::new(42);
+        for (cx, cy) in [(-2, -1), (-1, 10), (31, 9), (32, 9), (64, -16)] {
+            let left = world.chunk_heights(cx, cy).unwrap();
+            let right = world.chunk_heights(cx + 1, cy).unwrap();
+            for y in 0..CHUNK_VERTICES {
+                assert_eq!(left[y][16], right[y][0]);
+            }
+        }
+        let bridge_x = (-2000..-1000)
+            .find(|&x| world.tile_at(Position::new(x, 83)).unwrap().ground == Ground::Bridge)
+            .unwrap();
+        for y in [80, 86] {
+            let deck = world
+                .bridge_quad(Position::new(bridge_x, if y == 80 { 80 } else { 85 }))
+                .unwrap();
+            let edge = world.grid_height(bridge_x, y).unwrap();
+            let deck_edge = if y == 80 { deck[0] } else { deck[2] };
+            assert!((edge - deck_edge).abs() < 0.01);
+        }
+        for x in [-1025, -1024, -1, 512, 1023, 1024] {
+            for y in -256..0 {
+                let p = Position::new(x, y);
+                if world.tile_at(p).unwrap().ground == Ground::Bridge {
+                    let bed = world.terrain_quad(p).unwrap();
+                    let deck = world.bridge_quad(p).unwrap();
+                    for i in 0..4 {
+                        assert!(deck[i] >= bed[i]);
+                        assert!(deck[i] >= 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lake_bridges_meet_adjacent_road_quads() {
+        let world = World::new(42);
+        let mut checked = 0;
+        for y in -1500..-1150 {
+            for x in 600..1000 {
+                let p = Position::new(x, y);
+                let tile = world.tile_at(p).unwrap();
+                if tile.ground != Ground::Bridge || tile.water != Some(Water::Lake) {
+                    continue;
+                }
+                let deck = world.bridge_quad(p).unwrap();
+                for (dx, dy, a, b) in [
+                    (1, 0, [1, 3], [0, 2]),
+                    (-1, 0, [0, 2], [1, 3]),
+                    (0, 1, [2, 3], [0, 1]),
+                    (0, -1, [0, 1], [2, 3]),
+                ] {
+                    let q = Position::new(x + dx, y + dy);
+                    if world.tile_at(q).unwrap().ground != Ground::Road {
+                        continue;
+                    }
+                    let road = world.terrain_quad(q).unwrap();
+                    for i in 0..2 {
+                        assert!(
+                            (deck[a[i]] - road[b[i]]).abs() < 0.01,
+                            "bridge {p:?}, road {q:?}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "reference area must contain a lake-road crossing"
+        );
+    }
+
+    #[test]
+    fn starter_has_graded_road_exits_on_all_sides() {
+        for seed in [42, 7, u64::MAX] {
+            let w = World::new(seed);
+            for side in 0..4 {
+                let pairs = (3..WORLD_SIZE - 3).map(|n| match side {
+                    0 => (Position::new(511, n), Position::new(512, n)),
+                    1 => (Position::new(0, n), Position::new(-1, n)),
+                    2 => (Position::new(n, 511), Position::new(n, 512)),
+                    _ => (Position::new(n, 0), Position::new(n, -1)),
+                });
+                let (a, _) = pairs
+                    .filter(|(a, b)| {
+                        w.tile_at(*a).unwrap().ground.is_road()
+                            && w.tile_at(*a).unwrap().walkable()
+                            && w.tile_at(*b).unwrap().ground.is_road()
+                            && w.tile_at(*b).unwrap().walkable()
+                    })
+                    .find(|(_, b)| {
+                        let d = match side {
+                            0 => (1, 0),
+                            1 => (-1, 0),
+                            2 => (0, 1),
+                            _ => (0, -1),
+                        };
+                        (0..8).all(|i| {
+                            let p = Position::new(b.x + d.0 * i, b.y + d.1 * i);
+                            let t = w.tile_at(p).unwrap();
+                            if !t.walkable() || !t.ground.is_road() {
+                                return false;
+                            }
+                            let q = w.terrain_quad(p).unwrap();
+                            q.into_iter().fold(f32::NEG_INFINITY, f32::max)
+                                - q.into_iter().fold(f32::INFINITY, f32::min)
+                                < 0.5
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("seed {seed}, side {side} lacks a graded exit"));
+                eprintln!("seed {seed} side {side}: {},{}", a.x, a.y);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_expansion_has_variety_and_nearby_encounters() {
+        let world = World::new(42);
+        let mut first = None;
+        let mut types = [None; 4];
+        let mut lake = None;
+        let mut mountain = None;
+        for cy in -96..96 {
+            for cx in -96..96 {
+                if let Some(kind) = world.expansion_encounter(cx, cy) {
+                    let idx = match kind {
+                        ExpansionEncounterKind::ForestCamp => 0,
+                        ExpansionEncounterKind::MountainCache => 1,
+                        ExpansionEncounterKind::CityBlock => 2,
+                        ExpansionEncounterKind::RuralCamp => 3,
+                    };
+                    let dist = |v: i32| if v < 0 { -v } else { (v - 31).max(0) };
+                    let d_site = dist(cx).max(dist(cy));
+                    if types[idx].is_none_or(|(x, y)| d_site < dist(x).max(dist(y))) {
+                        types[idx] = Some((cx, cy));
+                    }
+                    let d = cx.max(-cx - 1).max(cy.max(-cy - 1));
+                    if first.is_none_or(|(best, _, _)| d < best) {
+                        first = Some((d, cx, cy));
+                    }
+                }
+                let p = Position::new(cx * CHUNK_SIZE + 8, cy * CHUNK_SIZE + 8);
+                let t = world.tile_at(p).unwrap();
+                if t.ground == Ground::Lake {
+                    lake.get_or_insert(p);
+                }
+                if t.ground == Ground::Mountain {
+                    mountain.get_or_insert(p);
+                }
+            }
+        }
+        eprintln!("seed 42 nearby={first:?} kinds={types:?} lake={lake:?} mountain={mountain:?}");
+        assert!(first.is_some_and(|(d, _, _)| d <= 3));
+        assert!(types.iter().all(Option::is_some));
+        assert!(lake.is_some() && mountain.is_some());
+    }
+
+    #[test]
+    fn expansion_sites_are_playable_and_stable_in_different_visit_orders() {
+        let a = World::new(42);
+        let b = World::new(42);
+        let coords: Vec<_> = (-16..0)
+            .flat_map(|y| (-16..0).map(move |x| (x, y)))
+            .collect();
+        let expected: Vec<_> = coords
+            .iter()
+            .map(|&(x, y)| a.expansion_sites(x, y))
+            .collect();
+        assert!(expected.iter().filter(|s| !s.loot.is_empty()).count() > 10);
+        for (&(x, y), sites) in coords.iter().zip(&expected).rev() {
+            assert_eq!(*sites, b.expansion_sites(x, y));
+            for building in &sites.buildings {
+                assert_eq!(a.tile_at(building.entry).unwrap().feature, Feature::Door);
+                assert!(
+                    a.tile_at(Position::new(building.entry.x, building.entry.y + 1))
+                        .unwrap()
+                        .walkable()
+                );
+                for y in building.min.y..=building.max.y {
+                    for x in building.min.x..=building.max.x {
+                        let p = Position::new(x, y);
+                        assert_eq!(
+                            a.tile_at(p).unwrap().feature,
+                            building.feature_at(p, 0).unwrap(),
+                            "site {x},{y}"
+                        );
+                    }
+                }
+                for y in building.min.y..=building.max.y + 1 {
+                    for x in building.min.x..=building.max.x + 1 {
+                        assert!(
+                            (a.grid_height(x, y).unwrap() - building.foundation_z).abs() < 0.001
+                        );
+                    }
+                }
+            }
+            for site in &sites.loot {
+                assert!(a.tile_at(site.position).unwrap().walkable());
+            }
+            for site in &sites.infected {
+                assert!(a.tile_at(site.position).unwrap().walkable());
+            }
         }
     }
 }

@@ -28,7 +28,7 @@ Open the **Robot** HUD to give Spot an order. **Defensive** keeps it near you, *
 
 Choose **Open County Field Atlas** on the browser opening screen or **County atlas** in the Android app. During play, use **M** in the browser or **Map** on Android. For the reference county, open [seed 42](http://127.0.0.1:8765/county?seed=42) with the browser host running. You can enter any unsigned 64-bit decimal seed on the opening screen or in the atlas.
 
-Select a landmark to inspect its approach, floor plans, supply caches, and baseline infected placements. **Start walk** switches to the atlas walk view. Move with WASD, arrows, or the touch pad. Use the minus and plus buttons on stairs to change floors. Choose **Play at this cell** to start a run at the selected location, or **Teleport here** to move within an active county run. Same-seed teleports keep your gear and world changes for the life of the run.
+Use the **Page** arrows to browse 128-tile sections and **Full County** to return to the starter valley overview. The atlas opens on your current page when you are traveling outside the valley. Select a landmark to inspect its approach, floor plans, supply caches, and baseline infected placements. **Start walk** switches to the atlas walk view. Move with WASD, arrows, or the touch pad. Use the minus and plus buttons on stairs to change floors. Choose **Play at this cell** to start a run at the selected location, or **Teleport here** to move within an active county run. Same-seed teleports keep your gear and world changes for the life of the run.
 
 ### Install the Android app
 

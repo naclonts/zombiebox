@@ -532,7 +532,7 @@ fn static_route(path: &str) -> Vec<u8> {
 }
 
 fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
-    let path = path.split('?').next().unwrap_or(path);
+    let (path, query) = path.split_once('?').map_or((path, ""), |(p, q)| (p, q));
     if path == "/api/scenarios" {
         return response_conn(200, "application/json", zombiebox_core::scenario::SCENARIO_CATALOG_JSON.as_bytes(), keep_alive);
     }
@@ -546,6 +546,23 @@ fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
     }
     if let Some(value) = path.strip_prefix("/api/county/") {
         if let Some(seed) = parse_u64_decimal(value) {
+            let params = parse_query_params(query);
+            if params.contains_key("ox") || params.contains_key("oy") {
+                let parse_i32 = |name: &str| params.get(name).and_then(|v| v.parse::<i32>().ok());
+                let ox = parse_i32("ox");
+                let oy = parse_i32("oy");
+                let width = parse_i32("w").unwrap_or(128);
+                let height = parse_i32("h").unwrap_or(128);
+                let Some((ox, oy)) = ox.zip(oy) else {
+                    return response_conn(400, "text/plain", b"invalid page origin\n", keep_alive);
+                };
+                let Some(page) = zombiebox_core::county_survey_page_json(
+                    seed, ox, oy, width, height,
+                ) else {
+                    return response_conn(422, "text/plain", b"page outside world\n", keep_alive);
+                };
+                return response_conn(200, "application/json", page.as_bytes(), keep_alive);
+            }
             return response_conn(
                 200,
                 "application/json",
@@ -575,6 +592,13 @@ fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
         _ => return response_conn(404, "text/plain", b"not found\n", keep_alive),
     };
     response_conn(200, mime, data.as_bytes(), keep_alive)
+}
+
+fn parse_query_params(query: &str) -> HashMap<&str, &str> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2166,5 +2190,20 @@ mod tests {
             assert!(head.contains("Connection: keep-alive"), "{path}");
             assert!(!body.is_empty(), "{path}");
         }
+    }
+
+    #[test]
+    fn signed_county_page_route_preserves_legacy_full_route() {
+        let full = static_route("/api/county/42");
+        let (_, full_body) = split_http_response(&full);
+        assert!(std::str::from_utf8(full_body).unwrap().contains("\"size\":512"));
+
+        let page = static_route("/api/county/42?ox=-128&oy=-128&w=64&h=64");
+        let (head, body) = split_http_response(&page);
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        let text = std::str::from_utf8(body).unwrap();
+        assert!(text.contains("\"page\":true"));
+        assert!(text.contains("\"origin\":[-128,-128]"));
+        assert!(text.contains("\"width\":64"));
     }
 }

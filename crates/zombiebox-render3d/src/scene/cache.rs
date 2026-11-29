@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zombiebox_core::{ActionGame, CHUNK_SIZE, CHUNKS_PER_SIDE, Position, Tile3D};
+use zombiebox_core::{ActionGame, CHUNK_SIZE, CHUNKS_PER_SIDE, Position, Tile3D, World};
 
 use crate::coords::{ChunkCoord, tile_local_in_chunk};
 use crate::scene::snapshot::{
@@ -163,26 +163,50 @@ impl SceneCache {
 
     #[must_use]
     pub fn compute_active_window(&self, focus_chunk: ChunkCoord) -> Vec<ChunkCoord> {
+        let mut coords = self.compute_candidate_window(focus_chunk);
+        if self.clamp_to_world_bounds {
+            coords.retain(|coord| {
+                (0..CHUNKS_PER_SIDE).contains(&coord.cx)
+                    && (0..CHUNKS_PER_SIDE).contains(&coord.cy)
+            });
+        }
+        coords
+    }
+
+    fn compute_candidate_window(&self, focus_chunk: ChunkCoord) -> Vec<ChunkCoord> {
         let r = self.active_chunk_radius;
         let mut coords = Vec::new();
         for cy in (focus_chunk.cy - r)..=(focus_chunk.cy + r) {
             for cx in (focus_chunk.cx - r)..=(focus_chunk.cx + r) {
                 let coord = ChunkCoord::new(cx, cy);
-                if self.clamp_to_world_bounds {
-                    if (0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy) {
-                        coords.push(coord);
-                    }
-                } else {
-                    coords.push(coord);
-                }
+                coords.push(coord);
             }
         }
         coords.sort_unstable_by_key(|a| (a.cy, a.cx));
         coords
     }
 
+    /// Compute the active window against the world's address predicate. This
+    /// preserves the legacy helper while allowing expanding worlds to stream
+    /// signed chunks when the bounded/fixture policy is enabled.
+    #[must_use]
+    pub fn compute_active_window_for_world(
+        &self,
+        world: &World,
+        focus_chunk: ChunkCoord,
+    ) -> Vec<ChunkCoord> {
+        let mut coords = self.compute_active_window(focus_chunk);
+        if self.clamp_to_world_bounds {
+            // Do not use the legacy helper above: an expanding world may
+            // legitimately accept signed chunks outside the starter square.
+            coords = self.compute_candidate_window(focus_chunk);
+            coords.retain(|coord| world.contains_chunk(coord.cx, coord.cy));
+        }
+        coords
+    }
+
     pub fn sync_window(&mut self, game: &ActionGame, focus_chunk: ChunkCoord) -> CacheSyncResult {
-        let active_chunks = self.compute_active_window(focus_chunk);
+        let active_chunks = self.compute_active_window_for_world(game.world(), focus_chunk);
 
         let mut evicted_chunks: Vec<ChunkCoord> = self
             .chunks
@@ -379,5 +403,24 @@ mod tests {
         assert_eq!(cache.len(), 25);
         assert_eq!(sync2.dirty_chunks.len(), 25);
         assert_eq!(sync2.evicted_chunks.len(), 25);
+    }
+
+    #[test]
+    fn bounded_policy_uses_world_membership_for_expanding_and_fixture_runs() {
+        let county = ActionGame::county(42);
+        let expanding = SceneCache::new(1, true, CacheSyncMode::EventDriven);
+        let signed = expanding.compute_active_window_for_world(
+            county.world(),
+            ChunkCoord::new(-1, 0),
+        );
+        assert!(signed.contains(&ChunkCoord::new(-1, 0)));
+
+        let fixture = ActionGame::residential(42);
+        let bounded = SceneCache::new(1, true, CacheSyncMode::EventDriven);
+        let starter = bounded.compute_active_window_for_world(
+            fixture.world(),
+            ChunkCoord::new(0, 0),
+        );
+        assert!(!starter.contains(&ChunkCoord::new(-1, 0)));
     }
 }

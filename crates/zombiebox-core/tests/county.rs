@@ -6,9 +6,9 @@ use zombiebox_core::{
 };
 
 #[test]
-fn county_survey_identifies_the_v4_cutover_and_preserves_u64_seeds() {
+fn county_survey_identifies_the_v5_cutover_and_preserves_u64_seeds() {
     let survey = county_survey_json(u64::MAX);
-    assert_eq!(GENERATOR_VERSION, 4);
+    assert_eq!(GENERATOR_VERSION, 5);
     assert!(survey.starts_with(&format!(
         "{{\"seed\":\"{}\",\"version\":{GENERATOR_VERSION},\"size\":512,",
         u64::MAX

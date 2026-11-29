@@ -2,7 +2,7 @@
 
 Zombiebox draws on the familiar towns, scavenging, and sound-sensitive hordes of a zombie survival sandbox, expanded into a **seed-driven procedural world** inspired by Minecraft. Entering a seed deterministically generates an entire playable county: its natural geography, the arrangement of its towns and districts, the road and bridge networks linking them, the layout of every neighborhood and compound, and the individual multi-level buildings inside each block.
 
-> **Playable survey.** Choose County atlas on Android or open the browser field atlas. Generator v2 uses one 512 × 512 valley per seed. The atlas shows the road network, building floors, and district ecology. It supports walking and stair traversal. Use seed 42 as the reference scene. [Atlas controls](../README.md#explore-a-procedural-county)
+> **Playable survey.** Choose County atlas on Android or open the browser field atlas. Each seed starts with a 512 × 512 valley. The default action run continues beyond it into generated forests, mountains, waterways, and developed areas. The atlas shows roads, building floors, and district ecology and supports walking and stair traversal. Use seed `42` as the reference scene. [Atlas controls](../../README.md#explore-a-procedural-county) · [Expanding county architecture](expanding-world-architecture.md)
 
 ## Regions and natural geography
 

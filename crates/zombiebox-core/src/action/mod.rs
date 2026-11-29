@@ -3752,6 +3752,110 @@ mod tests {
     use super::*;
     use crate::WORLD_SIZE;
 
+    #[test]
+    fn expanding_county_walks_past_edge_and_keeps_encounter_edits_on_revisit() {
+        let world = World::new(42);
+        let mut game = ActionGame::county_with_world(world.clone());
+
+        // Route around terrain and sites while crossing the authored county edge.
+        let starts: Vec<_> = (0..WORLD_SIZE)
+            .map(|y| Position::new(WORLD_SIZE - 8, y))
+            .filter(|&p| world.walkable_at(p, 0))
+            .collect();
+        let mut queue: std::collections::VecDeque<_> = starts.iter().copied().collect();
+        let mut previous: std::collections::HashMap<_, _> =
+            starts.iter().map(|&p| (p, p)).collect();
+        let goal = loop {
+            let p = queue.pop_front().expect("walkable route into expansion");
+            if p.x >= WORLD_SIZE + 12 { break p; }
+            for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+                let next = Position::new(p.x + dx, p.y + dy);
+                if next.x < WORLD_SIZE - 16 || next.x > WORLD_SIZE + 24
+                || next.y < -64 || next.y >= WORLD_SIZE + 64
+                    || previous.contains_key(&next)
+                    || !world.walkable_at(next, 0)
+                { continue; }
+                previous.insert(next, p);
+                queue.push_back(next);
+            }
+        };
+        let mut route = vec![goal];
+        while previous[route.last().unwrap()] != *route.last().unwrap() {
+            route.push(previous[route.last().unwrap()]);
+        }
+        route.reverse();
+        let path_start = route[0];
+        let start = game
+            .teleport(Tile3D::from_pos(path_start, 0))
+            .expect("eastbound edge route is reachable");
+        assert!(start.x < WORLD_SIZE);
+        game.monsters.clear();
+        let mut waypoint = 1;
+        for _ in 0..24_000 {
+            let target = route[waypoint.min(route.len() - 1)];
+            let delta = Vec2::new(
+                target.x as f32 - game.player_pose().position.x,
+                target.y as f32 - game.player_pose().position.y,
+            );
+            if delta.length() < 0.3 && waypoint + 1 < route.len() {
+                waypoint += 1;
+            } else {
+                game.step(ActionInput {
+                    movement: delta.normalized(),
+                    ..ActionInput::default()
+                });
+                if game.player_pose().position.x > WORLD_SIZE as f32 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            game.player_pose().position.x > WORLD_SIZE as f32,
+            "input-driven travel should cross the original county edge"
+        );
+        let expanded_chunk = game.player_tile().x.div_euclid(crate::CHUNK_SIZE);
+        assert!(expanded_chunk >= crate::CHUNKS_PER_SIDE);
+        let before = game.block_bounds().expect("active county window");
+
+        // Find a generated encounter close by, open its cache, then leave and
+        // revisit after its chunk has been outside the active simulation window.
+        let cy = game.player_tile().y.div_euclid(crate::CHUNK_SIZE);
+        let encounter = (expanded_chunk - 2..=expanded_chunk + 2)
+            .flat_map(|cx| (cy - 3..=cy + 3).map(move |cy| (cx, cy)))
+            .find_map(|(cx, cy)| {
+                world
+                    .expansion_sites(cx, cy)
+                    .loot
+                    .first()
+                    .copied()
+                    .map(|site| (cx, cy, site))
+            })
+            .expect("an encounter lies near the crossed edge");
+        let (cx, cy, loot_site) = encounter;
+        let cache_tile = Tile3D::from_pos(loot_site.position, loot_site.floor);
+        assert!(game.teleport(cache_tile).is_some(), "encounter cache reachable");
+        let cache_id = {
+            let Stage::County(county) = &game.stage else { unreachable!() };
+            county.caches().iter().find(|cache| cache.pos.pos() == loot_site.position)
+                .expect("generated cache materialized").id
+        };
+        game.player.position = cache_tile.center();
+        game.events.clear();
+        game.step(ActionInput { interact: true, ..ActionInput::default() });
+        assert!(game.events.iter().any(|event| matches!(event, ActionEvent::Looted { at, .. }
+            if at.pos() == loot_site.position)), "normal interact action consumes the cache");
+        let far = Tile3D::new((cx + 20) * crate::CHUNK_SIZE + 8, (cy + 20) * crate::CHUNK_SIZE + 8, 0);
+        assert!(game.teleport(far).is_some(), "far teleport succeeds");
+        let (min, max) = game.block_bounds().expect("far active bounds");
+        assert!(loot_site.position.x < min.x || loot_site.position.x > max.x
+            || loot_site.position.y < min.y || loot_site.position.y > max.y);
+        assert!(game.teleport(Tile3D::from_pos(loot_site.position, loot_site.floor)).is_some(),
+            "encounter revisit succeeds");
+        let Stage::County(county) = &game.stage else { unreachable!() };
+        assert!(county.caches().iter().find(|cache| cache.id == cache_id).unwrap().opened);
+        assert_ne!(before, game.block_bounds().expect("revisited active window"));
+    }
+
     /// A far corner whose streaming window omits `pos`. The expanded view
     /// distance means the world's central band is part of every possible
     /// window, so positions inside it cannot be streamed out.

@@ -1,10 +1,10 @@
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
-    CHUNK_SIZE, CHUNK_VERTICES, CHUNKS_PER_SIDE, CacheView, District, FLOOR_H, Feature, Floor,
+    CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor,
     Ground, LightSourceView, Material, MonsterView, Position, ProjectileView, PropKind, PropView,
     SurvivorView,
     Surface, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
-    VehicleView, WORLD_SIZE, WallOrientation, World,
+    VehicleView, WallOrientation, World,
 };
 
 use crate::coords::{ChunkCoord, RenderAabb, SimVec3};
@@ -231,7 +231,7 @@ impl TileSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkTerrainSnapshot {
     pub coord: ChunkCoord,
-    /// `true` when chunk lies inside `[0..CHUNKS_PER_SIDE)^2` of `World`.
+    /// `true` when the world's address predicate accepts this chunk.
     pub has_terrain: bool,
     /// Row-major `[ly][lx]` vertex heights (`lx, ly in 0..17`), world XY = `(cx*16 + lx - 0.5, cy*16 + ly - 0.5)`.
     pub heights: [[f32; CHUNK_VERTICES]; CHUNK_VERTICES],
@@ -244,8 +244,7 @@ pub struct ChunkTerrainSnapshot {
 impl ChunkTerrainSnapshot {
     #[must_use]
     pub fn sample_from_world(world: &World, coord: ChunkCoord) -> Self {
-        let has_terrain =
-            (0..CHUNKS_PER_SIDE).contains(&coord.cx) && (0..CHUNKS_PER_SIDE).contains(&coord.cy);
+        let has_terrain = world.contains_chunk(coord.cx, coord.cy);
         let mut heights = [[0.0f32; CHUNK_VERTICES]; CHUNK_VERTICES];
         let mut normals = [[SimVec3::Z; CHUNK_VERTICES]; CHUNK_VERTICES];
 
@@ -816,11 +815,10 @@ const fn ground_to_surface(ground: Ground) -> Surface {
 
 #[inline]
 fn sample_tile_snapshot(game: &ActionGame, pos: Position, max_floors: u8) -> TileSnapshot {
-    if !(0..WORLD_SIZE).contains(&pos.x) || !(0..WORLD_SIZE).contains(&pos.y) {
+    let world = game.world();
+    if !world.contains_tile(pos) {
         return TileSnapshot::void(pos);
     }
-
-    let world = game.world();
     let district = world.district_at(pos).unwrap_or_default();
     let water_z = world.water_level_at(pos);
     let bridge_quad = world.bridge_quad(pos);
@@ -872,6 +870,8 @@ fn sample_tile_snapshot(game: &ActionGame, pos: Position, max_floors: u8) -> Til
         };
         return TileSnapshot {
             pos,
+            // Preserve the finite-world exterior-apron marker for fallback
+            // terrain; expansion still renders from its terrain snapshot.
             in_playable_bounds: false,
             district,
             water_z,
@@ -950,8 +950,7 @@ pub fn compute_chunk_fingerprint_from_game(game: &ActionGame, coord: ChunkCoord)
     h.write_i32(coord.cy);
 
     let world = game.world();
-    let has_terrain =
-        (0..CHUNKS_PER_SIDE).contains(&coord.cx) && (0..CHUNKS_PER_SIDE).contains(&coord.cy);
+    let has_terrain = world.contains_chunk(coord.cx, coord.cy);
     h.write_bool(has_terrain);
 
     let c_min = coord.min_tile();
@@ -1178,6 +1177,26 @@ mod tests {
             let mut snap_b = snap.clone();
             snap_b.buildings[0].info.foundation_z += 0.5;
             assert_ne!(hash_chunk_static_state(&snap_b), base_fp);
+        }
+    }
+
+    #[test]
+    fn expanding_county_snapshot_renders_signed_chunks() {
+        let county = ActionGame::county(42);
+        let world = county.world();
+        for coord in [ChunkCoord::new(-1, 0), ChunkCoord::new(32, 4)] {
+            assert!(world.contains_chunk(coord.cx, coord.cy));
+            let snapshot = build_chunk_snapshot(&county, coord, 1);
+            assert!(snapshot.terrain.has_terrain, "{coord:?}");
+            assert!(snapshot.has_renderable_content, "{coord:?}");
+            assert!(snapshot
+                .local_tile(0, 0)
+                .is_some_and(|tile| tile.floor_count > 0));
+            assert_eq!(
+                snapshot.static_fingerprint,
+                compute_chunk_fingerprint_from_game(&county, coord),
+                "{coord:?}"
+            );
         }
     }
 }

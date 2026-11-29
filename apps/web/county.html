@@ -47,6 +47,11 @@
               <div class="map-tools">
                 <span id="map-status">REQUESTING SURVEY…</span
                 ><button id="overview" type="button">OVERVIEW</button
+                ><button id="full-overview" type="button">FULL COUNTY</button
+                ><button id="page-west" type="button" aria-label="Load page west">← PAGE</button
+                ><button id="page-east" type="button" aria-label="Load page east">PAGE →</button
+                ><button id="page-north" type="button" aria-label="Load page north">↑ PAGE</button
+                ><button id="page-south" type="button" aria-label="Load page south">↓ PAGE</button
                 ><button id="walk-toggle" aria-pressed="false">
                   START WALK</button
                 ><button id="walk-teleport" type="button" class="teleport-chip">
@@ -78,7 +83,7 @@
             </div>
             <div class="map-footer">
               <span><i class="north">↑</i> N</span
-              ><span>512 × 512 FIELD TILES</span
+              ><span id="sheet-size">512 × 512 FIELD TILES</span
               ><span>CLICK · DRAG · SCROLL TO ZOOM</span>
             </div>
           </div>

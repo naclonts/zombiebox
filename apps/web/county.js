@@ -60,16 +60,49 @@
     walk = false,
     player = null,
     floor = 0,
-    busy = false;
+    busy = false,
+    forceFullSurvey = false;
+  const sheetSize = () => Number(county?.width || county?.size || SIZE);
+  const sheetOrigin = () => county?.origin || [0, 0];
+  const originX = () => Number(sheetOrigin()[0] || 0);
+  const originY = () => Number(sheetOrigin()[1] || 0);
+  const localX = (x) => x - originX();
+  const localY = (y) => y - originY();
+  const inSheet = (x, y) => {
+    const size = sheetSize();
+    return x >= originX() && x < originX() + size && y >= originY() && y < originY() + size;
+  };
+  const mapX = (x) => x - originX();
+  const mapY = (y) => y - originY();
   let dpr = Math.min(devicePixelRatio || 1, 2),
     cssW = 0,
     cssH = 0;
   const base = document.createElement("canvas");
   base.width = base.height = SIZE;
-  const ground = (x, y) => county?.ground?.[y * SIZE + x] || "g";
-  const district = (x, y) => county?.district?.[y * SIZE + x] || "R";
-  const elevation = (x, y) => county?.elevation?.charCodeAt(y * SIZE + x) || 33;
-  const feat = (x, y) => county?.features?.[y * SIZE + x] || ".";
+  const ground = (x, y) => {
+    const size = sheetSize(), lx = localX(x), ly = localY(y);
+    return county && lx >= 0 && ly >= 0 && lx < size && ly < size
+      ? county.ground?.[ly * size + lx] || "g"
+      : "g";
+  };
+  const district = (x, y) => {
+    const size = sheetSize(), lx = localX(x), ly = localY(y);
+    return county && lx >= 0 && ly >= 0 && lx < size && ly < size
+      ? county.district?.[ly * size + lx] || "R"
+      : "R";
+  };
+  const elevation = (x, y) => {
+    const size = sheetSize(), lx = localX(x), ly = localY(y);
+    return county && lx >= 0 && ly >= 0 && lx < size && ly < size
+      ? county.elevation?.charCodeAt(ly * size + lx) || 33
+      : 33;
+  };
+  const feat = (x, y) => {
+    const size = sheetSize(), lx = localX(x), ly = localY(y);
+    return county && lx >= 0 && ly >= 0 && lx < size && ly < size
+      ? county.features?.[ly * size + lx] || "."
+      : ".";
+  };
   const isSameActiveRun = () =>
     Boolean(
       activePlayer &&
@@ -94,24 +127,30 @@
     const r = canvas.getBoundingClientRect(),
       px = clientX - r.left,
       py = clientY - r.top,
-      scale = (Math.min(cssW, cssH) * view.zoom) / SIZE,
-      ox = (cssW - SIZE * scale) / 2 + (256 - view.x) * scale,
-      oy = (cssH - SIZE * scale) / 2 + (256 - view.y) * scale;
-    return [Math.floor((px - ox) / scale), Math.floor((py - oy) / scale)];
+      size = sheetSize(),
+      scale = (Math.min(cssW, cssH) * view.zoom) / size,
+      ox = (cssW - size * scale) / 2 + (size / 2 - mapX(view.x)) * scale,
+      oy = (cssH - size * scale) / 2 + (size / 2 - mapY(view.y)) * scale;
+    return [
+      Math.floor((px - ox) / scale) + originX(),
+      Math.floor((py - oy) / scale) + originY(),
+    ];
   }
   function render() {
     if (!county || !cssW || !cssH) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#26382d";
     ctx.fillRect(0, 0, cssW, cssH);
-    const scale = (Math.min(cssW, cssH) * view.zoom) / SIZE,
-      ox = (cssW - SIZE * scale) / 2 + (256 - view.x) * scale,
-      oy = (cssH - SIZE * scale) / 2 + (256 - view.y) * scale;
+    const size = sheetSize(),
+      scale = (Math.min(cssW, cssH) * view.zoom) / size,
+      ox = (cssW - size * scale) / 2 + (size / 2 - mapX(view.x)) * scale,
+      oy = (cssH - size * scale) / 2 + (size / 2 - mapY(view.y)) * scale;
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(base, ox, oy, SIZE * scale, SIZE * scale);
+    ctx.drawImage(base, ox, oy, size * scale, size * scale);
     for (const l of county.landmarks || []) {
-      const X = ox + (l.x + 0.5) * scale,
-        Y = oy + (l.y + 0.5) * scale,
+      if (!inSheet(l.x, l.y)) continue;
+      const X = ox + (mapX(l.x) + 0.5) * scale,
+        Y = oy + (mapY(l.y) + 0.5) * scale,
         r = Math.max(2, Math.min(9, scale * 2.2));
       ctx.fillStyle = "#f1bc72";
       ctx.beginPath();
@@ -131,11 +170,12 @@
     const right = (cssW - ox) / scale,
       bottom = (cssH - oy) / scale;
     for (const b of county.buildings || []) {
-      if (b.x + b.w < left || b.y + b.h < top || b.x > right || b.y > bottom)
+      const bx = mapX(b.x), by = mapY(b.y);
+      if (bx + b.w < left || by + b.h < top || bx > right || by > bottom)
         continue;
       if (scale > 2.2) {
-        const X = ox + (b.x + b.w / 2) * scale,
-          Y = oy + b.y * scale;
+        const X = ox + (mapX(b.x) + b.w / 2) * scale,
+          Y = oy + mapY(b.y) * scale;
         ctx.fillStyle = "#e0d2aa";
         ctx.font = `${Math.min(12, scale * 1.3)}px ui-monospace, monospace`;
         ctx.fillText(b.name, X, Y - 2);
@@ -152,8 +192,8 @@
             const code = upper[y * active.w + x];
             ctx.fillStyle = featureColors[code] || "#202a22";
             ctx.fillRect(
-              ox + (active.x + x) * scale,
-              oy + (active.y + y) * scale,
+              ox + (mapX(active.x + x)) * scale,
+              oy + (mapY(active.y + y)) * scale,
               Math.ceil(scale),
               Math.ceil(scale),
             );
@@ -164,31 +204,31 @@
       if (scale < 2 || l.floor !== floor) continue;
       ctx.fillStyle = "#e7d69c";
       ctx.fillRect(
-        ox + (l.x + 0.25) * scale,
-        oy + (l.y + 0.25) * scale,
+        ox + (mapX(l.x) + 0.25) * scale,
+        oy + (mapY(l.y) + 0.25) * scale,
         Math.max(1, scale * 0.5),
         Math.max(1, scale * 0.5),
       );
     }
     for (const z of county.infected || []) {
       if (scale < 2 || z.floor !== floor) continue;
-      const X = ox + (z.x + 0.5) * scale,
-        Y = oy + (z.y + 0.5) * scale;
+      const X = ox + (mapX(z.x) + 0.5) * scale,
+        Y = oy + (mapY(z.y) + 0.5) * scale;
       ctx.fillStyle = "#d86e59";
       ctx.beginPath();
       ctx.arc(X, Y, Math.max(1.4, scale * 0.45), 0, Math.PI * 2);
       ctx.fill();
     }
     if (selected) {
-      const X = ox + selected.x * scale,
-        Y = oy + selected.y * scale;
+      const X = ox + mapX(selected.x) * scale,
+        Y = oy + mapY(selected.y) * scale;
       ctx.strokeStyle = "#fff0b3";
       ctx.lineWidth = 1.5;
       ctx.strokeRect(X, Y, Math.max(3, scale), Math.max(3, scale));
     }
     if (isSameActiveRun()) {
-      const X = ox + (activePlayer.x + 0.5) * scale,
-        Y = oy + (activePlayer.y + 0.5) * scale,
+      const X = ox + (mapX(activePlayer.x) + 0.5) * scale,
+        Y = oy + (mapY(activePlayer.y) + 0.5) * scale,
         r = Math.max(4, Math.min(10, scale * 0.6));
       ctx.fillStyle = "#47d195";
       ctx.strokeStyle = "#111d16";
@@ -242,8 +282,8 @@
   function setSelection(x, y, keepIndex = false) {
     if (!county) return;
     if (!keepIndex) showIndex = false;
-    x = Math.max(0, Math.min(SIZE - 1, x));
-    y = Math.max(0, Math.min(SIZE - 1, y));
+    x = Math.max(originX(), Math.min(originX() + sheetSize() - 1, x));
+    y = Math.max(originY(), Math.min(originY() + sheetSize() - 1, y));
     selected = { x, y };
     updateDetail();
   }
@@ -609,7 +649,7 @@
     fctx.strokeRect(0, 0, map.width, map.height);
   }
   function traversable(x, y, f = 0) {
-    if (x < 0 || x >= SIZE || y < 0 || y >= SIZE) return false;
+    if (!inSheet(x, y)) return false;
     const g = ground(x, y),
       c = walkFeature(x, y, f);
     if (g === "r" || g === "l" || g === "m") return false;
@@ -784,7 +824,7 @@
       view.y = player.y + 0.5;
       view.zoom = Math.max(
         view.zoom,
-        Math.min(16, (10 * SIZE) / Math.max(1, Math.min(cssW, cssH))),
+        Math.min(16, (10 * sheetSize()) / Math.max(1, Math.min(cssW, cssH))),
       );
       setSelection(player.x, player.y);
     } else overview();
@@ -794,14 +834,71 @@
     if (!county) return;
     walk = false;
     floor = 0;
-    view = { zoom: 1, x: SIZE / 2, y: SIZE / 2 };
+    view = {
+      zoom: 1,
+      x: originX() + sheetSize() / 2,
+      y: originY() + sheetSize() / 2,
+    };
     showIndex = true;
     $("walk-pad").classList.remove("visible");
     $("walk-toggle").setAttribute("aria-pressed", "false");
     $("walk-toggle").textContent = "START WALK";
-    setSelection(...county.spawn, true);
+    const sx = county.spawn?.[0] ?? originX() + Math.floor(sheetSize() / 2);
+    const sy = county.spawn?.[1] ?? originY() + Math.floor(sheetSize() / 2);
+    if (inSheet(sx, sy)) {
+      setSelection(sx, sy, true);
+    } else {
+      setSelection(
+        originX() + Math.floor(sheetSize() / 2),
+        originY() + Math.floor(sheetSize() / 2),
+        true,
+      );
+    }
   }
   $("overview").addEventListener("click", overview);
+  function loadSignedPage(dx, dy) {
+    if (!county || busy) return;
+    forceFullSurvey = false;
+    const size = 128;
+    const selectedX = selected?.x ?? originX() + Math.floor(sheetSize() / 2);
+    const selectedY = selected?.y ?? originY() + Math.floor(sheetSize() / 2);
+    const alignedX = Math.floor(selectedX / size) * size;
+    const alignedY = Math.floor(selectedY / size) * size;
+    const ox = county.page
+      ? originX() + dx * size
+      : dx > 0
+        ? SIZE
+        : dx < 0
+          ? -size
+          : alignedX;
+    const oy = county.page
+      ? originY() + dy * size
+      : dy > 0
+        ? SIZE
+        : dy < 0
+          ? -size
+          : alignedY;
+    params.set("ox", String(ox));
+    params.set("oy", String(oy));
+    params.set("w", String(size));
+    params.set("h", String(size));
+    toggleWalk(false);
+    load(String(county.seed));
+  }
+  $("page-west")?.addEventListener("click", () => loadSignedPage(-1, 0));
+  $("page-east")?.addEventListener("click", () => loadSignedPage(1, 0));
+  $("page-north")?.addEventListener("click", () => loadSignedPage(0, -1));
+  $("page-south")?.addEventListener("click", () => loadSignedPage(0, 1));
+  $("full-overview")?.addEventListener("click", () => {
+    if (!county || busy) return;
+    forceFullSurvey = true;
+    params.delete("ox");
+    params.delete("oy");
+    params.delete("w");
+    params.delete("h");
+    toggleWalk(false);
+    load(String(county.seed));
+  });
   function nearestBuilding() {
     if (!selected) return null;
     return (county.buildings || []).find(
@@ -862,13 +959,40 @@
     $("map-status").textContent = "SURVEYING…";
     $("seed-note").textContent = "Fetching generated county…";
     try {
-      const response = await fetch(`/api/county/${encodeURIComponent(seed)}`, {
-        headers: { Accept: "application/json" },
-      });
+      let pageOriginX = Number(params.get("ox"));
+      let pageOriginY = Number(params.get("oy"));
+      const pageWidth = Number(params.get("w") || 128);
+      const pageHeight = Number(params.get("h") || 128);
+      let pageRequested =
+        params.has("ox") &&
+        params.has("oy") &&
+        Number.isInteger(pageOriginX) &&
+        Number.isInteger(pageOriginY);
+      if (!pageRequested && !forceFullSurvey && activePlayer) {
+        const outsideStarter =
+          activePlayer.x < 0 || activePlayer.x >= SIZE ||
+          activePlayer.y < 0 || activePlayer.y >= SIZE;
+        if (outsideStarter) {
+          pageRequested = true;
+          pageOriginX = Math.floor(activePlayer.x / 128) * 128;
+          pageOriginY = Math.floor(activePlayer.y / 128) * 128;
+          params.set("ox", String(pageOriginX));
+          params.set("oy", String(pageOriginY));
+          params.set("w", "128");
+          params.set("h", "128");
+        }
+      }
+      const pageQuery = pageRequested
+        ? "?ox=" + pageOriginX + "&oy=" + pageOriginY + "&w=" + pageWidth + "&h=" + pageHeight
+        : "";
+      const response = await fetch(
+        "/api/county/" + encodeURIComponent(seed) + pageQuery,
+        { headers: { Accept: "application/json" } },
+      );
       if (!response.ok)
         throw new Error(`Survey unavailable (${response.status})`);
       const data = await response.json();
-      if (data.size !== SIZE) throw new Error("Unexpected county dimensions");
+      if (!data.size || !data.ground) throw new Error("Unexpected county dimensions");
       county = data;
       input.value = county.seed;
       params.set("seed", String(county.seed));
@@ -884,16 +1008,23 @@
         `${location.pathname}?${params.toString()}`,
       );
       $("map-seed").textContent = `SEED ${county.seed}`;
+      $("sheet-size").textContent = `${sheetSize()} × ${sheetSize()} FIELD TILES`;
       $("version").textContent = county.version ?? "1";
       $("map-status").textContent = "SURVEY COMPLETE";
-      $("seed-note").textContent =
-        `${(county.landmarks || []).length} landmarks · replay this seed`;
+      $("seed-note").textContent = county.page
+        ? `${(county.landmarks || []).length} sites · signed page ${county.origin[0]},${county.origin[1]}`
+        : `${(county.landmarks || []).length} landmarks · replay this seed`;
       showIndex = true;
       floor = 0;
       buildBase();
+      const spawnX = county.spawn?.[0] ?? originX() + sheetSize() / 2;
+      const spawnY = county.spawn?.[1] ?? originY() + sheetSize() / 2;
+      const pageSpawn = inSheet(spawnX, spawnY)
+        ? [spawnX, spawnY]
+        : [originX() + Math.floor(sheetSize() / 2), originY() + Math.floor(sheetSize() / 2)];
       player = {
-        x: county.spawn?.[0] ?? 256,
-        y: county.spawn?.[1] ?? 256,
+        x: pageSpawn[0],
+        y: pageSpawn[1],
         floor: 0,
       };
       const isInitialActive = firstLoad && isSameActiveRun();
@@ -908,7 +1039,7 @@
           2.5,
           Math.min(
             8,
-            (14 * SIZE) / Math.max(1, Math.min(cssW || 400, cssH || 400)),
+            (14 * sheetSize()) / Math.max(1, Math.min(cssW || 400, cssH || 400)),
           ),
         );
         setSelection(activePlayer.x, activePlayer.y, false);
@@ -932,11 +1063,13 @@
         "Enter a decimal number for the county seed.";
       return;
     }
+    forceFullSurvey = false;
     toggleWalk(false);
     load(seed);
   });
   $("seed-random").addEventListener("click", () => {
     if (busy) return;
+    forceFullSurvey = false;
     const seed = String(Math.floor(Math.random() * 1000000000) + 1);
     input.value = seed;
     toggleWalk(false);
@@ -951,7 +1084,7 @@
   });
   canvas.addEventListener("pointermove", (e) => {
     if (dragging && last) {
-      const scale = (Math.min(cssW, cssH) * view.zoom) / SIZE;
+      const scale = (Math.min(cssW, cssH) * view.zoom) / sheetSize();
       if (Math.abs(e.clientX - last.x) + Math.abs(e.clientY - last.y) > 4)
         moved = true;
       if (moved) {
@@ -966,8 +1099,8 @@
     dragging = false;
     if (!moved) {
       const [x, y] = screenToWorld(e.clientX, e.clientY);
-      if (x >= 0 && x < SIZE && y >= 0 && y < SIZE) {
-        const tilePx = (Math.min(cssW, cssH) * view.zoom) / SIZE;
+      if (inSheet(x, y)) {
+        const tilePx = (Math.min(cssW, cssH) * view.zoom) / sheetSize();
         const lm = (county.landmarks || [])
           .map((v) => ({ ...v, d: Math.hypot(v.x - x, v.y - y) }))
           .filter((v) => v.d <= Math.max(1, 5 / tilePx))
@@ -1073,7 +1206,7 @@
     view.y = y + 0.5;
     view.zoom = Math.max(
       view.zoom,
-      Math.min(8, (5 * SIZE) / Math.max(1, Math.min(cssW, cssH))),
+      Math.min(8, (5 * sheetSize()) / Math.max(1, Math.min(cssW, cssH))),
     );
     setSelection(x, y);
   });

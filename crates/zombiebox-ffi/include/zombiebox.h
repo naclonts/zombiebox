@@ -44,6 +44,8 @@ void zb_v1_destroy(ZbGame *game);
 /* Offline field atlas. The returned UTF-8 JSON belongs to the caller.
  * Release it exactly once with zb_survey_v1_free. */
 char *zb_survey_v1_generate(uint64_t seed);
+char *zb_survey_v1_page(uint64_t seed, int32_t origin_x, int32_t origin_y,
+                        int32_t width, int32_t height);
 void zb_survey_v1_free(char *survey);
 
 /* Action-game run and renderer. Call on one thread for the lifetime of the run. */

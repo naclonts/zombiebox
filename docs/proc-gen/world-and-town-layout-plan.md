@@ -2,6 +2,8 @@
 
 Companion to [living-buildings-plan.md](living-buildings-plan.md) and [world-design.md](world-design.md). Covers breaking out of the current `5 × 5` rectangular town grid into organic towns, separated neighborhoods, freeways with gas stations and rural micro-sites, and scaling long-term from a `512 × 512` valley to a **practically-infinite seeded world**.
 
+The [expanding county architecture](expanding-world-architecture.md) specifies the implementation milestone for traveling past the starter valley into generated terrain and encounters. The later regional hierarchy, chunk delta eviction, and exploration fog remain design work. The baseline inventory below records the assumptions that motivated this plan.
+
 ---
 
 ## 1. Current macro-layout & `512 × 512` bottlenecks

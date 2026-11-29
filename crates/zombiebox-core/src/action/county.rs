@@ -16,7 +16,8 @@ use crate::spatial::{
 use crate::world::roads::{RoadArrow, RoadDestination};
 use crate::{
     Building, BuildingKind, CHUNK_SIZE, CHUNKS_PER_SIDE, District, Feature, Ground, MonsterId,
-    PlacedStructure, Position, PropAnchor, ReadableId, RoomKind, StructureId, WORLD_SIZE, World,
+    PlacedStructure, Position, PropAnchor, ReadableId, RoomKind, StructureId, WORLD_LIMIT,
+    WORLD_SIZE, World,
 };
 
 use super::ai::Monster;
@@ -57,7 +58,6 @@ use super::types::{
 pub const ACTIVE_CHUNK_RADIUS: i32 = 9;
 pub const CHUNKS_PER_WINDOW: usize = (ACTIVE_CHUNK_RADIUS * 2 + 1) as usize; // 19
 pub const WINDOW_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_WINDOW as i32; // 304
-const NUM_CHUNKS: usize = (CHUNKS_PER_SIDE * CHUNKS_PER_SIDE) as usize; // 1024
 const WINDOW_LAYER_CELLS: usize = (WINDOW_SIZE as usize) * (WINDOW_SIZE as usize);
 const PLAYER_COLLISION_RADIUS: f32 = 0.23;
 
@@ -142,8 +142,9 @@ pub struct CountyStage {
     seed: u64,
     world: World,
     wake: Position,
-    chunks: Vec<Option<Box<CountyChunk>>>,
-    hibernated_monsters: Vec<Vec<Monster>>,
+    chunks: HashMap<(i32, i32), Box<CountyChunk>>,
+    hibernated_monsters: HashMap<(i32, i32), Vec<Monster>>,
+    evictable_chunks: HashSet<(i32, i32)>,
     road_pack: Option<RoadPack>,
     /// Additional named road packs. `road_pack` remains as a compatibility
     /// handle for the original single-pack encounter and always refers to the
@@ -186,12 +187,11 @@ pub struct CountyStage {
 impl CountyStage {
     pub fn new(world: &World, seed: u64) -> (Self, Tile3D, Vec<Monster>) {
         let wake = world.wake_position();
-        let (wcx, wcy) = Self::window_focus_chunks(wake);
+        let (wcx, wcy) = Self::window_focus_chunks(world, wake);
         let window_origin = Self::origin_for_chunks(wcx, wcy);
 
-        let mut chunks = Vec::with_capacity(NUM_CHUNKS);
-        chunks.resize_with(NUM_CHUNKS, || None);
-        let hibernated_monsters = vec![Vec::new(); NUM_CHUNKS];
+        let chunks = HashMap::new();
+        let hibernated_monsters = HashMap::new();
 
         let mut stage = Self {
             seed,
@@ -199,6 +199,7 @@ impl CountyStage {
             wake,
             chunks,
             hibernated_monsters,
+            evictable_chunks: HashSet::new(),
             road_pack: None,
             road_packs: Vec::new(),
             survivor_pack: None,
@@ -338,15 +339,15 @@ impl CountyStage {
     }
 
     #[inline]
-    pub fn window_focus_chunks(p: Position) -> (i32, i32) {
-        let wcx = p.x.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE).clamp(
-            ACTIVE_CHUNK_RADIUS,
-            CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS,
+    pub fn window_focus_chunks(world: &World, p: Position) -> (i32, i32) {
+        let (mut wcx, mut wcy) = (
+            p.x.div_euclid(CHUNK_SIZE),
+            p.y.div_euclid(CHUNK_SIZE),
         );
-        let wcy = p.y.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE).clamp(
-            ACTIVE_CHUNK_RADIUS,
-            CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS,
-        );
+        if !world.is_expanding() {
+            wcx = wcx.clamp(ACTIVE_CHUNK_RADIUS, CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS);
+            wcy = wcy.clamp(ACTIVE_CHUNK_RADIUS, CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS);
+        }
         (wcx, wcy)
     }
 
@@ -356,16 +357,6 @@ impl CountyStage {
             (wcx - ACTIVE_CHUNK_RADIUS) * CHUNK_SIZE,
             (wcy - ACTIVE_CHUNK_RADIUS) * CHUNK_SIZE,
         )
-    }
-
-    #[inline]
-    const fn chunk_idx(cx: i32, cy: i32) -> usize {
-        ((cy << 5) | cx) as usize
-    }
-
-    #[inline]
-    fn in_world(pos: Position) -> bool {
-        (0..WORLD_SIZE).contains(&pos.x) && (0..WORLD_SIZE).contains(&pos.y)
     }
 
     #[inline]
@@ -379,7 +370,7 @@ impl CountyStage {
     /// True when `pos` currently has materialized collision and support cells.
     #[inline]
     pub(crate) fn contains_world_tile(&self, pos: Position) -> bool {
-        Self::in_world(pos) && self.in_window(pos)
+        self.world.contains_tile(pos) && self.in_window(pos)
     }
 
     #[inline]
@@ -397,14 +388,14 @@ impl CountyStage {
 
     #[inline]
     fn cell_at_world(&self, tile: Tile3D) -> Option<&Cell> {
-        if !Self::in_world(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
+        if !self.world.contains_tile(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
             return None;
         }
         let cx = tile.x.div_euclid(CHUNK_SIZE);
         let cy = tile.y.div_euclid(CHUNK_SIZE);
         let lx = tile.x.rem_euclid(CHUNK_SIZE) as usize;
         let ly = tile.y.rem_euclid(CHUNK_SIZE) as usize;
-        let chunk = self.chunks[Self::chunk_idx(cx, cy)].as_ref()?;
+        let chunk = self.chunks.get(&(cx, cy))?;
         if (tile.floor as usize) < chunk.floors.len() {
             Some(&chunk.floors[tile.floor as usize][ly][lx])
         } else {
@@ -414,14 +405,14 @@ impl CountyStage {
 
     #[inline]
     fn cell_mut_world(&mut self, tile: Tile3D) -> Option<&mut Cell> {
-        if !Self::in_world(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
+        if !self.world.contains_tile(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
             return None;
         }
         let cx = tile.x.div_euclid(CHUNK_SIZE);
         let cy = tile.y.div_euclid(CHUNK_SIZE);
         let lx = tile.x.rem_euclid(CHUNK_SIZE) as usize;
         let ly = tile.y.rem_euclid(CHUNK_SIZE) as usize;
-        let chunk = self.chunks[Self::chunk_idx(cx, cy)].as_mut()?;
+        let chunk = self.chunks.get_mut(&(cx, cy))?;
         chunk
             .floors
             .get_mut(tile.floor as usize)
@@ -434,8 +425,9 @@ impl CountyStage {
         focus: Position,
         active_monsters: &mut Vec<Monster>,
     ) {
-        let (new_wcx, new_wcy) = Self::window_focus_chunks(focus);
+        let (new_wcx, new_wcy) = Self::window_focus_chunks(world, focus);
         if new_wcx != self.window_cx || new_wcy != self.window_cy {
+            let (old_wcx, old_wcy) = (self.window_cx, self.window_cy);
             self.window_cx = new_wcx;
             self.window_cy = new_wcy;
             self.window_origin = Self::origin_for_chunks(new_wcx, new_wcy);
@@ -444,6 +436,7 @@ impl CountyStage {
             self.hibernate_outside_monsters(active_monsters);
             self.activate_window_monsters(active_monsters);
             self.rebuild_window_buildings();
+            self.evict_pristine_chunks(world, old_wcx, old_wcy, new_wcx, new_wcy);
             self.terrain_version += 1;
         }
         self.sync_road_pack(focus, active_monsters);
@@ -451,11 +444,14 @@ impl CountyStage {
 
     fn next_building_id(&self) -> BuildingId {
         let id = self.all_buildings.len() + 1;
-        assert!(
-            id <= usize::from(MAX_COMPACT_BUILDING_ID),
-            "county building slots exhausted"
-        );
-        id as BuildingId
+        if id <= usize::from(MAX_COMPACT_BUILDING_ID) {
+            id as BuildingId
+        } else {
+            // The compact cell ABI reserves zero as "no building". Once every
+            // long-run slot has been used, keep geometry and collision playable
+            // while omitting optional building-view metadata for later sites.
+            0
+        }
     }
 
     pub const fn window_max_floors(&self) -> u8 {
@@ -463,12 +459,7 @@ impl CountyStage {
     }
 
     pub fn chunk_allocated_floors(&self, cx: i32, cy: i32) -> Option<usize> {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
-            return None;
-        }
-        self.chunks[Self::chunk_idx(cx, cy)]
-            .as_ref()
-            .map(|c| c.floors.len())
+        self.chunks.get(&(cx, cy)).map(|c| c.floors.len())
     }
 
     pub fn alloc_monster_id(&mut self) -> MonsterId {
@@ -498,12 +489,12 @@ impl CountyStage {
                 continue;
             }
             let pos = Tile3D::from_vec2(m.pos, m.floor).pos();
-            let cx = pos.x.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE);
-            let cy = pos.y.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE);
+            let cx = pos.x.div_euclid(CHUNK_SIZE);
+            let cy = pos.y.div_euclid(CHUNK_SIZE);
             if self.chunk_in_active_window(cx, cy) {
                 kept.push(m);
             } else {
-                self.hibernated_monsters[Self::chunk_idx(cx, cy)].push(m);
+                self.hibernated_monsters.entry((cx, cy)).or_default().push(m);
             }
         }
         *active_monsters = kept;
@@ -514,9 +505,8 @@ impl CountyStage {
             for cx in
                 (self.window_cx - ACTIVE_CHUNK_RADIUS)..=(self.window_cx + ACTIVE_CHUNK_RADIUS)
             {
-                let cidx = Self::chunk_idx(cx, cy);
-                if !self.hibernated_monsters[cidx].is_empty() {
-                    active_monsters.append(&mut self.hibernated_monsters[cidx]);
+                if let Some(mut monsters) = self.hibernated_monsters.remove(&(cx, cy)) {
+                    active_monsters.append(&mut monsters);
                 }
             }
         }
@@ -528,6 +518,38 @@ impl CountyStage {
                 self.materialize_chunk(world, cx, cy);
             }
         }
+    }
+
+    fn evict_pristine_chunks(
+        &mut self,
+        world: &World,
+        old_wcx: i32,
+        old_wcy: i32,
+        new_wcx: i32,
+        new_wcy: i32,
+    ) {
+        if !world.is_expanding() {
+            return;
+        }
+        for cy in old_wcy - ACTIVE_CHUNK_RADIUS..=old_wcy + ACTIVE_CHUNK_RADIUS {
+            for cx in old_wcx - ACTIVE_CHUNK_RADIUS..=old_wcx + ACTIVE_CHUNK_RADIUS {
+                let still_active = (new_wcx - ACTIVE_CHUNK_RADIUS..=new_wcx + ACTIVE_CHUNK_RADIUS)
+                    .contains(&cx)
+                    && (new_wcy - ACTIVE_CHUNK_RADIUS..=new_wcy + ACTIVE_CHUNK_RADIUS)
+                        .contains(&cy);
+                if !still_active && self.evictable_chunks.remove(&(cx, cy)) {
+                    self.chunks.remove(&(cx, cy));
+                }
+            }
+        }
+    }
+
+    fn mark_chunk_dirty(&mut self, pos: Position) {
+        let key = (
+            pos.x.div_euclid(CHUNK_SIZE),
+            pos.y.div_euclid(CHUNK_SIZE),
+        );
+        self.evictable_chunks.remove(&key);
     }
 
     fn rebuild_window_buildings(&mut self) {
@@ -548,9 +570,7 @@ impl CountyStage {
             for cx in
                 (self.window_cx - ACTIVE_CHUNK_RADIUS)..=(self.window_cx + ACTIVE_CHUNK_RADIUS)
             {
-                if (0..CHUNKS_PER_SIDE).contains(&cx)
-                    && (0..CHUNKS_PER_SIDE).contains(&cy)
-                    && let Some(c) = &self.chunks[Self::chunk_idx(cx, cy)]
+                if let Some(c) = self.chunks.get(&(cx, cy))
                 {
                     max_fl = max_fl.max(c.floors.len() as u8);
                 }
@@ -574,7 +594,8 @@ impl CountyStage {
                 WingRect::new(b.min.x, b.min.y, b.max.x, b.max.y, floors),
             );
             let (style, name) = building_style_and_name(b, self.seed);
-            self.all_buildings.push(BuildingInfo {
+            if id != 0 {
+                self.all_buildings.push(BuildingInfo {
                 id,
                 uid,
                 name,
@@ -588,7 +609,8 @@ impl CountyStage {
                 foundation_z: b.foundation_z,
                 wings,
                 wing_count,
-            });
+                });
+            }
             BuildingReg::Single(id)
         };
 
@@ -626,7 +648,8 @@ impl CountyStage {
                 floors,
             ),
         );
-        self.all_buildings.push(BuildingInfo {
+        if id != 0 {
+            self.all_buildings.push(BuildingInfo {
             id,
             uid: BuildingUid(structure.id.0),
             name: structure.name,
@@ -640,7 +663,8 @@ impl CountyStage {
             foundation_z: structure.foundation_z,
             wings,
             wing_count,
-        });
+            });
+        }
         self.registered_blueprints.insert(structure.id, id);
         for stair in &structure.blueprint.stairs {
             for (endpoint, landing) in [
@@ -691,16 +715,29 @@ impl CountyStage {
     }
 
     fn materialize_chunk(&mut self, world: &World, cx: i32, cy: i32) {
-        if !(0..CHUNKS_PER_SIDE).contains(&cx) || !(0..CHUNKS_PER_SIDE).contains(&cy) {
+        if !world.contains_chunk(cx, cy) {
             return;
         }
-        let cidx = Self::chunk_idx(cx, cy);
-        if self.chunks[cidx].is_some() {
+        if self.chunks.contains_key(&(cx, cy)) {
             return;
         }
         let Some(sites) = world.chunk_sites(cx, cy) else {
             return;
         };
+        let expansion_sites = world.expansion_sites(cx, cy);
+        let site_free = sites.buildings.is_empty()
+            && sites.structures.is_empty()
+            && sites.loot.is_empty()
+            && sites.infected.is_empty()
+            && expansion_sites.buildings.is_empty()
+            && expansion_sites.loot.is_empty()
+            && expansion_sites.infected.is_empty();
+        let mut buildings: Vec<_> = sites.buildings.into_iter().map(|b| b.clone()).collect();
+        buildings.extend(expansion_sites.buildings.iter().cloned());
+        let mut loot_sites: Vec<_> = sites.loot.into_iter().copied().collect();
+        let mut infected_sites: Vec<_> = sites.infected.into_iter().copied().collect();
+        loot_sites.extend(expansion_sites.loot);
+        infected_sites.extend(expansion_sites.infected);
 
         // Outdoor parked vehicles use the same stable anchor registry as interior
         // props and are registered by the chunk containing their minimum corner.
@@ -728,9 +765,9 @@ impl CountyStage {
             }
         }
 
-        let mut regs = Vec::with_capacity(sites.buildings.len());
-        for b in &sites.buildings {
-            regs.push((*b, self.register_building(b)));
+        let mut regs = Vec::with_capacity(buildings.len());
+        for b in &buildings {
+            regs.push((b.clone(), self.register_building(b)));
         }
         let structures = sites.structures.clone();
         let mut blueprint_regs = Vec::with_capacity(structures.len());
@@ -938,7 +975,7 @@ impl CountyStage {
                                 let on_perimeter = on_x || on_y;
                                 let is_corner = on_x && on_y;
 
-                                let room = room_at_building(b, p, floor as Floor);
+                                let room = room_at_building(&b, p, floor as Floor);
                                 let surface = surface_for_room(room);
                                 let supports_above = b
                                     .feature_at(p, floor as Floor + 1)
@@ -1002,7 +1039,7 @@ impl CountyStage {
                                             (f, mf) if f > 0 && f + 1 < mf => TileKind::StairsBoth,
                                             _ => TileKind::StairsDown,
                                         };
-                                        let dir = compute_stair_dir(b, p, floor as Floor);
+                                        let dir = compute_stair_dir(&b, p, floor as Floor);
                                         (st_kind, Material::None, false, dir)
                                     }
                                     Feature::Furniture => (
@@ -1029,12 +1066,16 @@ impl CountyStage {
             }
         }
 
-        self.chunks[cidx] = Some(chunk);
+        let is_evictable = site_free && chunk.lights.is_empty();
+        self.chunks.insert((cx, cy), chunk);
+        if is_evictable {
+            self.evictable_chunks.insert((cx, cy));
+        }
 
         // 2b. Stamp authored blueprint structures. They share the same empty
         // chunk and building registry, but their authoritative cell data comes
         // from the sparse blueprint instead of the legacy site template.
-        if let Some(chunk) = self.chunks[cidx].as_mut() {
+        if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
             for (structure, bid) in blueprint_regs {
                 let floors = usize::from(structure.floors()).clamp(1, MAX_COUNTY_FLOORS);
                 if chunk.floors.len() < floors {
@@ -1069,7 +1110,7 @@ impl CountyStage {
         }
 
         // 3. Materialize chunk-owned loot caches.
-        for (cache_slot, site) in sites.loot.into_iter().enumerate() {
+        for (cache_slot, site) in loot_sites.into_iter().enumerate() {
             let district = world
                 .tile_at(site.position)
                 .map_or(District::Farm, |t| t.district);
@@ -1088,7 +1129,7 @@ impl CountyStage {
 
         // 4. Materialize chunk-owned infected spawns (skipping within 4.5 tiles of wake_position).
         let wake_vec = Vec2::new(self.wake.x as f32, self.wake.y as f32);
-        for (spawn_index, site) in sites.infected.into_iter().enumerate() {
+        for (spawn_index, site) in infected_sites.into_iter().enumerate() {
             let pos_vec = Vec2::new(site.position.x as f32, site.position.y as f32);
             if pos_vec.distance(wake_vec) < 4.5 {
                 continue;
@@ -1103,7 +1144,7 @@ impl CountyStage {
             let variant = (h % 4) as u8;
             let spawn = Tile3D::from_pos(site.position, site.floor);
             let monster = Monster::new_in_world(id, site.kind, variant, spawn, self);
-            self.hibernated_monsters[cidx].push(monster);
+            self.hibernated_monsters.entry((cx, cy)).or_default().push(monster);
             self.total_monsters_spawned += 1;
         }
     }
@@ -1238,8 +1279,11 @@ impl CountyStage {
     }
 
     pub fn find_teleport_destination(&mut self, world: &World, target: Tile3D) -> Option<Tile3D> {
-        let tx = target.x.clamp(0, WORLD_SIZE - 1);
-        let ty = target.y.clamp(0, WORLD_SIZE - 1);
+        if world.is_expanding() && !world.contains_tile(target.pos()) {
+            return None;
+        }
+        let tx = if world.is_expanding() { target.x } else { target.x.clamp(0, WORLD_SIZE - 1) };
+        let ty = if world.is_expanding() { target.y } else { target.y.clamp(0, WORLD_SIZE - 1) };
         let tfloor = target.floor.min((COUNTY_FLOORS - 1) as u8);
         let clamped = Tile3D::new(tx, ty, tfloor);
 
@@ -1398,14 +1442,18 @@ impl CountyStage {
     }
 
     pub(crate) fn playable_bounds(&self) -> (Position, Position) {
-        (
-            Position::new(0, 0),
-            Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1),
-        )
+        if self.world.is_expanding() {
+            (
+                Position::new(-WORLD_LIMIT, -WORLD_LIMIT),
+                Position::new(WORLD_LIMIT - 1, WORLD_LIMIT - 1),
+            )
+        } else {
+            (Position::new(0, 0), Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1))
+        }
     }
 
     pub(crate) fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell> {
-        if !Self::in_world(tile.pos()) || (tile.floor as usize) >= COUNTY_FLOORS {
+        if !self.world.contains_tile(tile.pos()) || (tile.floor as usize) >= COUNTY_FLOORS {
             return None;
         }
         if let Some(cell) = self.cell_at_world(tile) {
@@ -1546,7 +1594,7 @@ impl CountyStage {
             for cx in
                 (self.window_cx - ACTIVE_CHUNK_RADIUS)..=(self.window_cx + ACTIVE_CHUNK_RADIUS)
             {
-                if let Some(chunk) = &self.chunks[Self::chunk_idx(cx, cy)] {
+                if let Some(chunk) = self.chunks.get(&(cx, cy)) {
                     for light in &chunk.lights {
                         let tile = Tile3D::new(light.wx, light.wy, light.floor);
                         let (surface_z, _, _) = resolve_tile_support(self, tile);
@@ -1759,7 +1807,7 @@ impl CountyStage {
             for cx in
                 (self.window_cx - ACTIVE_CHUNK_RADIUS)..=(self.window_cx + ACTIVE_CHUNK_RADIUS)
             {
-                let Some(chunk) = &self.chunks[Self::chunk_idx(cx, cy)] else {
+                let Some(chunk) = self.chunks.get(&(cx, cy)) else {
                     continue;
                 };
                 for light in &chunk.lights {
@@ -2349,7 +2397,7 @@ impl CountyStage {
     ) -> BuildingId {
         assert!((1..=MAX_COUNTY_FLOORS).contains(&usize::from(info.floors)));
         assert!(cells.iter().all(|spec| {
-            Self::in_world(spec.pos)
+            self.world.contains_tile(spec.pos)
                 && spec.floor < info.floors
                 && (info.x..info.x + info.width).contains(&spec.pos.x)
                 && (info.y..info.y + info.height).contains(&spec.pos.y)
@@ -2379,14 +2427,16 @@ impl CountyStage {
             info.wings = wings;
             info.wing_count = wing_count;
         }
-        self.all_buildings.push(info);
+        if id != 0 {
+            self.all_buildings.push(info);
+        }
 
         for spec in cells {
             let cx = spec.pos.x.div_euclid(CHUNK_SIZE);
             let cy = spec.pos.y.div_euclid(CHUNK_SIZE);
             let lx = spec.pos.x.rem_euclid(CHUNK_SIZE) as usize;
             let ly = spec.pos.y.rem_euclid(CHUNK_SIZE) as usize;
-            if let Some(chunk) = self.chunks[Self::chunk_idx(cx, cy)].as_mut() {
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
                 chunk.ensure_floors(usize::from(spec.floor) + 1);
                 let mut cell = Cell::air();
                 cell.surface = spec.surface;
@@ -2704,6 +2754,7 @@ impl CombatWorld for CountyStage {
         if dmg == 0 {
             return None;
         }
+        self.mark_chunk_dirty(tile.pos());
 
         let old_kind = cell.kind;
         let material = cell.material;
@@ -2753,7 +2804,7 @@ impl CombatWorld for CountyStage {
         if old_kind == TileKind::Streetlight {
             let cx = tile.x.div_euclid(CHUNK_SIZE);
             let cy = tile.y.div_euclid(CHUNK_SIZE);
-            if let Some(chunk) = &mut self.chunks[Self::chunk_idx(cx, cy)] {
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
                 for light in &mut chunk.lights {
                     if light.kind == LightKind::Streetlight
                         && light.wx == tile.x
@@ -2808,6 +2859,7 @@ impl CombatWorld for CountyStage {
             _ => return None,
         };
         cell.kind = kind;
+        self.mark_chunk_dirty(tile.pos());
         self.terrain_version += 1;
         Some(now_open)
     }
@@ -3115,6 +3167,72 @@ fn roll_cache_loot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_generated_site_keeps_door_cache_and_infected_on_revisit() {
+        let world = World::new(42);
+        let (cx, cy, site) = (-16..0)
+            .flat_map(|cy| (-16..0).map(move |cx| (cx, cy)))
+            .find_map(|(cx, cy)| {
+                let sites = world.expansion_sites(cx, cy);
+                (!sites.buildings.is_empty() && !sites.loot.is_empty() && !sites.infected.is_empty())
+                    .then(|| (cx, cy, sites))
+            })
+            .expect("signed expansion site has a building, cache and infected");
+        let building = &site.buildings[0];
+        let door = Tile3D::from_pos(building.entry, 0);
+        let loot_pos = site.loot[0].position;
+        let infected_ids: HashSet<_> = site.infected.iter()
+            .enumerate()
+            .map(|(slot, _)| MonsterId::from_chunk_slot(cx, cy, slot as u16))
+            .collect();
+        let mut stage = CountyStage::new(&world, 42).0;
+        let mut active = Vec::new();
+        stage.sync_active_window(&world, building.entry, &mut active);
+        stage.materialize_chunk(&world, cx, cy);
+        let cache_id = stage.caches().iter()
+            .find(|cache| cache.pos.pos() == loot_pos)
+            .expect("generated cache materialized").id;
+        assert!(matches!(stage.cell_at_world(door).unwrap().kind, TileKind::Door { open: false, .. }));
+        assert_eq!(stage.toggle_door(door), Some(true));
+        assert!(stage.take_cache(cache_id).is_some());
+        assert!(stage.take_cache(cache_id).is_none());
+
+        stage.sync_active_window(
+            &world,
+            Position::new((cx + 30) * CHUNK_SIZE, (cy + 30) * CHUNK_SIZE),
+            &mut active,
+        );
+        assert!(!stage.in_window(loot_pos), "encounter leaves the active simulation window");
+        assert!(stage.chunks.contains_key(&(cx, cy)), "site chunks retain edits while hibernated");
+        stage.sync_active_window(&world, building.entry, &mut active);
+        assert!(stage.chunks.contains_key(&(cx, cy)), "encounter chunk rematerializes");
+        assert!(matches!(stage.cell_at_world(door).unwrap().kind, TileKind::Door { open: true, .. }));
+        assert!(stage.caches().iter().find(|cache| cache.id == cache_id).unwrap().opened);
+        assert!(infected_ids.iter().all(|id| {
+            active.iter().any(|monster| monster.id == *id)
+                || stage.hibernated_monsters.values().flatten().any(|monster| monster.id == *id)
+        }));
+        assert!(stage.find_teleport_destination(&world, Tile3D::new(i32::MIN, 0, 0)).is_none());
+        assert!(stage.find_teleport_destination(&world, Tile3D::new(i32::MAX, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn clean_site_free_expansion_chunks_are_evicted_outside_the_window() {
+        let world = World::new(42);
+        let mut stage = CountyStage::new(&world, 42).0;
+        let (cx, cy) = stage.evictable_chunks.iter().copied()
+            .min_by_key(|&(cx, cy)| (cy, cx))
+            .expect("initial window contains clean site-free chunks");
+        stage.sync_active_window(
+            &world,
+            Position::new((cx + 40) * CHUNK_SIZE, (cy + 40) * CHUNK_SIZE),
+            &mut Vec::new(),
+        );
+        assert!(!stage.chunks.contains_key(&(cx, cy)));
+        stage.materialize_chunk(&world, cx, cy);
+        assert!(stage.chunks.contains_key(&(cx, cy)), "baseline can be regenerated");
+    }
     use crate::spatial::{Aabb3, ColliderKind, FLOOR_H, Vec3};
     use crate::{CountyFixture, DoorAxis};
 
@@ -3370,7 +3488,7 @@ mod tests {
         let chunks: Vec<_> = (0..CHUNKS_PER_SIDE)
             .flat_map(|cy| (0..CHUNKS_PER_SIDE).map(move |cx| (cx, cy)))
             .filter(|&(cx, cy)| {
-                first.chunks[CountyStage::chunk_idx(cx, cy)].is_none()
+                !first.chunks.contains_key(&(cx, cy))
                     && world
                         .chunk_sites(cx, cy)
                         .is_some_and(|sites| !sites.buildings.is_empty() && !sites.loot.is_empty())
@@ -3414,7 +3532,7 @@ mod tests {
         let chunks: Vec<_> = (0..CHUNKS_PER_SIDE)
             .flat_map(|cy| (0..CHUNKS_PER_SIDE).map(move |cx| (cx, cy)))
             .filter(|&(cx, cy)| {
-                first.chunks[CountyStage::chunk_idx(cx, cy)].is_none()
+                !first.chunks.contains_key(&(cx, cy))
                     && world
                         .chunk_sites(cx, cy)
                         .is_some_and(|sites| !sites.infected.is_empty())
@@ -3429,10 +3547,8 @@ mod tests {
             second.materialize_chunk(&world, cx, cy);
         }
         for (cx, cy) in chunks {
-            let idx = CountyStage::chunk_idx(cx, cy);
             let signature = |stage: &CountyStage| {
-                stage.hibernated_monsters[idx]
-                    .iter()
+                stage.hibernated_monsters.get(&(cx, cy)).into_iter().flatten()
                     .map(|m| (m.id, m.home, m.variant, m.facing))
                     .collect::<Vec<_>>()
             };

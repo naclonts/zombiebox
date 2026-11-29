@@ -107,6 +107,50 @@ impl RoadLayout {
             .iter()
             .find(|v| v.tile == p)
     }
+    /// Register a starter-rim connector while retaining ownership of existing roads.
+    pub(super) fn add_exit(&mut self, from: Position, to: Position, tiles: &[Position]) {
+        let id = self.routes.len() as u64;
+        self.routes.push(RoadRoute {
+            id,
+            profile: RoadProfile {
+                lanes_forward: 1,
+                lanes_reverse: 1,
+                lane_width: 1.5,
+                shoulder_width: 0.0,
+            },
+        });
+        let a = [from.x as f32, from.y as f32];
+        let b = [to.x as f32, to.y as f32];
+        let segment = RoadSegment {
+            route_id: id,
+            a,
+            b,
+            start_distance: 0.0,
+            end_distance: (b[0] - a[0]).hypot(b[1] - a[1]),
+        };
+        let mut chunks = std::collections::BTreeSet::new();
+        for &p in tiles {
+            self.tiles.entry((p.x, p.y)).or_insert(RoadTile {
+                route_id: id,
+                bridge: false,
+                junction: false,
+                turnaround: false,
+            });
+            // Paint can extend into the adjacent chunk at a seam.
+            for dy in [-2, 0, 2] {
+                for dx in [-2, 0, 2] {
+                    chunks.insert((
+                        (p.x + dx).div_euclid(CHUNK_SIZE),
+                        (p.y + dy).div_euclid(CHUNK_SIZE),
+                    ));
+                }
+            }
+        }
+        for key in chunks {
+            self.chunks.entry(key).or_default().segments.push(segment);
+        }
+    }
+
     pub(crate) fn build(town: &TownPlan, tiles: &[Tile]) -> Self {
         let mut out = Self::default();
         for (i, road) in town.roads.iter().enumerate() {

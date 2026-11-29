@@ -178,6 +178,22 @@ JNIEXPORT jbyteArray JNICALL Java_game_zombiebox_mobile_NativeGame_countySurvey(
     return bytes;
 }
 
+JNIEXPORT jbyteArray JNICALL Java_game_zombiebox_mobile_NativeGame_countySurveyPage(
+    JNIEnv *env, jclass type, jlong seed, jint origin_x, jint origin_y,
+    jint width, jint height) {
+    (void)type;
+    char *json = zb_survey_v1_page((uint64_t)seed, (int32_t)origin_x, (int32_t)origin_y,
+                                   (int32_t)width, (int32_t)height);
+    if (!json) return NULL;
+    jsize length = (jsize)strlen(json);
+    jbyteArray bytes = (*env)->NewByteArray(env, length);
+    if (bytes != NULL) {
+        (*env)->SetByteArrayRegion(env, bytes, 0, length, (const jbyte *)json);
+    }
+    zb_survey_v1_free(json);
+    return bytes;
+}
+
 JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_attachSurface(
     JNIEnv *env, jclass type, jlong handle, jobject surface, jint width, jint height) {
     (void)type;

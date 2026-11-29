@@ -1,5 +1,5 @@
 use zombiebox_core::{
-    ActionGame, CHUNK_SIZE, CHUNKS_PER_SIDE, Ground, MIN_BRIDGE_CLEARANCE, Position,
+    ActionGame, CHUNK_SIZE, CHUNKS_PER_SIDE, CountyFixture, Ground, MIN_BRIDGE_CLEARANCE, Position,
     TerrainTriangle, Vec2, Vec3, WATER_SURFACE_Z, WORLD_SIZE, World,
 };
 
@@ -7,7 +7,7 @@ const SEEDS: [u64; 8] = [0, 1, 7, 42, 641, 4567, 93513, u64::MAX];
 
 #[test]
 fn boundary_precision_and_out_of_bounds_queries() {
-    let world = World::new(42);
+    let world = World::with_fixture(42, CountyFixture::ResidentialStreet);
     let max = WORLD_SIZE as f32 - 0.5;
 
     let min_corner = world.terrain_at(Vec2::new(-0.5, -0.5)).expect("min corner");

@@ -1,0 +1,325 @@
+//! Stateless geography outside the hand-planned starter county.
+use super::*;
+
+fn value(seed: u64, x: i32, y: i32, scale: i32, domain: u64) -> f32 {
+    let ix = x.div_euclid(scale);
+    let iy = y.div_euclid(scale);
+    let fx = x.rem_euclid(scale) as f32 / scale as f32;
+    let fy = y.rem_euclid(scale) as f32 / scale as f32;
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy) = (smooth(fx), smooth(fy));
+    let v = |a, b| (noise(seed, domain, a, b) >> 40) as f32 / (1u32 << 24) as f32;
+    let a = v(ix, iy) * (1.0 - fx) + v(ix + 1, iy) * fx;
+    let b = v(ix, iy + 1) * (1.0 - fx) + v(ix + 1, iy + 1) * fx;
+    a * (1.0 - fy) + b * fy
+}
+
+fn road(seed: u64, x: i32, y: i32) -> bool {
+    // The same corridors continue through every regional boundary.
+    let ox = (noise(seed, 0x524f4144, 0, 0) % 128) as i32;
+    let oy = (noise(seed, 0x524f4144, 1, 0) % 128) as i32;
+    let highway = (x.rem_euclid(128) - ox).rem_euclid(128) <= 2
+        || (y.rem_euclid(128) - oy).rem_euclid(128) <= 2;
+    highway
+        || (value(seed, x, y, 256, 0x45585032) > 0.67
+            && ((x.rem_euclid(64) - ox).rem_euclid(64) <= 1
+                || (y.rem_euclid(64) - oy).rem_euclid(64) <= 1))
+}
+fn river(y: i32) -> bool {
+    (80..=85).contains(&y.rem_euclid(256))
+}
+
+fn encounter(seed: u64, cx: i32, cy: i32) -> bool {
+    let x = cx.saturating_mul(CHUNK_SIZE).saturating_add(8);
+    let y = cy.saturating_mul(CHUNK_SIZE).saturating_add(8);
+    let city = value(seed, x, y, 256, 0x45585032) > 0.67;
+    noise(seed, 0x53495445, cx, cy) % if city { 2 } else { 5 } == 0
+}
+
+fn lake_distance(seed: u64, x: i32, y: i32) -> f32 {
+    let sx = x.div_euclid(512);
+    let sy = y.div_euclid(512);
+    let h = noise(seed, 0x4c414b45, sx, sy);
+    if h % 3 != 0 {
+        return 1000.0;
+    }
+    let dx = x.rem_euclid(512) - (128 + ((h >> 8) % 256) as i32);
+    let dy = y.rem_euclid(512) - (128 + ((h >> 16) % 256) as i32);
+    ((dx * dx + dy * dy) as f32).sqrt() - (25 + ((h >> 24) % 20) as i32) as f32
+}
+
+fn site_eligible(seed: u64, county: &County, cx: i32, cy: i32) -> bool {
+    if !encounter(seed, cx, cy) {
+        return false;
+    }
+    let Some(x) = cx.checked_mul(CHUNK_SIZE) else {
+        return false;
+    };
+    let Some(y) = cy.checked_mul(CHUNK_SIZE) else {
+        return false;
+    };
+    // Starter-edge roads continue as short spurs; keep shelter footprints clear of them.
+    if ((-8..0).contains(&cx) || (32..40).contains(&cx)) && (0..32).contains(&cy) {
+        let ex = if cx < 0 { 0 } else { WORLD_SIZE - 1 };
+        if (5..=12).any(|dy| {
+            let p = Position::new(ex, y + dy);
+            county.tiles[p.index().unwrap()].ground.is_road()
+        }) {
+            return false;
+        }
+    }
+    if ((-8..0).contains(&cy) || (32..40).contains(&cy)) && (0..32).contains(&cx) {
+        let ey = if cy < 0 { 0 } else { WORLD_SIZE - 1 };
+        if (5..=11).any(|dx| {
+            let p = Position::new(x + dx, ey);
+            county.tiles[p.index().unwrap()].ground.is_road()
+        }) {
+            return false;
+        }
+    }
+    // Corridors are axis aligned, so testing one row and column is enough.
+    (5..=11).all(|dx| !road(seed, x + dx, y + 8))
+        && (5..=12).all(|dy| !road(seed, x + 8, y + dy) && !river(y + dy))
+        && lake_distance(seed, x + 8, y + 8) > 12.0
+}
+
+pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
+    let climate = value(seed, p.x, p.y, 192, 0x45585031);
+    let urban = value(seed, p.x, p.y, 256, 0x45585032);
+    let district = if urban > 0.67 {
+        District::City
+    } else if climate > 0.48 {
+        District::Woods
+    } else {
+        District::Farm
+    };
+    let edge_road = if (0..WORLD_SIZE).contains(&p.y)
+        && ((-128..0).contains(&p.x) || (WORLD_SIZE..WORLD_SIZE + 128).contains(&p.x))
+    {
+        let q = Position::new(if p.x < 0 { 0 } else { WORLD_SIZE - 1 }, p.y);
+        county
+            .parcels
+            .tile_at(q, q.index().unwrap(), seed, &county.tiles)
+            .ground
+            .is_road()
+    } else if (0..WORLD_SIZE).contains(&p.x)
+        && ((-128..0).contains(&p.y) || (WORLD_SIZE..WORLD_SIZE + 128).contains(&p.y))
+    {
+        let q = Position::new(p.x, if p.y < 0 { 0 } else { WORLD_SIZE - 1 });
+        county
+            .parcels
+            .tile_at(q, q.index().unwrap(), seed, &county.tiles)
+            .ground
+            .is_road()
+    } else {
+        false
+    };
+    let road = road(seed, p.x, p.y) || edge_road;
+    let lake = lake_distance(seed, p.x, p.y) <= 0.0;
+    let water = river(p.y) || lake;
+    let cx = p.x.div_euclid(CHUNK_SIZE);
+    let cy = p.y.div_euclid(CHUNK_SIZE);
+    let lx = p.x.rem_euclid(CHUNK_SIZE);
+    let ly = p.y.rem_euclid(CHUNK_SIZE);
+    let in_footprint = (5..=11).contains(&lx) && (5..=11).contains(&ly);
+    let in_apron = lx == 8 && ly == 12;
+    let eligible = (in_footprint || in_apron) && site_eligible(seed, county, cx, cy);
+    let site = eligible && in_footprint && !water && !road;
+    let apron = eligible && in_apron;
+    let ground = if road && water {
+        Ground::Bridge
+    } else if road {
+        Ground::Road
+    } else if water {
+        if lake { Ground::Lake } else { Ground::River }
+    } else if site || apron {
+        if district == District::City {
+            Ground::Pavement
+        } else {
+            Ground::Gravel
+        }
+    } else if climate > 0.72 {
+        Ground::Mountain
+    } else if district == District::City {
+        Ground::Pavement
+    } else if district == District::Woods {
+        Ground::Forest
+    } else {
+        Ground::Grass
+    };
+    let feature = if site && (lx == 5 || lx == 11 || ly == 5 || ly == 11) {
+        if lx == 8 && ly == 11 {
+            Feature::Door
+        } else if ly == 5 && (lx == 7 || lx == 9) {
+            Feature::Window
+        } else {
+            Feature::Wall(if district == District::City {
+                crate::action::Material::BrickMasonry
+            } else {
+                crate::action::Material::WoodSiding
+            })
+        }
+    } else if site {
+        Feature::Floor
+    } else if ground == Ground::Forest && noise(seed, 0x54524545, p.x, p.y) % 13 == 0 {
+        Feature::Tree
+    } else {
+        Feature::Empty
+    };
+    Tile {
+        ground,
+        district,
+        water: if lake {
+            Some(Water::Lake)
+        } else if water {
+            Some(Water::River)
+        } else {
+            None
+        },
+        feature,
+        cache: site && lx == 8 && ly == 8,
+        ..Tile::default()
+    }
+}
+
+fn raw_height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
+    let cx = x.clamp(0, WORLD_SIZE);
+    let cy = y.clamp(0, WORLD_SIZE);
+    let dx = (i64::from(x) - i64::from(cx)).abs();
+    let dy = (i64::from(y) - i64::from(cy)).abs();
+    let distance = dx.max(dy) as f32;
+    if distance == 0.0 {
+        return county.terrain.grid_height(cx, cy).unwrap();
+    }
+    let climate = value(seed, x, y, 192, 0x45585031);
+    let natural = 1.5
+        + 8.0 * value(seed, x, y, 256, 0x48454947)
+        + 2.0 * value(seed, x, y, 64, 0x48454948)
+        + (climate - 0.60).max(0.0) * 70.0;
+    // Gradually lower the bed around the river, including its bridge approaches.
+    let river_distance =
+        ((y.rem_euclid(256) - 83).abs()).min(256 - (y.rem_euclid(256) - 83).abs()) as f32;
+    let river_blend = ((river_distance - 3.0) / 20.0)
+        .clamp(0.0, 1.0)
+        .min((lake_distance(seed, x, y) / 20.0).clamp(0.0, 1.0));
+    let mut natural = -1.0 * (1.0 - river_blend) + natural * river_blend;
+    let water_distance = (river_distance - 3.0).min(lake_distance(seed, x, y));
+    // Lake shore vertices are shared by water and dry tiles. Keeping this
+    // narrow rim at deck height gives bridges continuous road approaches.
+    if lake_distance(seed, x, y).abs() <= 1.5 {
+        natural = 0.5;
+    }
+    // Bridge end vertices meet the road surface, while the interior remains a bed.
+    if road(seed, x, y) && (y.rem_euclid(256) == 80 || y.rem_euclid(256) == 86) {
+        natural = 0.5;
+    }
+    if road(seed, x, y) && water_distance > 0.0 {
+        let approach = ((water_distance - 1.0) / 20.0).clamp(0.0, 1.0);
+        natural = 0.5 * (1.0 - approach) + natural * approach;
+    }
+    let edge = county.terrain.grid_height(cx, cy).unwrap();
+    let blend = (distance / 64.0).clamp(0.0, 1.0);
+    edge * (1.0 - blend) + natural * blend
+}
+
+pub(super) fn height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
+    let raw = raw_height(seed, county, x, y);
+    let cx = x.div_euclid(CHUNK_SIZE);
+    let cy = y.div_euclid(CHUNK_SIZE);
+    let lx = x.rem_euclid(CHUNK_SIZE);
+    let ly = y.rem_euclid(CHUNK_SIZE);
+    if lx <= 1 || ly <= 1 || !site_eligible(seed, county, cx, cy) {
+        return raw;
+    }
+    let distance = (5 - lx).max(lx - 12).max(5 - ly).max(ly - 12).max(0);
+    let blend = (1.0 - distance as f32 / 4.0).clamp(0.0, 1.0);
+    if blend == 0.0 {
+        return raw;
+    }
+    let anchor = raw_height(seed, county, cx * CHUNK_SIZE + 8, cy * CHUNK_SIZE + 8);
+    raw * (1.0 - blend) + anchor * blend
+}
+
+/// Small encounters are owned by a single chunk and regenerated on demand.
+pub(super) fn kind(seed: u64, county: &County, cx: i32, cy: i32) -> Option<ExpansionEncounterKind> {
+    if !site_eligible(seed, county, cx, cy) {
+        return None;
+    }
+    let x = cx.checked_mul(CHUNK_SIZE)?.checked_add(8)?;
+    let y = cy.checked_mul(CHUNK_SIZE)?.checked_add(8)?;
+    let center = tile(seed, county, Position::new(x, y));
+    if !center.cache {
+        return None;
+    }
+    let climate = value(seed, x, y, 192, 0x45585031);
+    Some(if center.district == District::City {
+        ExpansionEncounterKind::CityBlock
+    } else if climate > 0.72 {
+        ExpansionEncounterKind::MountainCache
+    } else if center.district == District::Woods {
+        ExpansionEncounterKind::ForestCamp
+    } else {
+        ExpansionEncounterKind::RuralCamp
+    })
+}
+
+pub(super) fn sites(seed: u64, county: &County, cx: i32, cy: i32) -> Sites {
+    if !site_eligible(seed, county, cx, cy) {
+        return Sites::default();
+    }
+    let Some(x) = cx.checked_mul(CHUNK_SIZE) else {
+        return Sites::default();
+    };
+    let Some(y) = cy.checked_mul(CHUNK_SIZE) else {
+        return Sites::default();
+    };
+    let p = |dx, dy| Position::new(x + dx, y + dy);
+    let center = p(8, 8);
+    let tile = tile(seed, county, center);
+    if !tile.cache {
+        return Sites::default();
+    }
+    let loot = match tile.district {
+        District::City => LootKind::Ammo,
+        District::Woods => LootKind::Tools,
+        _ => LootKind::Household,
+    };
+    let mut out = Sites::default();
+    out.buildings.push(super::sites::expansion_building(
+        p(5, 5),
+        tile.district,
+        height(seed, county, x + 8, y + 8),
+    ));
+    out.loot.push(LootSite {
+        position: center,
+        floor: 0,
+        kind: loot,
+    });
+    let variants = if tile.district == District::City {
+        [
+            crate::action::MonsterKind::Shooter,
+            crate::action::MonsterKind::Brisk,
+            crate::action::MonsterKind::Shambler,
+        ]
+    } else {
+        [
+            crate::action::MonsterKind::Shambler,
+            crate::action::MonsterKind::Brisk,
+            crate::action::MonsterKind::Bloater,
+        ]
+    };
+    for ((dx, dy), kind) in [(6, 9), (10, 9), (8, 12)].into_iter().zip(variants) {
+        let pos = p(dx, dy);
+        if tile_at_walkable(seed, county, pos) {
+            out.infected.push(InfectedSite {
+                position: pos,
+                floor: 0,
+                kind,
+            });
+        }
+    }
+    out
+}
+fn tile_at_walkable(seed: u64, county: &County, p: Position) -> bool {
+    tile(seed, county, p).walkable()
+}

@@ -1619,3 +1619,52 @@ mod tests {
         );
     }
 }
+
+/// Construct a compact single-floor expansion shelter with one public entry.
+pub(super) fn expansion_building(min: Position, district: District, foundation_z: f32) -> Building {
+    let max = Position::new(min.x + 6, min.y + 6);
+    let entry = Position::new(min.x + 3, max.y);
+    let material = if district == District::City {
+        Material::BrickMasonry
+    } else {
+        Material::WoodSiding
+    };
+    let mut cells = vec![Feature::Floor; 49];
+    for y in 0..7 {
+        for x in 0..7 {
+            if x == 0 || x == 6 || y == 0 || y == 6 {
+                cells[y * 7 + x] = Feature::Wall(material);
+            }
+        }
+    }
+    cells[6 * 7 + 3] = Feature::Door;
+    cells[2] = Feature::Window;
+    cells[4] = Feature::Window;
+    Building {
+        min,
+        max,
+        floors: 1,
+        district,
+        entry,
+        kind: if district == District::City {
+            BuildingKind::Storefront
+        } else {
+            BuildingKind::Cabin
+        },
+        material,
+        foundation_z,
+        layout: vec![Room {
+            min: Position::new(min.x + 1, min.y + 1),
+            max: Position::new(max.x - 1, max.y - 1),
+            floor: 0,
+            kind: if district == District::City {
+                RoomKind::Shop
+            } else {
+                RoomKind::Living
+            },
+        }],
+        wings: vec![],
+        door_axes: vec![(entry, 0, crate::action::DoorAxis::AlongX)],
+        features: vec![cells],
+    }
+}

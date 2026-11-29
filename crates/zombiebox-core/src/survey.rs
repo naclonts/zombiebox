@@ -2,6 +2,10 @@
 use crate::{District, GENERATOR_VERSION, Ground, LandmarkKind, Position, WORLD_SIZE, World};
 use std::fmt::Write;
 
+/// Maximum raster side returned by a bounded atlas request. Pages keep memory
+/// bounded while allowing signed-world inspection around a live run.
+pub const SURVEY_PAGE_MAX: i32 = 128;
+
 fn district_key(district: District) -> (char, &'static str) {
     match district {
         District::Residential => ('R', "Residential"),
@@ -41,6 +45,15 @@ fn landmark_name(kind: LandmarkKind) -> &'static str {
         LandmarkKind::Cabin => "Woodland cabin",
         LandmarkKind::Lake => "Lakeshore",
         LandmarkKind::Mountain => "Mountain pass",
+    }
+}
+
+fn expansion_encounter_name(kind: crate::ExpansionEncounterKind) -> &'static str {
+    match kind {
+        crate::ExpansionEncounterKind::ForestCamp => "Forest camp",
+        crate::ExpansionEncounterKind::MountainCache => "Mountain cache",
+        crate::ExpansionEncounterKind::CityBlock => "City block",
+        crate::ExpansionEncounterKind::RuralCamp => "Rural camp",
     }
 }
 
@@ -156,4 +169,254 @@ pub fn county_survey_json(seed: u64) -> String {
     }
     json.push_str("]}");
     json
+}
+
+/// Generate a bounded atlas page at an absolute signed tile origin. The
+/// legacy full-county payload remains the default; callers opt into pages by
+/// supplying an origin and side lengths. Site records retain absolute world
+/// coordinates so selecting a page destination can deploy directly.
+pub fn county_survey_page_json(
+    seed: u64,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> Option<String> {
+    let width = width.clamp(1, SURVEY_PAGE_MAX);
+    let height = height.clamp(1, SURVEY_PAGE_MAX);
+    if width != height {
+        return None;
+    }
+    let end_x = origin_x.checked_add(width - 1)?;
+    let end_y = origin_y.checked_add(height - 1)?;
+    let world = World::new(seed);
+    if !world.contains_tile(Position::new(origin_x, origin_y))
+        || !world.contains_tile(Position::new(end_x, end_y))
+    {
+        return None;
+    }
+
+    let len = (width * height) as usize;
+    let mut ground = String::with_capacity(len);
+    let mut district = String::with_capacity(len);
+    let mut elevation = String::with_capacity(len);
+    let mut features = String::with_capacity(len);
+    for y in origin_y..=end_y {
+        for x in origin_x..=end_x {
+            let tile = world.tile_at(Position::new(x, y))?;
+            ground.push(ground_key(tile.ground));
+            district.push(district_key(tile.district).0);
+            let altitude_value = world
+                .elevation_at(crate::Vec2::new(x as f32, y as f32))
+                .unwrap_or(tile.elevation as f32)
+                .round() as i32;
+            let altitude = char::from(33 + (altitude_value / 4).clamp(0, 222) as u8);
+            if matches!(altitude, '"' | '\\') {
+                elevation.push('\\');
+            }
+            elevation.push(altitude);
+            features.push(tile.feature.symbol());
+        }
+    }
+
+    let mut json = format!(
+        r#"{{"seed":"{seed}","version":{GENERATOR_VERSION},"size":{width},"width":{width},"height":{height},"origin":[{origin_x},{origin_y}],"page":true,"spawn":[{},{}],"ground":"{ground}","district":"{district}","elevation":"{elevation}","features":"{features}","landmarks":["#,
+        world.wake_position().x,
+        world.wake_position().y
+    );
+    let in_page =
+        |p: Position| (origin_x..=end_x).contains(&p.x) && (origin_y..=end_y).contains(&p.y);
+    let mut landmark_count = 0;
+    for l in world.landmarks().iter().filter(|l| in_page(l.entrance)) {
+        if landmark_count > 0 {
+            json.push(',');
+        }
+        landmark_count += 1;
+        write!(
+            json,
+            r#"{{"name":"{}","x":{},"y":{}}}"#,
+            landmark_name(l.kind),
+            l.entrance.x,
+            l.entrance.y
+        )
+        .ok()?;
+    }
+
+    // Expansion encounters are chunk-owned and generated on demand. Expose a
+    // compact landmark label for each generated building in this page; the
+    // action runtime remains authoritative for the full encounter contents.
+    let min_cx = origin_x.div_euclid(crate::CHUNK_SIZE);
+    let max_cx = end_x.div_euclid(crate::CHUNK_SIZE);
+    let min_cy = origin_y.div_euclid(crate::CHUNK_SIZE);
+    let max_cy = end_y.div_euclid(crate::CHUNK_SIZE);
+    let mut expansion_pages = Vec::new();
+    for cy in min_cy..=max_cy {
+        for cx in min_cx..=max_cx {
+            if let Some(kind) = world.expansion_encounter(cx, cy) {
+                expansion_pages.push((world.expansion_sites(cx, cy), kind));
+            }
+        }
+    }
+    for cy in min_cy..=max_cy {
+        for cx in min_cx..=max_cx {
+            let Some((sites, kind)) = expansion_pages.iter().find(|(sites, _)| {
+                sites.buildings.iter().any(|b| {
+                    b.entry.x.div_euclid(crate::CHUNK_SIZE) == cx
+                        && b.entry.y.div_euclid(crate::CHUNK_SIZE) == cy
+                })
+            }) else {
+                continue;
+            };
+            for b in &sites.buildings {
+                if !in_page(b.entry) {
+                    continue;
+                }
+                if landmark_count > 0 {
+                    json.push(',');
+                }
+                landmark_count += 1;
+                write!(
+                    json,
+                    r#"{{"name":"{}","x":{},"y":{}}}"#,
+                    expansion_encounter_name(*kind),
+                    b.entry.x,
+                    b.entry.y
+                )
+                .ok()?;
+            }
+        }
+    }
+    json.push_str(r#"],"buildings":["#);
+    let mut building_count = 0;
+    if let Some(sites) = world.sites() {
+        for b in sites.buildings.iter().filter(|b| {
+            b.max.x >= origin_x && b.min.x <= end_x && b.max.y >= origin_y && b.min.y <= end_y
+        }) {
+            if building_count > 0 {
+                json.push(',');
+            }
+            building_count += 1;
+            write_page_building(&mut json, b).ok()?;
+        }
+    }
+    for (sites, _) in &expansion_pages {
+        for b in &sites.buildings {
+            if b.max.x < origin_x || b.min.x > end_x || b.max.y < origin_y || b.min.y > end_y {
+                continue;
+            }
+            if building_count > 0 {
+                json.push(',');
+            }
+            building_count += 1;
+            write_page_building(&mut json, b).ok()?;
+        }
+    }
+    json.push_str(r#"],"loot":["#);
+    let mut loot_count = 0;
+    if let Some(sites) = world.sites() {
+        for s in sites.loot.iter().filter(|s| in_page(s.position)) {
+            if loot_count > 0 {
+                json.push(',');
+            }
+            loot_count += 1;
+            write!(
+                json,
+                r#"{{"name":"{}","x":{},"y":{},"floor":{}}}"#,
+                s.kind.name(),
+                s.position.x,
+                s.position.y,
+                s.floor
+            )
+            .ok()?;
+        }
+    }
+    for (sites, _) in &expansion_pages {
+        for s in &sites.loot {
+            if !in_page(s.position) {
+                continue;
+            }
+            if loot_count > 0 {
+                json.push(',');
+            }
+            loot_count += 1;
+            write!(
+                json,
+                r#"{{"name":"{}","x":{},"y":{},"floor":{}}}"#,
+                s.kind.name(),
+                s.position.x,
+                s.position.y,
+                s.floor
+            )
+            .ok()?;
+        }
+    }
+    json.push_str(r#"],"infected":["#);
+    let mut infected_count = 0;
+    if let Some(sites) = world.sites() {
+        for s in sites.infected.iter().filter(|s| in_page(s.position)) {
+            if infected_count > 0 {
+                json.push(',');
+            }
+            infected_count += 1;
+            write!(
+                json,
+                r#"{{"name":"{:?}","x":{},"y":{},"floor":{}}}"#,
+                s.kind, s.position.x, s.position.y, s.floor
+            )
+            .ok()?;
+        }
+    }
+    for (sites, _) in &expansion_pages {
+        for s in &sites.infected {
+            if !in_page(s.position) {
+                continue;
+            }
+            if infected_count > 0 {
+                json.push(',');
+            }
+            infected_count += 1;
+            write!(
+                json,
+                r#"{{"name":"{:?}","x":{},"y":{},"floor":{}}}"#,
+                s.kind, s.position.x, s.position.y, s.floor
+            )
+            .ok()?;
+        }
+    }
+    json.push_str("]}");
+    Some(json)
+}
+
+fn write_page_building(json: &mut String, b: &crate::Building) -> std::fmt::Result {
+    write!(
+        json,
+        r#"{{"name":"{}","district":"{}","x":{},"y":{},"w":{},"h":{},"floors":{},"entry":[{},{}],"material":"{:?}","upper":["#,
+        b.kind.name(),
+        district_key(b.district).1,
+        b.min.x,
+        b.min.y,
+        b.max.x - b.min.x + 1,
+        b.max.y - b.min.y + 1,
+        b.floors,
+        b.entry.x,
+        b.entry.y,
+        b.material
+    )?;
+    for floor in 1..b.floors {
+        if floor > 1 {
+            json.push(',');
+        }
+        json.push('"');
+        for y in b.min.y..=b.max.y {
+            for x in b.min.x..=b.max.x {
+                json.push(
+                    b.feature_at(Position::new(x, y), floor)
+                        .map_or('.', |f| f.symbol()),
+                );
+            }
+        }
+        json.push('"');
+    }
+    json.push_str(r#"],"rooms":[]}"#);
+    Ok(())
 }

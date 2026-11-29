@@ -6,20 +6,22 @@ use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
 use crate::world::encounters::road_pack_route;
 use crate::{Position, World};
 
-// Bounded county chunk slots start with 0b010 and runtime additions use bit 63.
-const PACK_ID_PREFIX: u64 = 1 << 61;
-const PACK_ID_MASK: u64 = 7 << 61;
-const EXTRA_PACK_ID_PREFIX: u64 = 1 << 60;
-const EXTRA_PACK_ID_MASK: u64 = 1 << 60;
+// Generated chunk IDs use bits 0..62. Keep named road packs in the reserved
+// runtime range (bit 63) with distinct high-nibble tags; this also prevents
+// signed chunk coordinates from being mistaken for a roaming pack.
+const PACK_ID_PREFIX: u64 = (1 << 63) | (1 << 60); // 1001
+const EXTRA_PACK_ID_PREFIX: u64 = (1 << 63) | (2 << 60); // 1010
+const PACK_ID_MASK: u64 = 15 << 60;
 const ARRIVAL_RADIUS: f32 = 0.55;
 const COUNTY_PACK_COUNT: usize = 3;
 
+#[cfg(test)]
 pub(super) fn is_road_pack(id: MonsterId) -> bool {
     id.0 & PACK_ID_MASK == PACK_ID_PREFIX
 }
 
 pub(super) fn is_any_road_pack(id: MonsterId) -> bool {
-    is_road_pack(id) || id.0 & EXTRA_PACK_ID_MASK != 0
+    matches!(id.0 & PACK_ID_MASK, PACK_ID_PREFIX | EXTRA_PACK_ID_PREFIX)
 }
 
 #[derive(Clone)]
@@ -84,7 +86,7 @@ impl CountyStage {
         // Named encounter and slot identities stay independent of chunk slots.
         let group_key =
             mix64(world.seed() ^ 0x726f_6164_7061_636b ^ ordinal.wrapping_mul(0x9e37_79b9))
-                & ((1 << 61) - 4);
+                & ((1 << 60) - 4);
         let prefix = if ordinal == 0 {
             PACK_ID_PREFIX
         } else {
@@ -96,7 +98,7 @@ impl CountyStage {
             route: route.clone(),
             members: (0..pack_size)
                 .map(|slot| Member {
-                    id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
+                id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
                     waypoint: slot * route.len() / pack_size,
                     interrupted: false,
                     location: MemberLocation::Waiting,

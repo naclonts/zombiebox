@@ -1,9 +1,7 @@
 /* A deterministic, tile-derived field atlas. The caller caches this canvas. */
 (() => {
   "use strict";
-  const SIZE = 512,
-    SCALE = 2,
-    WIDTH = SIZE * SCALE;
+  const SCALE = 2;
   const palette = {
     g: [110, 137, 83],
     f: [179, 156, 91],
@@ -27,6 +25,8 @@
   const clamp = (n) => Math.max(0, Math.min(255, n));
 
   function drawBase(canvas, county) {
+    const SIZE = Number(county.width || county.size || 512),
+      WIDTH = SIZE * SCALE;
     canvas.width = canvas.height = WIDTH;
     const ctx = canvas.getContext("2d", { alpha: false });
     const image = ctx.createImageData(WIDTH, WIDTH),

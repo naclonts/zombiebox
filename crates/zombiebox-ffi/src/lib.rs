@@ -105,9 +105,25 @@ pub extern "C" fn zb_survey_v1_generate(seed: u64) -> *mut std::ffi::c_char {
         .into_raw()
 }
 
+/// Produce a bounded signed-world atlas page. Coordinates are absolute tile
+/// coordinates; width and height are clamped by the core page generator.
+#[unsafe(no_mangle)]
+pub extern "C" fn zb_survey_v1_page(
+    seed: u64,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> *mut std::ffi::c_char {
+    zombiebox_core::county_survey_page_json(seed, origin_x, origin_y, width, height)
+        .and_then(|json| std::ffi::CString::new(json).ok())
+        .map_or(std::ptr::null_mut(), std::ffi::CString::into_raw)
+}
+
 /// # Safety
-/// A non-null pointer must have been returned by zb_survey_v1_generate and
-/// must be released exactly once after the last reader has finished.
+/// A non-null pointer must have been returned by zb_survey_v1_generate or
+/// zb_survey_v1_page and must be released exactly once after the last reader
+/// has finished.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zb_survey_v1_free(survey: *mut std::ffi::c_char) {
     if !survey.is_null() {
