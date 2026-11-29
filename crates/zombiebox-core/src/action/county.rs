@@ -109,6 +109,28 @@ struct WindowLightCache {
     levels: Vec<u8>,
 }
 
+/// Per-floor LOS opacity for the swept rectangle around the viewer. Tiles outside
+/// the block read as opaque, matching `CountyStage::is_los_opaque` for tiles beyond
+/// the window; the pad keeps every DDA corner probe inside the sampled rectangle.
+struct LosOpacityBlock {
+    origin: Position,
+    width: i32,
+    height: i32,
+    cells: Vec<u8>,
+}
+
+impl LosOpacityBlock {
+    #[inline]
+    fn opaque(&self, x: i32, y: i32) -> bool {
+        let lx = x - self.origin.x;
+        let ly = y - self.origin.y;
+        if lx < 0 || ly < 0 || lx >= self.width || ly >= self.height {
+            return true;
+        }
+        self.cells[(ly * self.width + lx) as usize] != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum BuildingReg {
     Single(BuildingId),
@@ -141,6 +163,12 @@ pub struct CountyStage {
     window_rooms: Vec<u16>,
     rooms_version: u64,
     currently_visible: Vec<Tile3D>,
+    /// `(player tile, floor, terrain version)` of the last LOS sweep. The sweep
+    /// output depends only on those inputs — doors, damage and window moves all bump
+    /// `terrain_version` — so an unchanged key can neither reveal nor hide anything
+    /// new and the sweep can be skipped entirely. This mirrors how `rooms_version`
+    /// and the static light cache below are invalidated.
+    visibility_key: Option<(Tile3D, u64)>,
     terrain_version: u64,
     pending_collapses: Vec<Tile3D>,
     starter_open_door: Option<Position>,
@@ -188,6 +216,7 @@ impl CountyStage {
             window_rooms: Vec::new(),
             rooms_version: u64::MAX,
             currently_visible: Vec::with_capacity(512),
+            visibility_key: None,
             terrain_version: 1,
             pending_collapses: Vec::new(),
             starter_open_door: None,
@@ -1950,6 +1979,11 @@ impl CountyStage {
         if floor >= self.window_max_floors {
             return;
         }
+        let key = (Tile3D::from_vec2(viewer, floor), self.terrain_version);
+        if self.visibility_key == Some(key) {
+            return;
+        }
+        self.visibility_key = Some(key);
         self.ensure_window_rooms();
 
         let mut visible_buf = std::mem::take(&mut self.currently_visible);
@@ -1996,6 +2030,10 @@ impl CountyStage {
         let max_y = (vy + r_ceil).min(oy + WINDOW_SIZE - 1);
         let range_sq = VISIBILITY_RANGE * VISIBILITY_RANGE;
 
+        // Resolve LOS opacity once per swept tile so each ray step is an array
+        // read instead of a windowed cell lookup.
+        let opacity = self.los_opacity_block(min_x, min_y, max_x, max_y, floor);
+
         for wy in min_y..=max_y {
             for wx in min_x..=max_x {
                 let dx = wx as f32 - viewer.x;
@@ -2003,7 +2041,7 @@ impl CountyStage {
                 if dx * dx + dy * dy > range_sq {
                     continue;
                 }
-                if self.los_reaches(viewer, wx, wy, floor) {
+                if self.los_reaches(viewer, wx, wy, &opacity) {
                     let t = Tile3D::new(wx, wy, floor);
                     let room_id = self
                         .window_cell_idx(wx, wy, fl)
@@ -2107,7 +2145,38 @@ impl CountyStage {
         self.currently_visible = visible_buf;
     }
 
-    fn los_reaches(&self, viewer: Vec2, tx: i32, ty: i32, fl: Floor) -> bool {
+    /// Caches `is_los_opaque` for one floor across the sweep rectangle (plus a small
+    /// pad for DDA corner probes).
+    fn los_opacity_block(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        fl: Floor,
+    ) -> LosOpacityBlock {
+        const PAD: i32 = 2;
+        let ox = min_x - PAD;
+        let oy = min_y - PAD;
+        let width = (max_x - min_x + 1 + PAD * 2).max(1);
+        let height = (max_y - min_y + 1 + PAD * 2).max(1);
+        let mut cells = vec![0u8; (width * height) as usize];
+        for ly in 0..height {
+            for lx in 0..width {
+                if self.is_los_opaque(ox + lx, oy + ly, fl) {
+                    cells[(ly * width + lx) as usize] = 1;
+                }
+            }
+        }
+        LosOpacityBlock {
+            origin: Position::new(ox, oy),
+            width,
+            height,
+            cells,
+        }
+    }
+
+    fn los_reaches(&self, viewer: Vec2, tx: i32, ty: i32, opacity: &LosOpacityBlock) -> bool {
         let vx = viewer.x.round() as i32;
         let vy = viewer.y.round() as i32;
         if vx == tx && vy == ty {
@@ -2120,8 +2189,8 @@ impl CountyStage {
             (WINDOW_SIZE as usize) * 4,
             |cx, cy, corner_a, corner_b| {
                 if let (Some((ax, ay)), Some((bx, by))) = (corner_a, corner_b)
-                    && self.is_los_opaque(ax, ay, fl)
-                    && self.is_los_opaque(bx, by, fl)
+                    && opacity.opaque(ax, ay)
+                    && opacity.opaque(bx, by)
                 {
                     return false;
                 }
@@ -2131,7 +2200,7 @@ impl CountyStage {
                 if cx == vx && cy == vy {
                     return true;
                 }
-                !self.is_los_opaque(cx, cy, fl)
+                !opacity.opaque(cx, cy)
             },
         )
     }

@@ -477,6 +477,25 @@ struct ActiveBlast {
     total_ticks: u8,
 }
 
+/// Cheap conservative reject for fixture colliders. Fixture collider bounds depend
+/// on the resolved support height, so resolving every prop's support for each sweep
+/// query is the expensive part; skip anchors whose horizontal footprint cannot touch
+/// `bounds` before paying for that lookup.
+fn prop_collider_may_hit(anchor: &PropAnchor, def: PropDef, bounds: Aabb3) -> bool {
+    let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
+        (def.collision_max.y, def.collision_max.x)
+    } else {
+        (def.collision_max.x, def.collision_max.y)
+    };
+    let (w, h) = (anchor.span.width as f32, anchor.span.height as f32);
+    let px = anchor.tile.x as f32 + (w - 1.0) * 0.5 + anchor.offset.x;
+    let py = anchor.tile.y as f32 + (h - 1.0) * 0.5 + anchor.offset.y;
+    px + sx >= bounds.min.x
+        && px - sx <= bounds.max.x
+        && py + sy >= bounds.min.y
+        && py - sy <= bounds.max.y
+}
+
 /// Combat-facing view that overlays sparse fixture props on the generated stage.
 struct StageWithProps<'a> {
     stage: &'a mut Stage,
@@ -500,6 +519,9 @@ impl SpatialWorld for StageWithProps<'_> {
                 continue;
             }
             let d = a.id.def();
+            if !prop_collider_may_hit(a, d, bounds) {
+                continue;
+            }
             let (sx, sy) = if matches!(a.facing, PropFacing::East | PropFacing::West) {
                 (d.collision_max.y, d.collision_max.x)
             } else {
@@ -3312,6 +3334,9 @@ impl ActionGame {
                 continue;
             }
             let def = anchor.id.def();
+            if !prop_collider_may_hit(anchor, def, bounds) {
+                continue;
+            }
             let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
                 (def.collision_max.y, def.collision_max.x)
             } else {
@@ -3572,6 +3597,41 @@ impl ActionGame {
 mod tests {
     use super::*;
     use crate::WORLD_SIZE;
+
+    /// The cheap 2D reject in `prop_collider_may_hit` gate-keeps the expensive
+    /// support lookup, so it must never discard a fixture whose resolved collider
+    /// really does overlap the sweep bounds.
+    #[test]
+    fn prop_collider_reject_never_drops_an_overlapping_fixture() {
+        let game = ActionGame::county(42);
+        assert!(!game.prop_anchors.is_empty(), "county has fixture props");
+        for anchor in &game.prop_anchors {
+            let def = anchor.id.def();
+            let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
+                (def.collision_max.y, def.collision_max.x)
+            } else {
+                (def.collision_max.x, def.collision_max.y)
+            };
+            let pivot = anchor.pivot(resolve_tile_support(&game.stage, anchor.tile).0);
+            let collider = Aabb3::new(
+                Vec3::new(pivot.x - sx, pivot.y - sy, pivot.z + def.collision_min.z),
+                Vec3::new(pivot.x + sx, pivot.y + sy, pivot.z + def.collision_max.z),
+            );
+            for dx in -4..=4 {
+                for dy in -4..=4 {
+                    let center = Vec3::new(pivot.x + dx as f32, pivot.y + dy as f32, pivot.z);
+                    let query = Aabb3::new(center - Vec3::splat(0.25), center + Vec3::splat(0.25));
+                    if query.intersects(collider) {
+                        assert!(
+                            prop_collider_may_hit(anchor, def, query),
+                            "reject dropped overlapping fixture {:?} at ({dx}, {dy})",
+                            anchor.id
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn new_runs_respect_debug_loadout_flag() {
