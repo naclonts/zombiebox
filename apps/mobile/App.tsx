@@ -169,7 +169,7 @@ const menuContentByScenario: Record<
     start: {
       title: 'Zombiebox',
       description:
-        'Clear Birch Street in the rain. Look for the gas station and its sprinkler control.',
+        'Read the directory at the starter house, then reach the gas station’s fuel price sign.',
       action: 'Enter the block',
     },
     paused: {
@@ -178,8 +178,8 @@ const menuContentByScenario: Record<
       action: 'Resume',
     },
     won: {
-      title: 'Block cleared',
-      description: 'Birch Street is quiet. Every infected on the block is down.',
+      title: 'Station reached',
+      description: 'You reached the gas station.',
       action: 'Play again',
     },
     dead: {
@@ -465,7 +465,11 @@ function Game() {
           ? 'Scavenge nearby buildings for gear'
           : 'Explore county & scavenge supplies'
         : hud?.objectiveKind === 2
-          ? 'Block cleared'
+          ? 'Station reached'
+          : hud?.objectiveKind === 5
+            ? 'Read the directory at the starter house'
+            : hud?.objectiveKind === 6
+              ? 'Reach the fuel price sign at the gas station'
           : hud?.objectiveKind === 1
             ? `Clear Birch Street (${zombies} left)`
             : 'Scavenge houses for gear';

@@ -344,7 +344,7 @@ impl Monster {
 
     #[inline]
     pub const fn is_swelling(&self) -> bool {
-        matches!(self.state, AwarenessState::DyingSwell { .. })
+        self.alive && matches!(self.state, AwarenessState::DyingSwell { .. })
     }
 
     #[inline]

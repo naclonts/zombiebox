@@ -28,7 +28,7 @@ static void check_action_v2_update(void) {
     assert(out.zombies_total == 12);
     assert(out.caches_total > 0);
     assert(out.caches_found == 0);
-    assert(out.objective_kind == ZB_OBJECTIVE_SCAVENGE);
+    assert(out.objective_kind == ZB_OBJECTIVE_READ_DIRECTORY);
     assert(out.audio_events == 0);
 
     /* Advance 20 ms with a fire pulse (unarmed shove) + look-ahead disabled. */

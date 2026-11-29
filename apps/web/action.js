@@ -545,13 +545,17 @@
     }
     switch (hud.objectiveKind) {
       case 2:
-        return "Block cleared";
+        return "Station reached";
       case 3:
         return "Survivor lost";
       case 1:
         return `Clear Birch Street (${hud.zombies} left)`;
       case 4:
         return "Explore county & scavenge supplies";
+      case 5:
+        return "Read the directory at the starter house";
+      case 6:
+        return "Reach the fuel price sign at the gas station";
       case 0:
       default:
         return hud.mode === 1
@@ -701,7 +705,7 @@
       modalEyebrow.textContent = scenarioLabel(state.setupMode, valid ? seedInput.value.trim() : state.setupSeed);
       modalCopy.textContent = {
         county: "Scavenge buildings and survive across a seed-driven county.",
-        birch: "Clear Birch Street in the rain. Look for the gas station and its sprinkler control.",
+        birch: "Read the directory at the starter house, then reach the gas station's fuel price sign.",
         rain: "Use slot 5 to compare the exposed and sheltered crates. Break the shelter support to let rain reach both.",
       }[state.setupMode];
     }
@@ -741,9 +745,9 @@
       btnPrimary.textContent = "Resume";
     } else if (kind === "won") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
-      modalTitle.textContent = "Block Cleared";
+      modalTitle.textContent = "Station Reached";
       modalCopy.textContent =
-        "Every infected threat on Birch Street is down. Start another run or explore the procedural county.";
+        "You reached the gas station. Start another run or explore the procedural county.";
       btnPrimary.textContent = "Play again";
     } else if (kind === "read") {
       modalEyebrow.textContent = "READABLE";

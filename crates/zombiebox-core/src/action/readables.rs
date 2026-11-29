@@ -68,7 +68,7 @@ impl ReadableId {
     pub const fn body(self) -> &'static str {
         match self {
             Self::BirchDirectory => {
-                "Birch Street homes are numbered from the corner. Keep the porch light in sight."
+                "Birch Street homes are numbered from the corner. Keep the porch light in sight. Pickup is at the gas station, beside the fuel price sign northeast of here."
             }
             Self::MaintenanceNote => {
                 "The spare key is taped beneath the third shelf. Check the door before you leave."
@@ -119,7 +119,7 @@ impl ReadableId {
     }
     pub const fn body_c(self) -> &'static std::ffi::CStr {
         match self {
-            Self::BirchDirectory => c"Birch Street homes are numbered from the corner. Keep the porch light in sight.",
+            Self::BirchDirectory => c"Birch Street homes are numbered from the corner. Keep the porch light in sight. Pickup is at the gas station, beside the fuel price sign northeast of here.",
             Self::MaintenanceNote => c"The spare key is taped beneath the third shelf. Check the door before you leave.",
             Self::SurvivorJournal => c"Noise carries after dusk. Move quietly, and keep an exit in view.",
             Self::CountyDirectory => c"County roads radiate from the town center. Bridges and marked routes are safest after dusk.",

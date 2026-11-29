@@ -1,0 +1,6 @@
+{
+  "kind": "read_then_reach",
+  "clue": "starter.directory",
+  "destination": "station.price_sign",
+  "radius_tiles": 2.0
+}

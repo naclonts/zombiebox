@@ -73,7 +73,7 @@ impl ActionGame {
         };
         use crate::Position;
 
-        let mut game = Self::county(seed);
+        let mut game = Self::county_with_population(crate::World::new(seed), false);
         let spawn = game.player_tile();
         let start = (-12..=12)
             .flat_map(|dy| (-12..=12).map(move |dx| (dx, dy)))

@@ -32,40 +32,8 @@ pub(super) const TREE_LIGHT_TRANSMIT: f32 = 0.65;
 pub(super) const VISIBILITY_RANGE: f32 = 14.0;
 pub(super) const MAX_DYNAMIC_FLASHES: usize = 32;
 
-const EXTERIOR_MAP: [&str; BLOCK_HEIGHT] = [
-    "sRs...........T.sRs..T.......T..sRss", // 00
-    "sRsT............sRsT...T......T.sRss", // 01
-    "sRs.c...........sRs..b..........sRss", // 02
-    "sRs.............sRs..b...g......sRss", // 03
-    "sRsddd..........sRs.....gSSSc...sRss", // 04
-    "sRsddd..........sRsgggggggpSggggsRss", // 05
-    "sRsddd..........sRs.....ggg.....sRss", // 06
-    "sRsddd..........sRs..b...g...b..sRss", // 07
-    "sRsddd..........sRs.T....g....T.sRss", // 08
-    "sRsddd..........sRs......g......sRss", // 09
-    "sRssssLssssMsssssRsssssssssssssssRss", // 10
-    "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR", // 11
-    "sRssssssssssssssLRsssssssssssssssRss", // 12
-    "sRs.fff..fffff..sRs.fffff..fff.TsRss", // 13
-    "sRsf...........csRs...........c.sRss", // 14
-    "sRsf...........TsRs.............sRss", // 15
-    "sRsf............sRs.............sRss", // 16
-    "sRsf............sRs...........ddsRss", // 17
-    "sRsf..........ddsRs...........ddsRss", // 18
-    "sRsf..........ddsRs...........ddsRss", // 19
-    "sRs...........ddsRs...........ddsRss", // 20
-    "sRs...........ddsRs...........ddsRss", // 21
-    "sRs...........ddsRs...........ddsRss", // 22
-    "sRs...........ddsRs...........ddsRss", // 23
-    "sRsT....ppp...ddsRs...p....p..ddsRss", // 24
-    "sRs.....ms....ddsRs..ms....sm.ddsRss", // 25
-    "sRssLsssssssssssLRsssssssssssssLsRss", // 26
-    "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR", // 27
-    "sRsssssssssssssssRLssssssssssssssRss", // 28
-    "sRs.......b.....sRs.............sRss", // 29
-    "sRs..T........T.sRs...T.......T.sRss", // 30
-    "sRs..fff....fff.sRs..ffff..ffff.sRss", // 31
-];
+mod roster;
+const EXTERIOR_MAP: &str = include_str!("../../../../content/story/scenarios/birch/exterior.txt");
 
 struct HouseBlueprint {
     id: BuildingId,
@@ -348,6 +316,7 @@ pub struct SupplyCache {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MonsterSpawn {
+    pub id: super::MonsterId,
     pub pos: Tile3D,
     pub kind: MonsterKind,
     pub variant: u8,
@@ -853,8 +822,13 @@ impl ResidentialBlock {
     }
 
     fn stamp_exterior(&mut self) {
-        for (ly, row) in EXTERIOR_MAP.iter().enumerate() {
-            debug_assert_eq!(row.len(), BLOCK_WIDTH);
+        assert_eq!(
+            EXTERIOR_MAP.lines().count(),
+            BLOCK_HEIGHT,
+            "birch/exterior.txt height"
+        );
+        for (ly, row) in EXTERIOR_MAP.lines().enumerate() {
+            assert_eq!(row.len(), BLOCK_WIDTH, "birch/exterior.txt row {ly}");
             for (lx, ch) in row.bytes().enumerate() {
                 let cell = self.cell_mut(lx, ly, 0);
                 let (surface, kind) = match ch {
@@ -872,7 +846,10 @@ impl ResidentialBlock {
                     b'M' => (Surface::Sidewalk, TileKind::Prop(PropKind::Mailbox)),
                     b'c' => (Surface::Grass, TileKind::Prop(PropKind::Crate)),
                     b'S' => (Surface::Gravel, TileKind::Prop(PropKind::Shed)),
-                    other => panic!("unexpected exterior blueprint byte: {other}"),
+                    other => panic!(
+                        "birch/exterior.txt unknown glyph {:?} at ({lx}, {ly})",
+                        char::from(other)
+                    ),
                 };
                 cell.surface = surface;
                 cell.set_kind(kind, Material::None);
@@ -1273,7 +1250,7 @@ impl ResidentialBlock {
             CacheSpec {
                 id: 7,
                 lx: 26,
-                ly: 5,
+                ly: 6,
                 floor: 0,
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -1298,26 +1275,13 @@ impl ResidentialBlock {
     }
 
     fn init_monster_spawns(&mut self) {
-        let specs: [((usize, usize, Floor), MonsterKind, u8); 12] = [
-            ((17, 21, 0), MonsterKind::Shambler, 0),
-            ((3, 22, 0), MonsterKind::Shambler, 1),
-            ((11, 18, 0), MonsterKind::Shambler, 2),
-            ((7, 19, 1), MonsterKind::Brisk, 0),
-            ((21, 27, 0), MonsterKind::Shambler, 3),
-            ((25, 22, 0), MonsterKind::Brisk, 1),
-            ((26, 18, 0), MonsterKind::Bloater, 0),
-            ((27, 21, 1), MonsterKind::Shooter, 0),
-            ((12, 11, 0), MonsterKind::Brisk, 2),
-            ((9, 7, 0), MonsterKind::Bloater, 1),
-            ((9, 4, 1), MonsterKind::Shooter, 1),
-            ((24, 6, 0), MonsterKind::Shooter, 2),
-        ];
-
-        for ((lx, ly, floor), kind, variant) in specs {
+        for member in roster::members() {
+            let [x, y, floor] = member.at;
             self.monster_spawns.push(MonsterSpawn {
-                pos: self.local_to_world(lx, ly, floor),
-                kind,
-                variant,
+                id: super::MonsterId(member.id.into()),
+                pos: self.local_to_world(x, y, floor as Floor),
+                kind: member.kind,
+                variant: member.variant,
             });
         }
     }

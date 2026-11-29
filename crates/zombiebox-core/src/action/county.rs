@@ -1,5 +1,7 @@
 //! Streaming `512 × 512 × 3` procedural county runtime implementing `CombatWorld`.
 
+mod road_pack;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -19,6 +21,7 @@ use crate::{
 use super::ai::Monster;
 use super::prop_catalog::PropId;
 use super::props::{CellAttachment, PropFacing, PropSpan};
+use road_pack::{RoadPack, is_road_pack};
 
 fn road_sign_readable(destination: RoadDestination, arrow: RoadArrow) -> ReadableId {
     match (destination, arrow) {
@@ -115,6 +118,7 @@ pub struct CountyStage {
     wake: Position,
     chunks: Vec<Option<Box<CountyChunk>>>,
     hibernated_monsters: Vec<Vec<Monster>>,
+    road_pack: Option<RoadPack>,
     window_cx: i32,
     window_cy: i32,
     window_origin: Position,
@@ -158,6 +162,7 @@ impl CountyStage {
             wake,
             chunks,
             hibernated_monsters,
+            road_pack: None,
             window_cx: wcx,
             window_cy: wcy,
             window_origin,
@@ -390,18 +395,18 @@ impl CountyStage {
         active_monsters: &mut Vec<Monster>,
     ) {
         let (new_wcx, new_wcy) = Self::window_focus_chunks(focus);
-        if new_wcx == self.window_cx && new_wcy == self.window_cy {
-            return;
-        }
-        self.window_cx = new_wcx;
-        self.window_cy = new_wcy;
-        self.window_origin = Self::origin_for_chunks(new_wcx, new_wcy);
+        if new_wcx != self.window_cx || new_wcy != self.window_cy {
+            self.window_cx = new_wcx;
+            self.window_cy = new_wcy;
+            self.window_origin = Self::origin_for_chunks(new_wcx, new_wcy);
 
-        self.materialize_window_chunks(world, new_wcx, new_wcy);
-        self.hibernate_outside_monsters(active_monsters);
-        self.activate_window_monsters(active_monsters);
-        self.rebuild_window_buildings();
-        self.terrain_version += 1;
+            self.materialize_window_chunks(world, new_wcx, new_wcy);
+            self.hibernate_outside_monsters(active_monsters);
+            self.activate_window_monsters(active_monsters);
+            self.rebuild_window_buildings();
+            self.terrain_version += 1;
+        }
+        self.sync_road_pack(focus, active_monsters);
     }
 
     fn next_building_id(&self) -> BuildingId {
@@ -445,6 +450,10 @@ impl CountyStage {
     fn hibernate_outside_monsters(&mut self, active_monsters: &mut Vec<Monster>) {
         let mut kept = Vec::with_capacity(active_monsters.len());
         for m in active_monsters.drain(..) {
+            if is_road_pack(m.id) {
+                kept.push(m);
+                continue;
+            }
             if !m.is_alive() && !m.is_swelling() {
                 continue;
             }

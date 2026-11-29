@@ -709,6 +709,8 @@ pub enum ObjectiveKind {
     Won = 2,
     Dead = 3,
     Explore = 4,
+    ReadDirectory = 5,
+    ReachStation = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -745,8 +747,9 @@ pub struct ProjectileView {
     pub visible_to_player: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[repr(u8)]
+#[serde(rename_all = "lowercase")]
 pub enum MonsterKind {
     Shambler = 0,
     Brisk = 1,

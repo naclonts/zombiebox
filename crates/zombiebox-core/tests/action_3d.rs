@@ -1038,3 +1038,28 @@ fn monster_3d_stair_pursuit_and_uneven_county_combat() {
         "expected a County Shooter to fire a 3D ShooterBolt"
     );
 }
+
+#[test]
+fn birch_directory_to_fuel_station_playthrough() {
+    use zombiebox_core::{ActionOutcome, ObjectiveKind, PropId};
+
+    let mut game = ActionGame::residential(42);
+    game.step(ActionInput {
+        interact: true,
+        ..ActionInput::default()
+    });
+    assert_eq!(game.hud().objective_kind, ObjectiveKind::ReachStation);
+    let pylon = game
+        .prop_anchors()
+        .iter()
+        .find(|prop| prop.id == PropId::FuelPylon)
+        .unwrap()
+        .tile;
+    walk_path_on_floor(&mut game, Tile3D::new(pylon.x, pylon.y + 1, 0), 45);
+    assert_eq!(
+        game.outcome(),
+        ActionOutcome::Won,
+        "ended at {:?}, target {pylon:?}",
+        game.player_tile()
+    );
+}

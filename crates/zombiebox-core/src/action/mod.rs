@@ -6,6 +6,7 @@ pub mod ai;
 pub mod block;
 pub mod county;
 mod elements;
+mod objectives;
 mod precipitation;
 pub mod prop_catalog;
 pub mod props;
@@ -45,6 +46,7 @@ use crate::{District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 use block::{ResidentialBlock, SupplyCache};
 use county::CountyStage;
+use objectives::{Objective, ObjectiveDef};
 use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
@@ -75,7 +77,7 @@ const DUSK_LEVEL: f32 = 0.72;
 enum InteractAction {
     Search(CacheId, Tile3D),
     SearchProp(u64, Tile3D),
-    Read(ReadableId, Tile3D),
+    Read(ReadableId, u64, Tile3D),
     ToggleDoor(Tile3D, bool), // bool = true if currently closed (so prompt is OpenDoor)
     DropWindow(Tile3D, Tile3D),
     ClimbWindow(Tile3D, Tile3D),
@@ -109,7 +111,7 @@ impl InteractAction {
         match self {
             Self::Search(_, t)
             | Self::SearchProp(_, t)
-            | Self::Read(_, t)
+            | Self::Read(_, _, t)
             | Self::ToggleDoor(t, _)
             | Self::DropWindow(t, _)
             | Self::ClimbWindow(t, _)
@@ -715,6 +717,7 @@ pub struct ActionGame {
     readable_fixtures: Vec<(ReadableId, PropAnchor)>,
     readable_id: ReadableId,
     read_open: bool,
+    objective: Option<Objective>,
     rain_trial: bool,
     sprinkler_active: bool,
     sprinkler_route: Vec<Tile3D>,
@@ -747,8 +750,12 @@ impl ActionGame {
     }
 
     pub fn county_with_world(world: World) -> Self {
+        Self::county_with_population(world, true)
+    }
+
+    fn county_with_population(world: World, population: bool) -> Self {
         let seed = world.seed();
-        let (mut county, spawn, monsters) = CountyStage::new(&world, seed);
+        let (mut county, spawn, mut monsters) = CountyStage::new(&world, seed);
         let player = Pose {
             position: spawn.center(),
             facing: Vec2::new(0.0, -1.0),
@@ -756,7 +763,6 @@ impl ActionGame {
         };
         let (pz, psup, _) = resolve_tile_support(&county, spawn);
         let player_body = BodyState::from_pose_2d(player.position, player.facing, pz, psup);
-        let zombies_total = county.total_monsters_spawned();
         county.update_visibility(player.position, player.floor);
 
         let vehicle_spawns = crate::world::motorcycle_spawns(&world, spawn.pos(), |spawn| {
@@ -779,6 +785,11 @@ impl ActionGame {
             let (z, support, _) = resolve_tile_support(&county, Tile3D::from_pos(tile, 0));
             (z, support)
         });
+        if population {
+            let reserved: Vec<_> = vehicle_spawns.iter().map(|vehicle| vehicle.tile).collect();
+            county.install_road_pack(&world, spawn.pos(), &reserved, &mut monsters);
+        }
+        let zombies_total = county.total_monsters_spawned();
 
         let stage = Stage::County(Box::new(county));
         let robot = Self::spawn_robot(&stage, player, player_body);
@@ -830,6 +841,7 @@ impl ActionGame {
             readable_fixtures: readable,
             readable_id: ReadableId::CountyDirectory,
             read_open: false,
+            objective: None,
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route: Vec::new(),
@@ -840,6 +852,17 @@ impl ActionGame {
     }
 
     pub fn residential(seed: u64) -> Self {
+        static OBJECTIVE: std::sync::OnceLock<ObjectiveDef> = std::sync::OnceLock::new();
+        let definition = OBJECTIVE.get_or_init(|| {
+            serde_json::from_str(include_str!(
+                "../../../../content/story/scenarios/birch/objective.json"
+            ))
+            .expect("valid bundled Birch objective")
+        });
+        Self::residential_with_objective(seed, definition)
+    }
+
+    fn residential_with_objective(seed: u64, definition: &ObjectiveDef) -> Self {
         let world = World::birch_street(seed);
         let mut block = ResidentialBlock::new(&world, seed);
         let spawn = block.player_spawn();
@@ -851,15 +874,12 @@ impl ActionGame {
         let (pz, psup, _) = resolve_tile_support(&block, spawn);
         let player_body = BodyState::from_pose_2d(player.position, player.facing, pz, psup);
 
-        let mut next_monster_id = 1u64;
+        // Authored member IDs occupy the u16 range.
+        let next_monster_id = 1 + u16::MAX as u64;
         let monsters: Vec<Monster> = block
             .monster_spawns()
             .iter()
-            .map(|sp| {
-                let id = MonsterId(next_monster_id);
-                next_monster_id += 1;
-                Monster::new_in_world(id, sp.kind, sp.variant, sp.pos, &block)
-            })
+            .map(|sp| Monster::new_in_world(sp.id, sp.kind, sp.variant, sp.pos, &block))
             .collect();
         let zombies_total = monsters.len();
 
@@ -890,6 +910,21 @@ impl ActionGame {
             facing: PropFacing::North,
             offset: Vec3::ZERO,
         };
+        let directory = readable
+            .iter()
+            .find(|(id, _)| *id == ReadableId::BirchDirectory)
+            .expect("Birch directory at spawn")
+            .1;
+        let objective = definition
+            .bind(
+                &[
+                    ("starter.directory", directory),
+                    ("station.price_sign", fuel_pylon),
+                ],
+                "block.infected",
+                &monsters,
+            )
+            .expect("valid Birch objective bindings");
         readable.push((ReadableId::FuelPrices, fuel_pylon));
         prop_anchors.push(fuel_pylon);
         // The catalog meshes sit on the existing Birch Street roadside station pad.
@@ -977,6 +1012,7 @@ impl ActionGame {
             readable_fixtures: readable,
             readable_id: ReadableId::BirchDirectory,
             read_open: false,
+            objective: Some(objective),
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route,
@@ -1218,13 +1254,11 @@ impl ActionGame {
         {
             return None;
         }
-        let current_pos = self.player_tile().pos();
         let Stage::County(county) = &mut self.stage else {
             return None;
         };
         let dest = county.find_teleport_destination(&self.world, target);
         let Some(dest) = dest else {
-            county.sync_active_window(&self.world, current_pos, &mut self.monsters);
             self.sync_county_blueprint_props();
             self.sync_county_blueprint_readables();
             return None;
@@ -1554,12 +1588,21 @@ impl ActionGame {
         self.process_collapses();
 
         // 11. Compact dead (non-swelling) monsters and check outcome.
+        if let Stage::County(county) = &mut self.stage {
+            county.record_road_pack_losses(&self.monsters);
+        }
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
+
+        let objective_complete = self.objective.as_mut().is_some_and(|objective| {
+            objective.settled(self.player, &self.monsters, |uid| {
+                self.prop_hp.get(&uid) == Some(&0)
+            })
+        });
 
         if self.health == 0 {
             self.outcome = ActionOutcome::Dead;
             self.events.push(ActionEvent::Died);
-        } else if !self.is_county() && self.monsters.is_empty() {
+        } else if objective_complete {
             self.outcome = ActionOutcome::Won;
             self.events.push(ActionEvent::Won);
         }
@@ -2397,7 +2440,7 @@ impl ActionGame {
                 && facing.dot(front) <= -0.20
                 && self.has_line_of_sight_to_point(sight)
             {
-                return Some(InteractAction::Read(*id, anchor.tile));
+                return Some(InteractAction::Read(*id, anchor.anchor_uid, anchor.tile));
             }
         }
 
@@ -2586,9 +2629,12 @@ impl ActionGame {
                     });
                 }
             }
-            InteractAction::Read(id, _) => {
+            InteractAction::Read(id, uid, _) => {
                 self.read_open = true;
                 self.readable_id = id;
+                if let Some(objective) = &mut self.objective {
+                    objective.read(uid);
+                }
             }
             InteractAction::SearchProp(uid, at) => {
                 let Some(prop) = self
@@ -3419,15 +3465,11 @@ impl ActionGame {
         let objective_kind = match self.outcome {
             ActionOutcome::Won => ObjectiveKind::Won,
             ActionOutcome::Dead => ObjectiveKind::Dead,
-            ActionOutcome::Playing => {
-                if self.inventory.owned_mask == 0 {
-                    ObjectiveKind::Scavenge
-                } else if self.is_county() {
-                    ObjectiveKind::Explore
-                } else {
-                    ObjectiveKind::ClearBlock
-                }
-            }
+            ActionOutcome::Playing => match &self.objective {
+                Some(objective) => objective.hud(),
+                None if self.inventory.owned_mask == 0 => ObjectiveKind::Scavenge,
+                None => ObjectiveKind::Explore,
+            },
         };
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
 
@@ -3972,7 +4014,7 @@ mod tests {
         });
         assert_eq!(game.stage.tile_kind(win_tile), TileKind::BrokenWindow);
 
-        // Collect Pistol cache inside Starter House, switch to Pistol, kill last monster -> Won.
+        // Collect Pistol cache inside Starter House, switch to Pistol, kill the last monster and continue the rendezvous.
         let pistol_pos = game.stage.caches()[1].pos;
         game.player.position = pistol_pos.center();
         game.step(ActionInput {
@@ -4005,8 +4047,8 @@ mod tests {
             ..ActionInput::default()
         });
         assert_eq!(game.hud().zombie_count, 0);
-        assert_eq!(game.outcome(), ActionOutcome::Won);
-        assert!(game.events().contains(&ActionEvent::Won));
+        assert_eq!(game.outcome(), ActionOutcome::Playing);
+        assert!(!game.events().contains(&ActionEvent::Won));
     }
 
     #[test]
@@ -4026,6 +4068,124 @@ mod tests {
         assert_eq!(hud.read_id, ReadableId::BirchDirectory as u8);
         game.player.facing = Vec2::new(0.0, 1.0);
         assert_ne!(game.hud().interact_prompt, InteractPrompt::Read);
+    }
+
+    #[test]
+    fn birch_rendezvous_only_accepts_the_bound_directory() {
+        let mut game = ActionGame::residential(42);
+        let mut duplicate = game.readable_fixtures[0];
+        duplicate.1.anchor_uid += 800;
+        game.readable_fixtures.insert(0, duplicate);
+        game.step(ActionInput {
+            interact: true,
+            ..Default::default()
+        });
+        assert_eq!(game.hud().read_id, ReadableId::BirchDirectory as u8);
+        assert_eq!(game.hud().objective_kind, ObjectiveKind::ReadDirectory);
+    }
+
+    #[test]
+    fn legacy_birch_clear_waits_for_bound_swelling_bloater() {
+        let def =
+            serde_json::from_str(include_str!("../../tests/fixtures/clear_block.json")).unwrap();
+        for lethal in [false, true] {
+            let mut game = ActionGame::residential_with_objective(42, &def);
+            assert_eq!(game.hud().objective_kind, ObjectiveKind::ClearBlock);
+            game.monsters.retain(|m| m.kind == MonsterKind::Bloater);
+            game.monsters.truncate(1);
+            game.monsters[0].state = ai::AwarenessState::DyingSwell { fuse_ticks: 2 };
+            game.step(ActionInput::default());
+            assert_eq!(game.outcome(), ActionOutcome::Playing);
+            if lethal {
+                game.health = 0;
+            }
+            game.step(ActionInput::default());
+            assert_eq!(
+                game.outcome(),
+                if lethal {
+                    ActionOutcome::Dead
+                } else {
+                    ActionOutcome::Won
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn birch_rendezvous_requires_the_clue_and_a_ground_floor_arrival() {
+        let mut game = ActionGame::residential(42);
+        let destination = game
+            .readable_fixtures
+            .iter()
+            .find(|(id, _)| *id == ReadableId::FuelPrices)
+            .unwrap()
+            .1
+            .tile;
+        let spawn = game.player.position;
+        game.player.position = destination.center() + Vec2::new(0.0, 1.0);
+        game.step(ActionInput::default());
+        assert_eq!(game.hud().objective_kind, ObjectiveKind::ReadDirectory);
+
+        game.player.position = spawn;
+        game.step(ActionInput {
+            interact: true,
+            ..ActionInput::default()
+        });
+        assert_eq!(game.hud().read_id, ReadableId::BirchDirectory as u8);
+        assert_eq!(game.hud().objective_kind, ObjectiveKind::ReachStation);
+
+        game.player.position = destination.center() + Vec2::new(0.0, 1.0);
+        game.step(ActionInput::default());
+        assert_eq!(game.outcome(), ActionOutcome::Won);
+        assert!(game.hud().zombie_count > 0);
+        assert_eq!(
+            game.events()
+                .iter()
+                .filter(|e| **e == ActionEvent::Won)
+                .count(),
+            1
+        );
+        game.step(ActionInput::default());
+        assert!(!game.events().contains(&ActionEvent::Won));
+        assert_eq!(
+            ActionGame::residential(42).hud().objective_kind,
+            ObjectiveKind::ReadDirectory
+        );
+    }
+
+    #[test]
+    fn birch_rendezvous_survives_destroyed_signs_and_prioritizes_player_death() {
+        for lethal in [false, true] {
+            let mut game = ActionGame::residential(42);
+            let directory = game
+                .readable_fixtures
+                .iter()
+                .find(|(id, _)| *id == ReadableId::BirchDirectory)
+                .unwrap()
+                .1;
+            game.prop_hp.insert(directory.anchor_uid, 0);
+            let (_, pylon) = game
+                .readable_fixtures
+                .iter()
+                .find(|(id, _)| *id == ReadableId::FuelPrices)
+                .unwrap();
+            let destination = pylon.tile;
+            game.prop_hp.insert(pylon.anchor_uid, 0);
+            game.step(ActionInput::default());
+            assert_eq!(game.hud().objective_kind, ObjectiveKind::ReachStation);
+            game.player.position = destination.center();
+            if lethal {
+                game.health = 0;
+            }
+            game.step(ActionInput::default());
+            let expected = if lethal {
+                ActionOutcome::Dead
+            } else {
+                ActionOutcome::Won
+            };
+            assert_eq!(game.outcome(), expected);
+            assert_eq!(game.events().contains(&ActionEvent::Won), !lethal);
+        }
     }
 
     #[test]

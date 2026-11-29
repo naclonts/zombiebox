@@ -3,6 +3,7 @@
 pub mod archetypes;
 pub mod blueprint;
 mod dressing;
+pub(crate) mod encounters;
 mod floorplan;
 mod frontage;
 pub mod furnish;
