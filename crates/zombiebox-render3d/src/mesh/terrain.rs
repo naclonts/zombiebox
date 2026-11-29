@@ -740,6 +740,9 @@ fn emit_classified_road(
                                     <= 2.0
                         })
                     {
+                        // A crosswalk suppresses this marking span, but the cursor
+                        // must still advance or the loop stalls on the same span.
+                        start = end;
                         continue;
                     }
                     let pieces = [clipped];
@@ -1777,8 +1780,8 @@ mod tests {
     use crate::scene::SceneManager;
     use std::collections::HashMap;
     use zombiebox_core::{
-        ActionGame, CHUNK_SIZE, CountyFixture, Ground, LandmarkKind, LocalCell, Position, Tile3D,
-        WORLD_SIZE, Water, World,
+        ActionGame, CHUNK_SIZE, CHUNKS_PER_SIDE, CountyFixture, Ground, LandmarkKind, LocalCell,
+        Position, Tile3D, WORLD_SIZE, Water, World,
     };
 
     #[test]
@@ -2239,6 +2242,47 @@ mod tests {
             shallow_r_sum / shallow_count as f32 > deep_r_sum / deep_count as f32,
             "shoreline water must be brighter than deep channel"
         );
+    }
+
+    #[test]
+    fn crosswalk_road_markings_do_not_stall_chunk_meshing() {
+        // Regression: a crosswalk used to `continue` the road-marking while-loop
+        // without advancing its distance cursor, freezing the render thread on
+        // county chunk (10,14) for seed 42 (world tile 171, 225).
+        let world = World::new(42);
+        let layout = world.road_layout().expect("county roads");
+        let (cx, cy) = (0..CHUNKS_PER_SIDE)
+            .flat_map(|cy| (0..CHUNKS_PER_SIDE).map(move |cx| (cx, cy)))
+            .find(|&(cx, cy)| {
+                layout
+                    .chunk(cx, cy)
+                    .is_some_and(|chunk| !chunk.crosswalks.is_empty())
+            })
+            .expect("county has a road crosswalk");
+        let focus = Position::new(
+            cx * CHUNK_SIZE + CHUNK_SIZE / 2,
+            cy * CHUNK_SIZE + CHUNK_SIZE / 2,
+        );
+        let mut game = ActionGame::county(42);
+        let focus = game
+            .teleport(Tile3D::from_pos(focus, 0))
+            .expect("crosswalk chunk focus is walkable")
+            .pos();
+        let mut scene = SceneManager::with_config(crate::SceneConfig {
+            active_chunk_radius: 2,
+            clamp_to_world_bounds: true,
+            sync_mode: crate::CacheSyncMode::EventDriven,
+            ..crate::SceneConfig::default()
+        });
+        let frame = scene.prepare_at_focus(&game, focus, 0.016);
+        assert!(!frame.dirty_chunks.is_empty());
+        let mut meshed = 0usize;
+        for delta in &frame.dirty_chunks {
+            let mesh = build_chunk_terrain_mesh(&delta.snapshot);
+            mesh.validate().expect("crosswalk chunk terrain mesh valid");
+            meshed += 1;
+        }
+        assert!(meshed > 0);
     }
 
     #[test]
