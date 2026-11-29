@@ -4,25 +4,33 @@ The Android build runs the action game locally. A native rendering worker calls 
 
 ## Build and sideload
 
-Use Node 22.13 or later in the 22.x series, JDK 17, CMake 3.22.1, the Android SDK command-line tools, and Rust. Run `nvm install` from the repository root if you use nvm. Set `ANDROID_HOME` to the SDK installation. Install Android platform 37, Build Tools 36.0.0 and 37.0.0, CMake, NDK, and platform tools, plus the Rust targets used by the Gradle project:
+### One-time Linux setup
+
+On an x86-64 Linux host, install GNU Make, Git, and JDK 17. Install the stable Rust toolchain and put `cargo` and `rustc` on `PATH`. Install the Android command-line tools under your SDK directory so `sdkmanager` is available at `cmdline-tools/latest/bin/sdkmanager`. [Rust installer](https://rustup.rs/) · [Android SDK setup](https://developer.android.com/tools/sdkmanager)
+
+Set `ANDROID_HOME` to your SDK directory if it differs from `$HOME/Android/Sdk`. If `java` and `javac` on `PATH` point to an older JDK, set `JAVA_HOME` to your JDK 17 directory. Put these exports in your shell startup file if you need them in new terminals. Run these commands to install the required SDK packages and Rust targets.
 
 ```sh
-sdkmanager 'platform-tools' 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;27.1.12297006'
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+  'platform-tools' 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' \
+  'cmake;3.22.1' 'ndk;27.1.12297006'
 rustup target add aarch64-linux-android x86_64-linux-android
 ```
 
-Install the JavaScript dependencies and build the release APK. Run Gradle from `apps/mobile/android`:
+Use Node 22.13 or a later release in the 22.x series. From the repository root, install the JavaScript dependencies. The first command is for nvm users and reads the repository’s `.nvmrc`.
 
 ```sh
-cd apps/mobile
-npm ci
-cd android
-./gradlew :app:assembleRelease
-mkdir -p ../build
-cp app/build/outputs/apk/release/app-release.apk ../build/zombiebox-android.apk
+nvm install
+npm ci --prefix apps/mobile
 ```
 
-Gradle builds the Rust native library for the configured Android ABIs and packages the React Native bundle. The release variant uses the machine's local Android debug signing key so the APK can be sideloaded. The distributable workspace copy is `apps/mobile/build/zombiebox-android.apk`. From the repository root, `make build` (or `make apk`) runs the same steps and prints the APK SHA-256, and `make install` pushes it with `adb install -r`.
+### Build the APK
+
+Run `make build` from the repository root. It checks the required tools and SDK packages before starting Gradle. If the active Node is unsupported, it looks for the project’s Node version in nvm. Gradle receives the resolved Node executable for bundling, codegen, autolinking, and the build stamp.
+
+Gradle builds the Rust native library, bundles React Native, and signs the APK with the local Android debug key. `make build` copies it to `apps/mobile/build/zombiebox-android.apk` and prints the SHA-256. The first build needs network access for the Gradle distribution and uncached build dependencies. Rerun `npm ci --prefix apps/mobile` when the JavaScript lockfile changes.
 
 The settings menu reports the build stamp (`BUILD <short-commit>`, suffixed `-dirty` when the working tree has tracked changes). `scripts/write-git-info.cjs` writes the generated `gitInfo.ts` that App.tsx imports; Gradle's `generateGitInfo` task runs it before the release JavaScript bundle, and `npm ci` runs it through `postinstall` for development builds.
 

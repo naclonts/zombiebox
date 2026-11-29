@@ -28,6 +28,11 @@ for abi in "$@"; do
         x86_64) target=x86_64-linux-android ;;
         *) echo "Unsupported Android ABI: $abi" >&2; exit 1 ;;
     esac
+    target_libdir=$(rustc --print target-libdir --target "$target")
+    if [ ! -d "$target_libdir" ]; then
+        echo "Rust target $target is missing. Run: rustup target add $target" >&2
+        exit 1
+    fi
     linker="$clang_dir/${target}24-clang"
     linker_env="CARGO_TARGET_$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')_LINKER"
     env "$linker_env=$linker" cargo build --locked --release -p zombiebox-ffi \

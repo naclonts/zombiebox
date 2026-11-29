@@ -1,7 +1,13 @@
 pluginManagement { includeBuild('../node_modules/@react-native/gradle-plugin') }
 plugins { id('com.facebook.react.settings') }
 extensions.configure(com.facebook.react.ReactSettingsExtension) { settings ->
-    settings.autolinkLibrariesFromCommand()
+    def nodeExecutable = providers.gradleProperty('zombieboxNodeExecutable')
+    if (nodeExecutable.isPresent()) {
+        def cli = layout.rootDirectory.file('../node_modules/@react-native-community/cli/build/bin.js')
+        settings.autolinkLibrariesFromCommand([nodeExecutable.get(), cli.asFile.absolutePath, 'config'])
+    } else {
+        settings.autolinkLibrariesFromCommand()
+    }
 }
 
 rootProject.name = 'Zombiebox'

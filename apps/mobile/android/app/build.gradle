@@ -2,7 +2,10 @@ apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.android'
 apply plugin: 'com.facebook.react'
 
+def nodeExecutable = providers.gradleProperty('zombieboxNodeExecutable').orElse('node')
+
 react {
+    nodeExecutableAndArgs.set(nodeExecutable.map { [it] })
     autolinkLibrariesWithApp()
 }
 
@@ -69,7 +72,7 @@ def gitInfoScript = rootProject.layout.projectDirectory.file('../scripts/write-g
 def gitInfoOutput = rootProject.layout.projectDirectory.file('../gitInfo.ts')
 def generateGitInfo = tasks.register('generateGitInfo', Exec) {
     outputs.upToDateWhen { false }
-    commandLine 'node', gitInfoScript.asFile.absolutePath
+    commandLine nodeExecutable.get(), gitInfoScript.asFile.absolutePath
     workingDir rootProject.projectDir
 }
 

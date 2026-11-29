@@ -6,7 +6,7 @@ This is a wip zombie survival sandbox game for mobile or web browser. The world 
 
 To play in your browser, clone the repo and do `make run`. Tested on Linux.
 
-To play on Android, run `make build` and copy the APK to your device from `apps/mobile/build/zombiebox-android.apk`.
+To play on Android, complete the [one-time Linux setup](apps/mobile/README.md#one-time-linux-setup), run `make build`, and copy `apps/mobile/build/zombiebox-android.apk` to your device.
 
 > AI generated info below!
 
@@ -32,27 +32,13 @@ Select a landmark to inspect its approach, floor plans, supply caches, and basel
 
 ### Install the Android app
 
-Build a sideloadable release APK from the repository root. This requires Node 22.13 or later in the 22.x series, JDK 17, CMake 3.22.1, Android SDK platform 37, Build Tools 36.0.0 and 37.0.0, NDK 27.1.12297006, and the Rust Android targets. If you use nvm, run `nvm install` from the repository root. `make build` uses that Node installation when the active version is unsupported. The Gradle release variant uses the local Android debug signing key for sideloading.
-
-```sh
-cd apps/mobile
-npm ci
-rustup target add aarch64-linux-android x86_64-linux-android
-cd android
-./gradlew :app:assembleRelease
-mkdir -p ../build
-cp app/build/outputs/apk/release/app-release.apk ../build/zombiebox-android.apk
-```
-
-or, from the repository root, use the Makefile shortcuts:
+Complete the [one-time Linux setup](apps/mobile/README.md#one-time-linux-setup), then run these shortcuts from the repository root.
 
 ```sh
 make build   # same as `make apk`: assembleRelease, copy to apps/mobile/build, print the SHA-256
 make install # adb install -r apps/mobile/build/zombiebox-android.apk
 make run     # browser playtest: cargo run --release --locked -p zombiebox-web
 ```
-`make` sets `ANDROID_HOME` from the environment, falling back to a local SDK install.
-
 The APK is written to `apps/mobile/build/zombiebox-android.apk`. Its settings menu shows the build stamp (`BUILD <short-commit>`, plus `-dirty` for a modified working tree), generated at build time by `apps/mobile/scripts/write-git-info.cjs`. To install it on a USB-connected Android phone with USB debugging enabled:
 
 ```sh
