@@ -29,9 +29,8 @@ pub(super) const PORCH_LIGHT_RADIUS: f32 = 3.5;
 pub(super) const PORCH_LIGHT_INTENSITY: u8 = 125;
 pub(super) const WINDOW_LIGHT_TRANSMIT: f32 = 0.85;
 pub(super) const TREE_LIGHT_TRANSMIT: f32 = 0.65;
-/// Tile-reveal/sight radius in world units. Doubled from `14.0` so the
-/// shroud sits beyond the expanded camera and streaming ranges.
-pub(super) const VISIBILITY_RANGE: f32 = 28.0;
+/// Tile-reveal/sight radius in world units
+pub(super) const VISIBILITY_RANGE: f32 = 56.0;
 pub(super) const MAX_DYNAMIC_FLASHES: usize = 32;
 
 mod roster;

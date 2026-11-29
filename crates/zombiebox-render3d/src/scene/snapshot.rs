@@ -115,7 +115,7 @@ fn hash_roads(h: &mut Fnv1a64, roads: &Option<RoadSnapshot>) {
 pub const CHUNK_HALO_SIDE: usize = CHUNK_SIZE as usize + 2; // 18
 pub const CHUNK_HALO_LEN: usize = CHUNK_HALO_SIDE * CHUNK_HALO_SIDE; // 324
 pub const MAX_SNAPSHOT_FLOORS: usize = zombiebox_core::MAX_COUNTY_FLOORS;
-pub const DEFAULT_VISIBILITY_HALF_EXTENT: i32 = 48; // 96x96 grid; covers the doubled tile-reveal range
+pub const DEFAULT_VISIBILITY_HALF_EXTENT: i32 = 96; // ±96 tiles (193x193 grid) around the camera focus
 
 /// Per-(tile, floor) static + dynamic metadata sampled from `ActionGame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -51,10 +51,10 @@ use super::types::{
 };
 
 /// Simulation/streaming window around the player. Kept one chunk wider than
-/// the renderer's doubled active radius so chunk snapshots stay fully populated.
-pub const ACTIVE_CHUNK_RADIUS: i32 = 5;
-pub const CHUNKS_PER_WINDOW: usize = (ACTIVE_CHUNK_RADIUS * 2 + 1) as usize; // 11
-pub const WINDOW_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_WINDOW as i32; // 176
+/// the renderer's active radius so chunk snapshots stay fully populated.
+pub const ACTIVE_CHUNK_RADIUS: i32 = 9;
+pub const CHUNKS_PER_WINDOW: usize = (ACTIVE_CHUNK_RADIUS * 2 + 1) as usize; // 19
+pub const WINDOW_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_WINDOW as i32; // 304
 const NUM_CHUNKS: usize = (CHUNKS_PER_SIDE * CHUNKS_PER_SIDE) as usize; // 1024
 const WINDOW_LAYER_CELLS: usize = (WINDOW_SIZE as usize) * (WINDOW_SIZE as usize);
 const PLAYER_COLLISION_RADIUS: f32 = 0.23;

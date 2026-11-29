@@ -255,7 +255,7 @@ impl Presentation {
         Self {
             camera: CameraRig::new(width, height),
             scene: SceneManager::with_config(SceneConfig {
-                active_chunk_radius: 4,
+                active_chunk_radius: 8,
                 clamp_to_world_bounds: true,
                 sync_mode: crate::CacheSyncMode::EventDriven,
                 ..SceneConfig::default()

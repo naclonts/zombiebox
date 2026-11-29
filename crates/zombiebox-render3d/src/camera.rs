@@ -228,7 +228,7 @@ impl Default for CameraConfig {
             iso_focus_height: 0.0,
             iso_eye_distance: 120.0,
             iso_near: 1.0,
-            iso_far: 640.0,
+            iso_far: 1280.0,
 
             overhead_yaw: FRAC_PI_2,
             overhead_pitch: 1.35,
@@ -264,7 +264,7 @@ impl Default for CameraConfig {
             first_person_fov_y: 70.0_f32.to_radians(),
 
             perspective_near: 0.10,
-            perspective_far: 700.0,
+            perspective_far: 1400.0,
         }
     }
 }
