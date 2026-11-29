@@ -6,6 +6,9 @@ SHELL := /bin/bash
 ANDROID_HOME ?= $(firstword $(wildcard $(HOME)/Android/Sdk /tmp/zombiebox-android-tools/sdk))
 export ANDROID_HOME
 
+ZOMBIEBOX_DEBUG_LOADOUT ?= 1
+export ZOMBIEBOX_DEBUG_LOADOUT
+
 MOBILE_DIR := apps/mobile
 GRADLE_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-release.apk
 APK := $(MOBILE_DIR)/build/zombiebox-android.apk

@@ -637,6 +637,15 @@ fn readable_fixtures(spawn: Tile3D, county: bool) -> Vec<(ReadableId, PropAnchor
                     ReadableId::CraftsmanNote => PropId::Note,
                     ReadableId::GroceryNotice => PropId::Note,
                     ReadableId::FuelPrices => PropId::FuelPylon,
+                    ReadableId::RoadDowntownLeft
+                    | ReadableId::RoadDowntownStraight
+                    | ReadableId::RoadDowntownRight
+                    | ReadableId::RoadHospitalLeft
+                    | ReadableId::RoadHospitalStraight
+                    | ReadableId::RoadHospitalRight
+                    | ReadableId::RoadLakeLeft
+                    | ReadableId::RoadLakeStraight
+                    | ReadableId::RoadLakeRight => PropId::Sign,
                 },
                 span: PropSpan::new(1, 1),
                 attachment: CellAttachment::WallMount,
@@ -761,7 +770,7 @@ impl ActionGame {
             last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
-            inventory: Inventory::new(),
+            inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
             next_monster_id: 1u64 << 63,
@@ -842,7 +851,7 @@ impl ActionGame {
             last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
-            inventory: Inventory::new(),
+            inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
             next_monster_id,
@@ -3339,6 +3348,40 @@ mod tests {
     use crate::WORLD_SIZE;
 
     #[test]
+    fn new_runs_respect_debug_loadout_flag() {
+        for game in [ActionGame::county(42), ActionGame::residential(42)] {
+            let inventory = game.inventory();
+            if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") != Some("1") {
+                assert_eq!(*inventory, Inventory::new());
+                continue;
+            }
+
+            assert_eq!(inventory.equipped, Some(Weapon::Axe));
+            assert_eq!(inventory.medkits, 0);
+            for weapon in Weapon::ALL {
+                assert!(inventory.has_weapon(weapon));
+                let slot = weapon.slot();
+                let loaded = inventory.mag[slot];
+                assert_eq!(loaded, weapons::weapon_spec(weapon).mag_capacity);
+                let expected = if weapon == Weapon::Axe { 0 } else { 20 };
+                assert_eq!(u16::from(loaded) + inventory.reserve[slot], expected);
+            }
+
+            let mut inventory = inventory.clone();
+            let mut events = Vec::new();
+            assert!(inventory.select_weapon(Weapon::RocketLauncher, &mut events));
+            inventory.collect_loot(
+                CacheLoot {
+                    rockets: 1,
+                    ..CacheLoot::default()
+                },
+                &mut events,
+            );
+            assert_eq!(inventory.equipped_ammo_total(), 20);
+        }
+    }
+
+    #[test]
     fn robot_deploys_near_player_and_preserves_state_across_a_county_revisit() {
         let mut game = ActionGame::county(42);
         let start = game.player_tile();
@@ -3949,6 +3992,72 @@ mod tests {
             TileKind::Rubble,
             "breached walls stay breached on revisit"
         );
+    }
+
+    #[test]
+    fn roadside_direction_sign_reads_and_survives_streaming_revisit() {
+        let mut game = ActionGame::county(42);
+        let (readable, anchor) = *game
+            .readable_fixtures
+            .iter()
+            .filter(|(id, _)| {
+                matches!(
+                    id,
+                    ReadableId::RoadDowntownLeft
+                        | ReadableId::RoadDowntownStraight
+                        | ReadableId::RoadDowntownRight
+                        | ReadableId::RoadHospitalLeft
+                        | ReadableId::RoadHospitalStraight
+                        | ReadableId::RoadHospitalRight
+                        | ReadableId::RoadLakeLeft
+                        | ReadableId::RoadLakeStraight
+                        | ReadableId::RoadLakeRight
+                )
+            })
+            .min_by_key(|(_, anchor)| anchor.tile.pos().distance(game.world.wake_position()))
+            .expect("roadside sign readable streamed");
+        let front = match anchor.facing {
+            PropFacing::North => Vec2::new(0.0, -1.0),
+            PropFacing::East => Vec2::new(1.0, 0.0),
+            PropFacing::South => Vec2::new(0.0, 1.0),
+            PropFacing::West => Vec2::new(-1.0, 0.0),
+        };
+        let approach = Tile3D::new(
+            anchor.tile.x + front.x as i32,
+            anchor.tile.y + front.y as i32,
+            0,
+        );
+        game.teleport(approach).expect("sign approach streams");
+        game.player.facing = -front;
+        assert_eq!(game.hud().interact_prompt, InteractPrompt::Read);
+        game.step(ActionInput {
+            interact: true,
+            ..ActionInput::default()
+        });
+        assert!(game.hud().read_open);
+        assert_eq!(game.hud().read_id, readable as u8);
+
+        let uid = anchor.anchor_uid;
+        game.teleport(Tile3D::new(400, 400, 0))
+            .expect("stream away from sign");
+        game.teleport(approach)
+            .expect("sign approach streams again");
+        assert_eq!(
+            game.prop_anchors()
+                .iter()
+                .filter(|a| a.anchor_uid == uid)
+                .count(),
+            1
+        );
+        assert_eq!(
+            game.readable_fixtures
+                .iter()
+                .filter(|(_, a)| a.anchor_uid == uid)
+                .count(),
+            1
+        );
+        game.player.facing = -front;
+        assert_eq!(game.hud().interact_prompt, InteractPrompt::Read);
     }
 
     #[test]

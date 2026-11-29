@@ -214,7 +214,15 @@ impl SpatialWorld for WorldSpatialView<'_> {
             return;
         };
         let tile = self.world.tile_at(terrain.tile);
-        let surface = tile.map_or(Surface::Grass, |t| ground_to_surface(t.ground));
+        let surface = if self
+            .world
+            .road_layout()
+            .is_some_and(|roads| roads.sidewalk_at(terrain.tile).is_some())
+        {
+            Surface::Sidewalk
+        } else {
+            tile.map_or(Surface::Grass, |t| ground_to_surface(t.ground))
+        };
         let walkable = tile.is_none_or(|t| t.ground.walkable()) && !terrain.is_submerged();
         out.push(SupportSurface {
             id: super::SupportId::Terrain,

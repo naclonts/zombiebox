@@ -76,6 +76,19 @@ cargo run --locked -p zombiebox-web -- --bind "$tailnet_ip:8765"
 
 Open `http://<tailscale-ip>:8765` on the phone, substituting the development machine's Tailscale IP. The phone needs access to TCP port 8765. Runs live in server memory and can be restarted from the playtest screen.
 
+### Debug starting loadout
+
+`make run` and `make build` enable the debug loadout by default. Each new county or Birch Street run starts with all four weapons and 20 rounds per firearm, including the loaded magazine.
+
+Set `ZOMBIEBOX_DEBUG_LOADOUT=0` to restore the normal starting inventory:
+
+```sh
+make run ZOMBIEBOX_DEBUG_LOADOUT=0    # Browser
+make build ZOMBIEBOX_DEBUG_LOADOUT=0  # Android APK
+```
+
+For direct Cargo or Gradle builds, set `ZOMBIEBOX_DEBUG_LOADOUT=1` to enable the debug loadout.
+
 ## Run the desktop 3D viewer
 
 ```sh

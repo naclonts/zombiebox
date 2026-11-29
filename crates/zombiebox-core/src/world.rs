@@ -11,6 +11,7 @@ pub mod massing;
 mod parcels;
 use parcels::{ParcelTiles, Parcels};
 mod relief;
+pub mod roads;
 mod sites;
 pub mod town_planner;
 mod vehicles;
@@ -188,6 +189,7 @@ struct County {
     spawn: Position,
     fixture: CountyFixture,
     town: Option<town_planner::TownPlan>,
+    road_layout: Option<roads::RoadLayout>,
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +301,20 @@ impl World {
         for ((parcel_idx, _), foundation_z) in planned.into_iter().zip(foundations) {
             parcels.set_foundation(parcel_idx, foundation_z);
         }
+        let road_layout = town.as_ref().map(|town| {
+            let mut layout = roads::RoadLayout::build(town, &tiles);
+            let effective: Vec<_> = (0..WORLD_SIZE)
+                .flat_map(|y| (0..WORLD_SIZE).map(move |x| Position::new(x, y)))
+                .map(|p| parcels.tile_at(p, p.index().unwrap(), seed, &tiles))
+                .collect();
+            roads::roadside::populate(&mut layout, &effective, &landmarks, seed, |p| {
+                p.distance(spawn) <= 3
+                    || p.index()
+                        .and_then(|i| parcels.feature_at(p, i, 0, seed, &tiles))
+                        .is_some_and(|f| f != Feature::Empty)
+            });
+            layout
+        });
         Self {
             seed,
             county: Some(Arc::new(County {
@@ -309,8 +325,13 @@ impl World {
                 spawn,
                 fixture,
                 town,
+                road_layout,
             })),
         }
+    }
+
+    pub fn road_layout(&self) -> Option<&roads::RoadLayout> {
+        self.county.as_ref()?.road_layout.as_ref()
     }
 
     /// Immutable road geometry and reserved frontage for a ribbon county.

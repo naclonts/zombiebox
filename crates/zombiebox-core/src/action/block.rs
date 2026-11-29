@@ -1426,8 +1426,7 @@ impl ResidentialBlock {
             let fl = light.floor as usize;
             let src_closed_door = matches!(
                 self.cell_at(light.lx, light.ly, fl).kind,
-                TileKind::Door { open: false, .. }
-                | TileKind::GarageDoor { open: false, .. }
+                TileKind::Door { open: false, .. } | TileKind::GarageDoor { open: false, .. }
             );
 
             for ly in min_y..=max_y {
@@ -1711,7 +1710,12 @@ impl ResidentialBlock {
         f1.room_id = 0;
 
         let f0 = self.cell_mut(lx, ly, 0);
-        if !f0.load_bearing && !matches!(f0.kind, TileKind::StairsUp | TileKind::Door { .. } | TileKind::GarageDoor { .. }) {
+        if !f0.load_bearing
+            && !matches!(
+                f0.kind,
+                TileKind::StairsUp | TileKind::Door { .. } | TileKind::GarageDoor { .. }
+            )
+        {
             f0.set_kind(TileKind::Rubble, Material::None);
         }
 
@@ -1935,7 +1939,9 @@ impl CombatWorld for ResidentialBlock {
         let (new_kind, sound_radius, light_changed) = match old_kind {
             TileKind::Window => (TileKind::BrokenWindow, 8.5, false),
             TileKind::Streetlight => (TileKind::BrokenStreetlight, 9.5, true),
-            TileKind::Door { open, .. } | TileKind::GarageDoor { open, .. } => (TileKind::Rubble, 7.5, !open),
+            TileKind::Door { open, .. } | TileKind::GarageDoor { open, .. } => {
+                (TileKind::Rubble, 7.5, !open)
+            }
             TileKind::Prop(prop) => (
                 TileKind::Rubble,
                 7.5,
@@ -2002,8 +2008,14 @@ impl CombatWorld for ResidentialBlock {
         };
         let now_open = !open;
         cell.kind = match cell.kind {
-            TileKind::Door { .. } => TileKind::Door { open: now_open, exterior },
-            TileKind::GarageDoor { segment, .. } => TileKind::GarageDoor { open: now_open, segment },
+            TileKind::Door { .. } => TileKind::Door {
+                open: now_open,
+                exterior,
+            },
+            TileKind::GarageDoor { segment, .. } => TileKind::GarageDoor {
+                open: now_open,
+                segment,
+            },
             _ => unreachable!(),
         };
         self.terrain_version += 1;
@@ -2472,9 +2484,18 @@ mod tests {
                                 );
                             }
                             TileKind::GarageDoor { .. } => {
-                                let open = matches!(block.tile_kind(tile), TileKind::GarageDoor { open: true, .. });
+                                let open = matches!(
+                                    block.tile_kind(tile),
+                                    TileKind::GarageDoor { open: true, .. }
+                                );
                                 block.toggle_door(tile);
-                                assert_eq!(matches!(block.tile_kind(tile), TileKind::GarageDoor { open: true, .. }), !open);
+                                assert_eq!(
+                                    matches!(
+                                        block.tile_kind(tile),
+                                        TileKind::GarageDoor { open: true, .. }
+                                    ),
+                                    !open
+                                );
                             }
                             TileKind::Window => {
                                 let info = block.tile_render_info(tile.pos(), fl).unwrap();

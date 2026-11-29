@@ -656,10 +656,17 @@ impl PlacedStructure {
                 let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 dirs.into_iter().find_map(|(du, dv)| {
                     let center = LocalCell::new(local.u + du, local.v + dv, local.floor);
-                    (matches!(self.blueprint.cell(center)?.kind, BlueprintKind::GarageDoor { segment: 1 })
-                        && self.blueprint.doors.iter().any(|door| door.cell == center))
-                    .then(|| self.blueprint.doors.iter().find(|door| door.cell == center)
-                        .map(|door| self.transform.world_axis(door.tangent)))
+                    (matches!(
+                        self.blueprint.cell(center)?.kind,
+                        BlueprintKind::GarageDoor { segment: 1 }
+                    ) && self.blueprint.doors.iter().any(|door| door.cell == center))
+                    .then(|| {
+                        self.blueprint
+                            .doors
+                            .iter()
+                            .find(|door| door.cell == center)
+                            .map(|door| self.transform.world_axis(door.tangent))
+                    })
                     .flatten()
                 })
             })
@@ -958,11 +965,15 @@ impl BlueprintGrid {
             }
             let garage_wide = matches!(cell.kind, BlueprintKind::GarageDoor { segment: 1 })
                 && [-1, 1].into_iter().all(|sign| {
-                    self.cells.get(&LocalCell::new(
-                        door.cell.u + door.tangent.tangent().0 * sign,
-                        door.cell.v + door.tangent.tangent().1 * sign,
-                        door.cell.floor,
-                    )).is_some_and(|adjacent| matches!(adjacent.kind, BlueprintKind::GarageDoor { .. }))
+                    self.cells
+                        .get(&LocalCell::new(
+                            door.cell.u + door.tangent.tangent().0 * sign,
+                            door.cell.v + door.tangent.tangent().1 * sign,
+                            door.cell.floor,
+                        ))
+                        .is_some_and(|adjacent| {
+                            matches!(adjacent.kind, BlueprintKind::GarageDoor { .. })
+                        })
                 });
             let tangent = door.tangent.tangent();
             let normal = door.tangent.normal();

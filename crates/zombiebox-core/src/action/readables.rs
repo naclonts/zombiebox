@@ -12,6 +12,15 @@ pub enum ReadableId {
     CraftsmanNote = 5,
     GroceryNotice = 6,
     FuelPrices = 7,
+    RoadDowntownLeft = 8,
+    RoadDowntownStraight = 9,
+    RoadDowntownRight = 10,
+    RoadHospitalLeft = 11,
+    RoadHospitalStraight = 12,
+    RoadHospitalRight = 13,
+    RoadLakeLeft = 14,
+    RoadLakeStraight = 15,
+    RoadLakeRight = 16,
 }
 
 impl ReadableId {
@@ -24,6 +33,15 @@ impl ReadableId {
             5 => Some(Self::CraftsmanNote),
             6 => Some(Self::GroceryNotice),
             7 => Some(Self::FuelPrices),
+            8 => Some(Self::RoadDowntownLeft),
+            9 => Some(Self::RoadDowntownStraight),
+            10 => Some(Self::RoadDowntownRight),
+            11 => Some(Self::RoadHospitalLeft),
+            12 => Some(Self::RoadHospitalStraight),
+            13 => Some(Self::RoadHospitalRight),
+            14 => Some(Self::RoadLakeLeft),
+            15 => Some(Self::RoadLakeStraight),
+            16 => Some(Self::RoadLakeRight),
             _ => None,
         }
     }
@@ -36,6 +54,15 @@ impl ReadableId {
             Self::CraftsmanNote => "Craftsman house note",
             Self::GroceryNotice => "Market notice",
             Self::FuelPrices => "Fuel prices",
+            Self::RoadDowntownLeft | Self::RoadDowntownStraight | Self::RoadDowntownRight => {
+                "Road directions: Downtown"
+            }
+            Self::RoadHospitalLeft | Self::RoadHospitalStraight | Self::RoadHospitalRight => {
+                "Road directions: Hospital"
+            }
+            Self::RoadLakeLeft | Self::RoadLakeStraight | Self::RoadLakeRight => {
+                "Road directions: Lake"
+            }
         }
     }
     pub const fn body(self) -> &'static str {
@@ -56,6 +83,15 @@ impl ReadableId {
                 "Porch light stays on. The spare key is under the kitchen sink, and the pantry is stocked."
             }
             Self::FuelPrices => "Fuel unavailable. Pay inside.",
+            Self::RoadDowntownLeft => "Downtown: turn left at the marked junction.",
+            Self::RoadDowntownStraight => "Downtown: continue straight at the marked junction.",
+            Self::RoadDowntownRight => "Downtown: turn right at the marked junction.",
+            Self::RoadHospitalLeft => "Hospital: turn left at the marked junction.",
+            Self::RoadHospitalStraight => "Hospital: continue straight at the marked junction.",
+            Self::RoadHospitalRight => "Hospital: turn right at the marked junction.",
+            Self::RoadLakeLeft => "Lake: turn left at the marked junction.",
+            Self::RoadLakeStraight => "Lake: continue straight at the marked junction.",
+            Self::RoadLakeRight => "Lake: turn right at the marked junction.",
             Self::GroceryNotice => {
                 "Store closed at dusk. Take only what you need, and keep the loading door clear."
             }
@@ -70,6 +106,15 @@ impl ReadableId {
             Self::CraftsmanNote => c"Craftsman house note",
             Self::GroceryNotice => c"Market notice",
             Self::FuelPrices => c"Fuel prices",
+            Self::RoadDowntownLeft | Self::RoadDowntownStraight | Self::RoadDowntownRight => {
+                c"Road directions: Downtown"
+            }
+            Self::RoadHospitalLeft | Self::RoadHospitalStraight | Self::RoadHospitalRight => {
+                c"Road directions: Hospital"
+            }
+            Self::RoadLakeLeft | Self::RoadLakeStraight | Self::RoadLakeRight => {
+                c"Road directions: Lake"
+            }
         }
     }
     pub const fn body_c(self) -> &'static std::ffi::CStr {
@@ -81,6 +126,15 @@ impl ReadableId {
             Self::CraftsmanNote => c"Porch light stays on. The spare key is under the kitchen sink, and the pantry is stocked.",
             Self::FuelPrices => c"Fuel unavailable. Pay inside.",
             Self::GroceryNotice => c"Store closed at dusk. Take only what you need, and keep the loading door clear.",
+            Self::RoadDowntownLeft => c"Downtown: turn left at the marked junction.",
+            Self::RoadDowntownStraight => c"Downtown: continue straight at the marked junction.",
+            Self::RoadDowntownRight => c"Downtown: turn right at the marked junction.",
+            Self::RoadHospitalLeft => c"Hospital: turn left at the marked junction.",
+            Self::RoadHospitalStraight => c"Hospital: continue straight at the marked junction.",
+            Self::RoadHospitalRight => c"Hospital: turn right at the marked junction.",
+            Self::RoadLakeLeft => c"Lake: turn left at the marked junction.",
+            Self::RoadLakeStraight => c"Lake: continue straight at the marked junction.",
+            Self::RoadLakeRight => c"Lake: turn right at the marked junction.",
         }
     }
 }

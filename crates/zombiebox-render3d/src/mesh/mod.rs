@@ -87,6 +87,12 @@ impl MaterialFlags {
     pub const CUTAWAY_EXEMPT: Self = Self(1 << 3);
     /// Keeps first-person held meshes in front of scene geometry while retaining their own depth.
     pub const FIRST_PERSON_HELD: Self = Self(1 << 4);
+    /// Procedural county pavement, distinct from decals and authored surfaces.
+    pub const ASPHALT: Self = Self(1 << 5);
+    /// Procedural concrete sidewalk.
+    pub const CONCRETE: Self = Self(1 << 6);
+    /// Procedural gravel shoulder.
+    pub const SHOULDER: Self = Self(1 << 7);
 
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {

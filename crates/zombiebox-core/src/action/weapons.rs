@@ -199,6 +199,24 @@ impl Inventory {
         }
     }
 
+    pub(super) fn for_new_run() -> Self {
+        let mut inventory = Self::new();
+        if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") == Some("1") {
+            const STARTING_AMMO: u16 = 20;
+            inventory.equipped = Some(Weapon::Axe);
+            for spec in WEAPON_SPECS {
+                let slot = spec.weapon.slot();
+                inventory.owned_mask |= spec.weapon.bit();
+                if spec.mag_capacity > 0 {
+                    let loaded = STARTING_AMMO.min(u16::from(spec.mag_capacity));
+                    inventory.mag[slot] = loaded as u8;
+                    inventory.reserve[slot] = STARTING_AMMO - loaded;
+                }
+            }
+        }
+        inventory
+    }
+
     #[inline]
     pub fn has_weapon(&self, w: Weapon) -> bool {
         (self.owned_mask & w.bit()) != 0
@@ -259,11 +277,11 @@ impl Inventory {
             let to_mag = total_available.min(missing_in_mag) as u8;
             self.mag[slot] += to_mag;
             let leftover = total_available.saturating_sub(to_mag as u16);
-            self.reserve[slot] = leftover.min(spec.max_reserve);
+            // Looting must preserve existing ammo above the normal reserve cap.
+            let remaining_reserve = self.reserve[slot].saturating_sub(u16::from(to_mag));
+            self.reserve[slot] = leftover.min(spec.max_reserve.max(remaining_reserve));
         } else if amount > 0 {
-            self.reserve[slot] = self.reserve[slot]
-                .saturating_add(amount)
-                .min(spec.max_reserve);
+            self.reserve[slot] += amount.min(spec.max_reserve.saturating_sub(self.reserve[slot]));
         }
     }
 

@@ -303,9 +303,13 @@ fn road_profiles(town: &TownPlan, heights: &[f32]) -> Vec<Vec<f32>> {
                 (a + (b - a) * u) * (1.0 - v) + (c + (d - c) * u) * v
             })
             .collect();
-        let grade = match road.class {
-            RoadClass::Arterial => 0.060,
-            _ => 0.10,
+        let grade = if town.highway_extension == Some(index) {
+            0.060
+        } else {
+            match road.class {
+                RoadClass::Arterial => 0.060,
+                _ => 0.10,
+            }
         };
         let step = |i: usize| {
             let [ax, ay] = line[i - 1];
@@ -355,7 +359,8 @@ fn road_target(
             };
             let road = &town.roads[cell.road_index];
             let profile = &profiles[cell.road_index];
-            if road.class == RoadClass::Arterial {
+            if road.class == RoadClass::Arterial || town.highway_extension == Some(cell.road_index)
+            {
                 // Per-axis bounds cover the full gradient of either triangle.
                 max_step = max_step.min(0.063);
             }
@@ -367,7 +372,11 @@ fn road_target(
                 let [ax, ay] = road.continuous_centerline[j];
                 let [bx, by] = road.continuous_centerline[j + 1];
                 let (dx, dy) = (bx - ax, by - ay);
-                let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                let len2 = dx * dx + dy * dy;
+                if len2 < 1e-8 {
+                    continue;
+                }
+                let t = (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0);
                 let distance = (x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2);
                 let in_bulb = road.turnaround.is_some_and(|p| {
                     (x - p.x as f32).abs() <= 2.5 && (y - p.y as f32).abs() <= 2.5
@@ -379,10 +388,16 @@ fn road_target(
                     profile[j] + (profile[j + 1] - profile[j]) * t
                 };
                 if best.is_none_or(|(road_index, d, _)| {
-                    let priority = |i: usize| match town.roads[i].class {
-                        RoadClass::Arterial => 0,
-                        RoadClass::Collector => 1,
-                        RoadClass::Local => 2,
+                    let priority = |i: usize| {
+                        if i == 0 || town.highway_extension == Some(i) {
+                            0
+                        } else {
+                            match town.roads[i].class {
+                                RoadClass::Arterial => 0,
+                                RoadClass::Collector => 1,
+                                RoadClass::Local => 2,
+                            }
+                        }
                     };
                     priority(cell.road_index) < priority(road_index)
                         || (priority(cell.road_index) == priority(road_index)

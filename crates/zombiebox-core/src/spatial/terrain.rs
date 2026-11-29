@@ -88,6 +88,18 @@ impl TerrainGrid {
         if !(0..=WORLD_SIZE).contains(&gx) || !(0..=WORLD_SIZE).contains(&gy) {
             return None;
         }
+        // Steep riverbed corners can form a sharp saddle where a central
+        // difference points below an incident triangle. Keep the shared
+        // normal upright around those cliffs so both adjacent chunks shade
+        // the same upward-facing surface.
+        let center = self.height_unchecked(gx, gy);
+        for y in (gy - 2).max(0)..=(gy + 2).min(WORLD_SIZE) {
+            for x in (gx - 2).max(0)..=(gx + 2).min(WORLD_SIZE) {
+                if (self.height_unchecked(x, y) - center).abs() > 1.5 {
+                    return Some(Vec3::Z);
+                }
+            }
+        }
         let x0 = (gx - 1).max(0);
         let x1 = (gx + 1).min(WORLD_SIZE);
         let y0 = (gy - 1).max(0);

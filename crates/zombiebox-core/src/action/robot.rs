@@ -3,14 +3,13 @@
 use crate::spatial::{BodyShape, BodyState, Vec2, Vec3};
 
 use super::ai::{self, Monster, Pathfinder};
-use super::types::{mix64, CombatWorld, MonsterId, MonsterKind, NoiseEvent, Pose, Tile3D};
+use super::types::{CombatWorld, MonsterId, MonsterKind, NoiseEvent, Pose, Tile3D, mix64};
 
 use super::vehicles::MPH_PER_UNIT_PER_SECOND;
 
 /// Matches the 70% visual scale used by the Spot presentation.
 const ROBOT_SCALE: f32 = 0.7;
-pub(super) const ROBOT_SHAPE: BodyShape =
-    BodyShape::new(0.28 * ROBOT_SCALE, 0.58 * ROBOT_SCALE);
+pub(super) const ROBOT_SHAPE: BodyShape = BodyShape::new(0.28 * ROBOT_SCALE, 0.58 * ROBOT_SCALE);
 pub(super) const ROBOT_MAX_HEALTH: u8 = 6;
 /// Top travel speed, in world units per second (60 mph).
 const SPEED: f32 = 60.0 / MPH_PER_UNIT_PER_SECOND;

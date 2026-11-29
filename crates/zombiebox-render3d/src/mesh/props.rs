@@ -388,6 +388,14 @@ pub fn build_chunk_props_mesh(chunk: &ChunkSnapshot) -> MeshBuffer {
                     && cell.orientation == WallOrientation::AlongY
                 {
                     slope_rotation * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)
+                } else if matches!(cell.kind, TileKind::Streetlight) {
+                    chunk
+                        .road
+                        .as_ref()
+                        .and_then(|r| r.chunk.lamps.iter().find(|lamp| lamp.tile == tile.pos))
+                        .map_or(slope_rotation, |lamp| {
+                            Quat::from_rotation_y(-lamp.facing[1].atan2(lamp.facing[0]))
+                        })
                 } else {
                     slope_rotation
                 };
@@ -400,6 +408,14 @@ pub fn build_chunk_props_mesh(chunk: &ChunkSnapshot) -> MeshBuffer {
     // props are omitted here and emitted as dynamic instances by Presentation.
     let library = PropMeshLibrary::shared();
     for view in &chunk.static_props {
+        if chunk.road.as_ref().is_some_and(|r| {
+            r.chunk
+                .signs
+                .iter()
+                .any(|s| s.tile == view.anchor.tile.pos())
+        }) {
+            continue;
+        }
         let Some(mesh) = library.get(view.id, view.state) else {
             continue;
         };
@@ -423,6 +439,43 @@ pub fn build_chunk_props_mesh(chunk: &ChunkSnapshot) -> MeshBuffer {
             vertex.meta = meta.pack();
         }
         out.append_transformed(&mesh, PropMeshLibrary::transform(view));
+    }
+    if let Some(road) = &chunk.road {
+        use zombiebox_core::roads::{RoadArrow, RoadDestination};
+        for sign in &road.chunk.signs {
+            let x = (sign.tile.x - origin.x) as usize;
+            let y = (sign.tile.y - origin.y) as usize;
+            if x >= CHUNK_SIZE as usize || y >= CHUNK_SIZE as usize {
+                continue;
+            }
+            let h = &chunk.terrain.heights;
+            let (height, _, _) =
+                sample_quad_00_11(h[y][x], h[y][x + 1], h[y + 1][x], h[y + 1][x + 1], 0.5, 0.5);
+            let destination = match sign.destination {
+                RoadDestination::Downtown => "DOWNTOWN",
+                RoadDestination::Hospital => "HOSPITAL",
+                RoadDestination::Lake => "LAKE",
+            };
+            let arrow = match sign.arrow {
+                RoadArrow::Left => '←',
+                RoadArrow::Straight => '↑',
+                RoadArrow::Right => '→',
+            };
+            let panel = super::signage::build_sign(&format!("{destination} {arrow}"), 2.4);
+            let rotation = Quat::from_rotation_y(sign.facing[0].atan2(sign.facing[1]));
+            let position = Vec3::new(sign.tile.x as f32, height, sign.tile.y as f32);
+            let mut post = MeshBuilder::new();
+            cylinder(&mut post, Vec3::ZERO, 0.055, 1.8, METAL);
+            out.append_transformed(&post.build(), Mat4::from_translation(position));
+            out.append_transformed(
+                &panel,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::splat(2.0),
+                    rotation,
+                    position + Vec3::Y * 1.45,
+                ),
+            );
+        }
     }
     out
 }

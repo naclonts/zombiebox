@@ -11,6 +11,7 @@ def rustSources = rootProject.layout.projectDirectory.dir('../../..')
 def rustLibraries = layout.buildDirectory.dir('generated/zombiebox/jniLibs')
 def rustScript = rootProject.layout.projectDirectory.file('build-rust.sh')
 def jniSource = rootProject.layout.projectDirectory.file('zombiebox_jni.c')
+def debugLoadout = providers.environmentVariable('ZOMBIEBOX_DEBUG_LOADOUT').orElse('0')
 
 // The offline atlas and browser use the same renderer and controls.
 def surveyAssets = tasks.register('copyCountyAssets', Sync) {
@@ -52,10 +53,12 @@ def buildZombieboxRust = tasks.register('buildZombieboxRust', Exec) {
     })
     inputs.file(jniSource)
     inputs.property('abis', zombieboxAbis.join(','))
+    inputs.property('debugLoadout', debugLoadout)
     outputs.dir(rustLibraries)
     commandLine(['bash', rustScript.asFile.absolutePath, rustLibraries.get().asFile.absolutePath] + zombieboxAbis.toList())
     doFirst {
         environment('ANDROID_HOME', androidComponents.sdkComponents.sdkDirectory.get().asFile.absolutePath)
+        environment('ZOMBIEBOX_DEBUG_LOADOUT', debugLoadout.get())
     }
 }
 

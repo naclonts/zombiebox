@@ -68,6 +68,7 @@ pub struct TownPlan {
     pub local_junction: Position,
     pub turnaround: Position,
     raster: BTreeMap<(i32, i32), RoadCell>,
+    pub highway_extension: Option<usize>,
 }
 
 impl TownPlan {
@@ -151,7 +152,7 @@ impl TownPlan {
                 }
             }
             if has_arterial_curvature(&continuous)
-                && let Some(score) = score_path(&points, bounds, &sample)
+                && let Some(score) = score_path_radius(&points, bounds, &sample, 5)
             {
                 candidates.push((
                     score
@@ -265,6 +266,7 @@ impl TownPlan {
                     local_junction,
                     turnaround,
                     raster: BTreeMap::new(),
+                    highway_extension: None,
                 };
                 plan.rasterize();
                 if plan.raster().all(|(p, _)| {
@@ -284,15 +286,21 @@ impl TownPlan {
         // priority at intersections; within a road the closest segment wins.
         let mut distances = BTreeMap::<(i32, i32), f32>::new();
         let mut road_order: Vec<_> = (0..self.roads.len()).collect();
-        road_order.sort_by_key(|&i| match self.roads[i].class {
-            RoadClass::Arterial => 0,
-            RoadClass::Collector => 1,
-            RoadClass::Local => 2,
+        road_order.sort_by_key(|&i| {
+            if i == 0 || self.highway_extension == Some(i) {
+                0
+            } else {
+                match self.roads[i].class {
+                    RoadClass::Arterial => 0,
+                    RoadClass::Collector => 1,
+                    RoadClass::Local => 2,
+                }
+            }
         });
         for road_index in road_order {
             let road = &self.roads[road_index];
-            let radius: f32 = if road.class == RoadClass::Arterial {
-                2.5
+            let radius: f32 = if road_index == 0 || self.highway_extension == Some(road_index) {
+                4.5
             } else {
                 2.0
             };
@@ -418,6 +426,12 @@ impl TownPlan {
         self.raster.clear();
         self.rasterize();
         true
+    }
+
+    pub(crate) fn mark_highway_extension(&mut self, index: usize) {
+        self.highway_extension = Some(index);
+        self.raster.clear();
+        self.rasterize();
     }
 
     pub fn road_at(&self, p: Position) -> Option<RoadCell> {
@@ -559,12 +573,21 @@ fn score_path(
     bounds: GridRect,
     sample: &impl Fn(Position) -> Option<NaturalTerrainSample>,
 ) -> Option<f32> {
+    score_path_radius(path, bounds, sample, 2)
+}
+
+fn score_path_radius(
+    path: &[Position],
+    bounds: GridRect,
+    sample: &impl Fn(Position) -> Option<NaturalTerrainSample>,
+    radius: i32,
+) -> Option<f32> {
     let mut score = 0.0;
     let mut previous: Option<f32> = None;
     for (i, &p) in path.iter().enumerate() {
         // Check the entire road footprint for water, including its shoulders.
-        for oy in -2..=2 {
-            for ox in -2..=2 {
+        for oy in -radius..=radius {
+            for ox in -radius..=radius {
                 let q = Position::new(p.x + ox, p.y + oy);
                 if !bounds.contains(q) {
                     return None;

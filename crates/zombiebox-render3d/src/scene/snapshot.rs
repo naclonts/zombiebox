@@ -7,6 +7,110 @@ use zombiebox_core::{
 };
 
 use crate::coords::{ChunkCoord, RenderAabb, SimVec3};
+use zombiebox_core::roads::{RoadChunk, RoadProfile, RoadTile};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoadSnapshot {
+    pub chunk: RoadChunk,
+    pub tiles: Vec<Option<RoadTile>>,
+    pub profiles: Vec<(u64, RoadProfile)>,
+}
+
+fn sample_roads(world: &World, coord: ChunkCoord) -> Option<RoadSnapshot> {
+    let layout = world.road_layout()?;
+    let chunk = layout
+        .chunk(coord.cx, coord.cy)
+        .cloned()
+        .unwrap_or_default();
+    let origin = coord.min_tile();
+    let mut tiles = Vec::with_capacity((CHUNK_SIZE * CHUNK_SIZE) as usize);
+    for y in 0..CHUNK_SIZE {
+        for x in 0..CHUNK_SIZE {
+            tiles.push(layout.tile(Position::new(origin.x + x, origin.y + y)));
+        }
+    }
+    let mut profiles = Vec::new();
+    for segment in &chunk.segments {
+        if !profiles.iter().any(|(id, _)| *id == segment.route_id) {
+            if let Some(route) = layout.route(segment.route_id) {
+                profiles.push((segment.route_id, route.profile));
+            }
+        }
+    }
+    Some(RoadSnapshot {
+        chunk,
+        tiles,
+        profiles,
+    })
+}
+
+fn hash_roads(h: &mut Fnv1a64, roads: &Option<RoadSnapshot>) {
+    h.write_bool(roads.is_some());
+    let Some(roads) = roads else {
+        return;
+    };
+    h.write_u32(roads.tiles.len() as u32);
+    for tile in &roads.tiles {
+        h.write_bool(tile.is_some());
+        if let Some(tile) = tile {
+            h.write_u64(tile.route_id);
+            h.write_bool(tile.bridge);
+            h.write_bool(tile.junction);
+            h.write_bool(tile.turnaround);
+        }
+    }
+    h.write_u32(roads.profiles.len() as u32);
+    for (id, profile) in &roads.profiles {
+        h.write_u64(*id);
+        h.write_u8(profile.lanes_forward);
+        h.write_u8(profile.lanes_reverse);
+        h.write_f32(profile.lane_width);
+        h.write_f32(profile.shoulder_width);
+    }
+    let c = &roads.chunk;
+    h.write_u32(c.segments.len() as u32);
+    for s in &c.segments {
+        h.write_u64(s.route_id);
+        for v in s.a.into_iter().chain(s.b) {
+            h.write_f32(v);
+        }
+        h.write_f32(s.start_distance);
+        h.write_f32(s.end_distance);
+    }
+    h.write_u32(c.sidewalks.len() as u32);
+    for s in &c.sidewalks {
+        h.write_i32(s.tile.x);
+        h.write_i32(s.tile.y);
+        h.write_bool(s.curb_cut);
+    }
+    h.write_u32(c.lamps.len() as u32);
+    for l in &c.lamps {
+        h.write_i32(l.tile.x);
+        h.write_i32(l.tile.y);
+        for v in l.facing {
+            h.write_f32(v);
+        }
+    }
+    h.write_u32(c.signs.len() as u32);
+    for s in &c.signs {
+        h.write_u64(s.id);
+        h.write_i32(s.tile.x);
+        h.write_i32(s.tile.y);
+        for v in s.facing {
+            h.write_f32(v);
+        }
+        h.write_u8(s.destination as u8);
+        h.write_u8(s.arrow as u8);
+    }
+    h.write_u32(c.crosswalks.len() as u32);
+    for p in &c.crosswalks {
+        h.write_i32(p.tile.x);
+        h.write_i32(p.tile.y);
+        for v in p.facing {
+            h.write_f32(v);
+        }
+    }
+}
 
 pub const CHUNK_HALO_SIDE: usize = CHUNK_SIZE as usize + 2; // 18
 pub const CHUNK_HALO_LEN: usize = CHUNK_HALO_SIDE * CHUNK_HALO_SIDE; // 324
@@ -225,6 +329,7 @@ pub struct ChunkSnapshot {
     /// Non-searchable props owned by this chunk. Searchable/container props
     /// stay dynamic and are intentionally excluded from static fingerprints.
     pub static_props: Vec<PropView>,
+    pub road: Option<RoadSnapshot>,
     /// `true` if any core `16 × 16` tile has `floor_count > 0` or `terrain.has_terrain`.
     pub has_renderable_content: bool,
     pub min_sim_z: f32,
@@ -810,6 +915,7 @@ pub fn hash_chunk_static_state(snapshot: &ChunkSnapshot) -> u64 {
     for p in &snapshot.static_props {
         hash_static_prop(&mut h, p);
     }
+    hash_roads(&mut h, &snapshot.road);
     h.finish()
 }
 
@@ -918,6 +1024,8 @@ pub fn compute_chunk_fingerprint_from_game(game: &ActionGame, coord: ChunkCoord)
         hash_static_prop(&mut h, p);
     }
 
+    hash_roads(&mut h, &sample_roads(world, coord));
+
     h.finish()
 }
 
@@ -987,6 +1095,7 @@ pub fn build_chunk_snapshot(game: &ActionGame, coord: ChunkCoord, revision: u64)
         tiles: tiles.into_boxed_slice().try_into().unwrap(),
         buildings,
         static_props,
+        road: sample_roads(world, coord),
         has_renderable_content,
         min_sim_z: min_sim_z - 0.5,
         max_sim_z: max_sim_z + 1.0,

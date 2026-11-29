@@ -227,7 +227,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    var lit_rgb = in.color.rgb;
+    var surface_rgb = in.color.rgb;
+    // Chunk vertices are camera-relative; restore the stable world coordinate
+    // before sampling surface detail so it does not slide as the origin moves.
+    let surface_pos = in.world_pos.xz + camera.render_origin.xz;
+    let detail = 1.0 - smoothstep(24.0, 90.0, distance(in.world_pos, camera.eye_pos.xyz));
+    if (flags & 224u) != 0u {
+        let grain = fract(sin(dot(floor(surface_pos * 11.0), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+        let broad_variation = sin(surface_pos.x * 0.31 + sin(surface_pos.y * 0.17)) * 0.5;
+        if (flags & 32u) != 0u {
+            surface_rgb *= 1.0 + detail * grain * 0.10 + broad_variation * 0.035;
+        } else if (flags & 128u) != 0u {
+            surface_rgb *= 1.0 + detail * grain * 0.17 + broad_variation * 0.025;
+        } else {
+            surface_rgb *= 1.0 + detail * grain * 0.035;
+            surface_rgb *= 1.0 - smoothstep(0.47, 0.50, max(abs(fract(surface_pos.x) - 0.5), abs(fract(surface_pos.y) - 0.5))) * 0.10;
+        }
+    }
+    var lit_rgb = surface_rgb;
     if (flags & 1u) == 0u {
         let N = normalize(in.normal);
         let hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
@@ -266,7 +283,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let actor_min = vec3<f32>(80.0 / 128.0, 84.0 / 128.0, 94.0 / 128.0) * lighting.ground_ambient.w;
             total_light = max(total_light, actor_min);
         }
-        lit_rgb = in.color.rgb * total_light;
+        lit_rgb = surface_rgb * total_light;
     }
 
     let emissive_u8 = (in.inst_fx.x >> 8u) & 0xFFu;

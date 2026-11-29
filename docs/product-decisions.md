@@ -91,6 +91,9 @@ For visual changes, use Birch Street (and, as new regions and vehicles land, rep
 - [ ] **Improve procedural road realism.** Widen the main highway to four lanes with shoulders. Add highway signs with visible destinations and arrows and a contextual `Read` action. Add streetlights along the highway and selected streets, sidewalks on main city streets, and distinct asphalt, shoulder, and sidewalk textures.
   - **Completion checks.** Ride the widened highway through curves, junctions, and a highway bridge. Check that yellow separates opposing traffic and dashed white separates lanes traveling in the same direction. Check that lamps face the road, sidewalks stay walkable through driveways, and both the sign face and `Read` give matching directions on browser and Android after a chunk revisit. [Road realism plan](proc-gen/road-realism-plan.md#completion-checks)
 - [ ] Add lights in buildings (warm overheads in houses, cool flourescents in stores and other public spaces)
+- [ ] Add textures to buildings
+  - eg wood / brick / etc painted houses; grocery store and gas station textures
+- [ ] glass sliding doors for store buildings
 
 
 ### Bugs to fix

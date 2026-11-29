@@ -42,11 +42,13 @@ fn searching_a_container_preserves_its_state_and_keeps_chunks_clean() {
 
     let mut scene = SceneManager::new();
     let initial = scene.prepare_at_focus(&game, approach.pos(), 0.0);
-    assert!(initial
-        .dynamic
-        .props
-        .iter()
-        .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Closed }));
+    assert!(
+        initial
+            .dynamic
+            .props
+            .iter()
+            .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Closed })
+    );
     assert_eq!(game.hud().interact_prompt, InteractPrompt::Search);
     let before = game.hud().pistol_reserve;
     game.step(ActionInput {
@@ -60,11 +62,13 @@ fn searching_a_container_preserves_its_state_and_keeps_chunks_clean() {
 
     let searched = scene.prepare_at_focus(&game, approach.pos(), 0.0);
     assert!(searched.dirty_chunks.is_empty());
-    assert!(searched
-        .dynamic
-        .props
-        .iter()
-        .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Opened }));
+    assert!(
+        searched
+            .dynamic
+            .props
+            .iter()
+            .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Opened })
+    );
     game.step(ActionInput {
         interact: true,
         ..Default::default()
@@ -83,18 +87,22 @@ fn searching_a_container_preserves_its_state_and_keeps_chunks_clean() {
         .unwrap();
     let far = game.teleport(Tile3D::from_pos(far, 0)).unwrap();
     let departed = scene.prepare_at_focus(&game, Position::new(far.x, far.y), 0.0);
-    assert!(!departed
-        .dynamic
-        .props
-        .iter()
-        .any(|p| p.anchor_uid == prop.anchor_uid));
+    assert!(
+        !departed
+            .dynamic
+            .props
+            .iter()
+            .any(|p| p.anchor_uid == prop.anchor_uid)
+    );
     assert_eq!(game.teleport(approach), Some(approach));
     let revisited = scene.prepare_at_focus(&game, approach.pos(), 0.0);
-    assert!(revisited
-        .dynamic
-        .props
-        .iter()
-        .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Opened }));
+    assert!(
+        revisited
+            .dynamic
+            .props
+            .iter()
+            .any(|p| { p.anchor_uid == prop.anchor_uid && p.state == PropState::Opened })
+    );
 }
 
 #[test]
@@ -219,9 +227,11 @@ fn event_driven_static_props_dirty_only_their_owner_chunk() {
         .snapshot
         .static_props
         .clone();
-    assert!(baseline_props
-        .iter()
-        .all(|view| view.anchor_uid != prop.anchor_uid));
+    assert!(
+        baseline_props
+            .iter()
+            .all(|view| view.anchor_uid != prop.anchor_uid)
+    );
 
     assert!(game.add_prop_fixture(prop));
     let inserted = scene.prepare_at_focus(&game, start.pos(), 0.0);
@@ -233,11 +243,13 @@ fn event_driven_static_props_dirty_only_their_owner_chunk() {
             .collect::<Vec<_>>(),
         vec![owner],
     );
-    assert!(inserted.dirty_chunks[0]
-        .snapshot
-        .static_props
-        .iter()
-        .any(|view| view.anchor_uid == prop.anchor_uid));
+    assert!(
+        inserted.dirty_chunks[0]
+            .snapshot
+            .static_props
+            .iter()
+            .any(|view| view.anchor_uid == prop.anchor_uid)
+    );
 
     assert!(game.damage_tile(at, DamageKind::RocketBlast).is_some());
     let destroyed = scene.prepare_at_focus(&game, start.pos(), 0.0);

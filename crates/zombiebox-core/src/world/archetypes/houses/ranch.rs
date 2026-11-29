@@ -275,15 +275,13 @@ fn ranch_house_with_width(
 
     let public_door = ranch_public_door(arrangement);
     let garage_door = ranch_garage_door();
-    for (cell, tangent, kind, connects, wing) in [
-        (
-            public_door,
-            DoorAxis::AlongX,
-            DoorKind::Exterior,
-            (SpaceId::Exterior, SpaceId::Room(entry)),
-            0,
-        ),
-    ] {
+    for (cell, tangent, kind, connects, wing) in [(
+        public_door,
+        DoorAxis::AlongX,
+        DoorKind::Exterior,
+        (SpaceId::Exterior, SpaceId::Room(entry)),
+        0,
+    )] {
         add_house_door(&mut bp, cell, tangent, kind, connects, wing);
     }
     for (u, v, room_a, room_b) in [

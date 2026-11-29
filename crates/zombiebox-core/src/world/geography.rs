@@ -731,7 +731,7 @@ pub(super) fn generate_ribbon(
                 Position::new(a.x.min(b.x), a.y.min(b.y)),
                 Position::new(a.x.max(b.x), a.y.max(b.y)),
             );
-            let portals = [plan.point(x0 + 3, y0 + 75), plan.point(x0 + 215, y0 + 75)];
+            let portals = [plan.point(x0 + 5, y0 + 75), plan.point(x0 + 213, y0 + 75)];
             let town = TownPlan::build(seed, bounds, portals, |p| natural_field.sample(p))?;
             Some((
                 town,
@@ -811,7 +811,7 @@ pub(super) fn generate_ribbon(
     let arterial_y = town_y0 + 75;
     plan.extension_line(
         tiles,
-        (town_x0 + 3, arterial_y),
+        (town_x0 + 5, arterial_y),
         (base_x + 10, base_y),
         Ground::Road,
     );
@@ -822,7 +822,7 @@ pub(super) fn generate_ribbon(
     let mountain = plan.point(trail_x, trail_y);
     plan.extension_line(
         tiles,
-        (town_x0 + 3, arterial_y),
+        (town_x0 + 5, arterial_y),
         (55, pass_y),
         Ground::Trail,
     );
@@ -853,11 +853,11 @@ pub(super) fn generate_ribbon(
     let mut crossing_options = Vec::new();
     for delta in -40..=40 {
         let y = arterial_y + delta;
-        if !(2..WORLD_SIZE - 2).contains(&y) {
+        if !(4..WORLD_SIZE - 4).contains(&y) {
             continue;
         }
-        let rows: Vec<_> = (y - 2..=y + 2).filter_map(river_interval).collect();
-        if rows.len() == 5 && rows.iter().all(|r| *r == rows[0]) {
+        let rows: Vec<_> = (y - 4..=y + 4).filter_map(river_interval).collect();
+        if rows.len() == 9 && rows.iter().all(|r| *r == rows[0]) {
             crossing_options.push((delta.abs(), y, rows[0]));
         }
     }
@@ -867,18 +867,18 @@ pub(super) fn generate_ribbon(
             let interval = river_interval(arterial_y).expect("river crosses the arterial shelf");
             (0, arterial_y, interval)
         });
-    let approach_west = ((arterial_y.min(crossing_y) - 2)..=(arterial_y.max(crossing_y) + 2))
+    let approach_west = ((arterial_y.min(crossing_y) - 5)..=(arterial_y.max(crossing_y) + 5))
         .filter_map(river_interval)
         .map(|(west, _)| west)
         .min()
         .unwrap_or(river_west)
-        - 2;
-    let bridge_east = river_east + 2;
+        - 5;
+    let bridge_east = river_east + 5;
     let equal_bank_rows = (crossing_y - 2..=crossing_y + 2)
         .all(|y| river_interval(y) == Some((river_west, river_east)));
     plan.extension_line(
         tiles,
-        (town_x0 + 215, arterial_y),
+        (town_x0 + 213, arterial_y),
         (approach_west, arterial_y),
         Ground::Road,
     );
@@ -922,7 +922,7 @@ pub(super) fn generate_ribbon(
     if town_plan.requested_morphology == TownMorphology::SplitBank && equal_bank_rows {
         let mut points = Vec::new();
         let vertices = [
-            (town_x0 + 215, arterial_y),
+            (town_x0 + 213, arterial_y),
             (approach_west, arterial_y),
             (approach_west, crossing_y),
             (bridge_east, crossing_y),
@@ -945,7 +945,10 @@ pub(super) fn generate_ribbon(
                 } else {
                     (a.0 + (b.0 - a.0) * i / steps, a.1 + (b.1 - a.1) * i / steps)
                 };
-                points.push(plan.point(p.0, p.1));
+                let point = plan.point(p.0, p.1);
+                if points.last() != Some(&point) {
+                    points.push(point);
+                }
             }
             if segment == 2 {
                 bridge_last = points.len().saturating_sub(1);
@@ -1016,7 +1019,7 @@ pub(super) fn generate_ribbon(
         if contour.len() >= 30 {
             let first = contour[0];
             let mut vertices = vec![
-                (town_x0 + 215, arterial_y),
+                (town_x0 + 213, arterial_y),
                 (first.0 - 8, arterial_y),
                 (first.0 - 8, first.1),
                 first,
@@ -1113,6 +1116,79 @@ pub(super) fn generate_ribbon(
             distant_parcel_rejected = true;
         }
     }
+
+    // Publish and grade the shared highway continuation, including its river deck.
+    // Keep the split-bank branch as a separate road; the highway owns their
+    // overlapping pavement and the branch continues beyond the crossing.
+    let vertices = [
+        (town_x0 + 213, arterial_y),
+        (approach_west, arterial_y),
+        (approach_west, crossing_y),
+        (bridge_east, crossing_y),
+    ];
+    let mut extension = Vec::new();
+    let mut first = 0;
+    let mut last = 0;
+    for (segment, pair) in vertices.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+        if segment == 2 {
+            first = extension.len().saturating_sub(1);
+        }
+        if steps == 0 {
+            continue;
+        }
+        for i in 0..=steps {
+            let p = plan.point(a.0 + (b.0 - a.0) * i / steps, a.1 + (b.1 - a.1) * i / steps);
+            if extension.last() != Some(&p) {
+                extension.push(p);
+            }
+        }
+        if segment == 2 {
+            last = extension.len().saturating_sub(1);
+        }
+    }
+    let parent_sample = town_plan.roads[0].continuous_centerline.len() - 1;
+    let index = town_plan.roads.len();
+    if town_plan.add_surveyed_route(
+        RoadClass::Collector,
+        0,
+        parent_sample,
+        extension,
+        Some(super::town_planner::BridgeSpan {
+            first_sample: first,
+            last_sample: last,
+        }),
+        false,
+    ) {
+        town_plan.mark_highway_extension(index);
+        for (p, cell) in town_plan.raster() {
+            if cell.road_index == index {
+                if let Some(i) = p.index() {
+                    tiles[i].ground = if tiles[i].water.is_some() {
+                        Ground::Bridge
+                    } else {
+                        Ground::Road
+                    };
+                }
+            }
+        }
+    }
+
+    // The western rural road is a narrower collector connected to the
+    // highway portal. Publish it too, so markings and junctions follow the
+    // same route that was stamped in the geography raster.
+    let a = (town_x0 + 5, arterial_y);
+    let b = (base_x + 10, base_y);
+    let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+    let mut western = Vec::new();
+    for i in 0..=steps {
+        let p = plan.point(a.0 + (b.0 - a.0) * i / steps, a.1 + (b.1 - a.1) * i / steps);
+        if western.last() != Some(&p) {
+            western.push(p);
+        }
+    }
+    town_plan.add_surveyed_route(RoadClass::Collector, 0, 0, western, None, false);
 
     let arterial_line = town_plan.roads[0].centerline.clone();
     let local_line = town_plan.roads[2].centerline.clone();
@@ -1280,7 +1356,7 @@ pub(super) fn generate_ribbon(
     let verge = plan.point(1, 0);
     let origin = plan.point(0, 0);
     let normal = (verge.x - origin.x, verge.y - origin.y);
-    let west_x = town_x0 + 3;
+    let west_x = town_x0 + 5;
     let mut houses = 0;
     for y in (arterial_y + 15)..base_y - 12 {
         let x = west_x + (base_x + 10 - west_x) * (y - arterial_y) / (base_y - arterial_y);

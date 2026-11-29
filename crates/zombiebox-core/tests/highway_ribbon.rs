@@ -115,7 +115,7 @@ fn default_world_has_repeatable_town_topology() {
             .count();
         match plan.morphology {
             TownMorphology::HighwayRibbon => {
-                assert_eq!(plan.roads.len(), 3, "seed {seed}");
+                assert!(plan.roads.len() >= 4, "seed {seed}");
                 assert_eq!(plan.roads[0].class, RoadClass::Arterial, "seed {seed}");
                 assert_eq!(plan.roads[1].class, RoadClass::Collector, "seed {seed}");
                 assert_eq!(plan.roads[2].class, RoadClass::Local, "seed {seed}");
@@ -124,7 +124,10 @@ fn default_world_has_repeatable_town_topology() {
                 assert!(arterials >= 2, "seed {seed}: crossing arterials")
             }
             TownMorphology::SplitBank => assert!(bridges >= 1, "seed {seed}: crossing span"),
-            TownMorphology::Lakeshore => assert_eq!(bridges, 0, "seed {seed}: dry shore road"),
+            TownMorphology::Lakeshore => assert!(
+                plan.roads[3].bridge.is_none(),
+                "seed {seed}: dry shore road"
+            ),
         }
         if !morphologies.contains(&plan.morphology) {
             morphologies.push(plan.morphology);
@@ -630,4 +633,95 @@ fn mounted_bike_reaches_the_local_turnaround_on_seed_42() {
         "town road return: heading {heading_before_turn:.2} -> {:.2}, local {local_return:.1}, collector {collector_return:.1}, arterial {arterial_return:.1}",
         mounted_heading(&game, id)
     );
+}
+
+#[test]
+fn published_highway_geometry_has_four_lanes_and_continuous_bridge_approach() {
+    for seed in [0, 1, 2, 7, 42] {
+        let world = World::new(seed);
+        let plan = world.town_plan().unwrap();
+        let layout = world.road_layout().unwrap();
+        let extension = plan
+            .highway_extension
+            .expect("surveyed highway continuation");
+        for route_id in [0, extension as u64] {
+            let profile = layout.route(route_id).unwrap().profile;
+            assert_eq!((profile.lanes_forward, profile.lanes_reverse), (2, 2));
+            assert_eq!(profile.lane_width * 4.0 + profile.shoulder_width * 2.0, 9.0);
+        }
+        for index in [0, extension] {
+            let line = &plan.roads[index].continuous_centerline;
+            for pair in line.windows(2).step_by(8) {
+                let dx = pair[1][0] - pair[0][0];
+                let dy = pair[1][1] - pair[0][1];
+                let length = dx.hypot(dy);
+                if length < 0.01 {
+                    continue;
+                }
+                for side in [-1.0, 1.0] {
+                    let p = Position::new(
+                        ((pair[0][0] + pair[1][0]) * 0.5 - side * dy / length * 3.5).round() as i32,
+                        ((pair[0][1] + pair[1][1]) * 0.5 + side * dx / length * 3.5).round() as i32,
+                    );
+                    assert!(
+                        is_public_road(&world, p),
+                        "seed {seed}: outer lane at {p:?}"
+                    );
+                }
+            }
+        }
+        let west = plan
+            .junctions
+            .iter()
+            .find(|j| {
+                j.parent_road == 0
+                    && j.parent_sample == 0
+                    && plan.roads[j.road].class == RoadClass::Collector
+            })
+            .unwrap();
+        for center in plan.roads[west.road].centerline.iter().step_by(5) {
+            for y in center.y - 2..=center.y + 2 {
+                for x in center.x - 2..=center.x + 2 {
+                    let p = Position::new(x, y);
+                    if world
+                        .tile_at(p)
+                        .is_some_and(|t| matches!(t.ground, Ground::Road | Ground::Bridge))
+                    {
+                        assert!(
+                            layout.tile(p).is_some(),
+                            "seed {seed}: unowned western pavement at {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let road = &plan.roads[extension];
+        let bridge = road.bridge.unwrap();
+        assert!(
+            (bridge.first_sample..=bridge.last_sample).any(|i| {
+                layout
+                    .tile(road.centerline[i])
+                    .is_some_and(|t| t.bridge && t.route_id == extension as u64)
+            }),
+            "seed {seed}: highway bridge ownership"
+        );
+        let mut segments = Vec::new();
+        for cy in 0..32 {
+            for cx in 0..32 {
+                if let Some(chunk) = layout.chunk(cx, cy) {
+                    segments.extend(
+                        chunk
+                            .segments
+                            .iter()
+                            .filter(|s| s.route_id == extension as u64)
+                            .copied(),
+                    );
+                }
+            }
+        }
+        assert!(!segments.is_empty());
+        for segment in segments {
+            assert!(segment.end_distance > segment.start_distance);
+        }
+    }
 }

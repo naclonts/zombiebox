@@ -10,12 +10,29 @@ use crate::spatial::action_adapter::{
 use crate::spatial::{
     Aabb3, Collider, SpatialWorld, SupportSurface, SurfaceQuad, TerrainSample, Vec3,
 };
+use crate::world::roads::{RoadArrow, RoadDestination};
 use crate::{
     Building, BuildingKind, CHUNK_SIZE, CHUNKS_PER_SIDE, District, Feature, Ground, MonsterId,
     PlacedStructure, Position, PropAnchor, ReadableId, RoomKind, StructureId, WORLD_SIZE, World,
 };
 
 use super::ai::Monster;
+use super::prop_catalog::PropId;
+use super::props::{CellAttachment, PropFacing, PropSpan};
+
+fn road_sign_readable(destination: RoadDestination, arrow: RoadArrow) -> ReadableId {
+    match (destination, arrow) {
+        (RoadDestination::Downtown, RoadArrow::Left) => ReadableId::RoadDowntownLeft,
+        (RoadDestination::Downtown, RoadArrow::Straight) => ReadableId::RoadDowntownStraight,
+        (RoadDestination::Downtown, RoadArrow::Right) => ReadableId::RoadDowntownRight,
+        (RoadDestination::Hospital, RoadArrow::Left) => ReadableId::RoadHospitalLeft,
+        (RoadDestination::Hospital, RoadArrow::Straight) => ReadableId::RoadHospitalStraight,
+        (RoadDestination::Hospital, RoadArrow::Right) => ReadableId::RoadHospitalRight,
+        (RoadDestination::Lake, RoadArrow::Left) => ReadableId::RoadLakeLeft,
+        (RoadDestination::Lake, RoadArrow::Straight) => ReadableId::RoadLakeStraight,
+        (RoadDestination::Lake, RoadArrow::Right) => ReadableId::RoadLakeRight,
+    }
+}
 use super::block::{
     Cell, DynamicFlash, INDOOR_AMBIENT, MAX_DYNAMIC_FLASHES, OUTDOOR_AMBIENT,
     PORCH_LIGHT_INTENSITY, PORCH_LIGHT_RADIUS, STREETLIGHT_F1_BLEED, STREETLIGHT_INTENSITY,
@@ -171,6 +188,45 @@ impl CountyStage {
             next_monster_id: 1u64 << 63,
             total_monsters_spawned: 0,
         };
+
+        // Wayfinding panels are registered through the same stable prop and
+        // readable anchor lists as parcel signs, so streaming revisits are
+        // idempotent and the visible panel shares its exact text ID.
+        if let Some(roads) = world.road_layout() {
+            for cy in 0..CHUNKS_PER_SIDE {
+                for cx in 0..CHUNKS_PER_SIDE {
+                    if let Some(chunk) = roads.chunk(cx, cy) {
+                        for sign in &chunk.signs {
+                            let facing = if sign.facing[0].abs() > sign.facing[1].abs() {
+                                if sign.facing[0] >= 0.0 {
+                                    PropFacing::East
+                                } else {
+                                    PropFacing::West
+                                }
+                            } else if sign.facing[1] >= 0.0 {
+                                PropFacing::North
+                            } else {
+                                PropFacing::South
+                            };
+                            let anchor = PropAnchor {
+                                anchor_uid: sign.id | (1u64 << 62),
+                                tile: Tile3D::from_pos(sign.tile, 0),
+                                id: PropId::Sign,
+                                span: PropSpan::new(1, 1),
+                                attachment: CellAttachment::Floor,
+                                facing,
+                                offset: Vec3::new(0.0, 0.0, 0.0),
+                            };
+                            stage.blueprint_props.push(anchor);
+                            stage.blueprint_prop_uids.insert(anchor.anchor_uid);
+                            let readable = road_sign_readable(sign.destination, sign.arrow);
+                            stage.blueprint_readables.push((readable, anchor));
+                            stage.blueprint_readable_uids.insert(anchor.anchor_uid);
+                        }
+                    }
+                }
+            }
+        }
 
         // Locate the nearest Residential building around wake so its front door opens cleanly.
         let mut nearest_res: Option<(u32, Building)> = None;
@@ -636,36 +692,34 @@ impl CountyStage {
                 let p = Position::new(wx, wy);
                 let tile = world.tile_at(p).expect("validated chunk world coords");
 
-                let mut surface = match tile.ground {
-                    Ground::Bridge => Surface::Bridge,
-                    Ground::River | Ground::Lake => Surface::Water,
-                    Ground::Mountain => Surface::Mountain,
-                    Ground::Street => {
-                        let town = matches!(
-                            tile.district,
-                            District::Residential
-                                | District::City
-                                | District::Hospital
-                                | District::Police
-                        );
-                        if town
-                            && tile.feature == Feature::Empty
-                            && any_cardinal_neighbor(p, |q| {
-                                world.tile_at(q).is_some_and(|n| !n.ground.is_road())
-                            })
-                        {
-                            Surface::Sidewalk
-                        } else {
-                            Surface::Road
+                let mut surface = if world
+                    .road_layout()
+                    .is_some_and(|roads| roads.sidewalk_at(p).is_some())
+                {
+                    Surface::Sidewalk
+                } else {
+                    match tile.ground {
+                        Ground::Bridge => Surface::Bridge,
+                        Ground::River | Ground::Lake => Surface::Water,
+                        Ground::Mountain => Surface::Mountain,
+                        Ground::Street => {
+                            if world
+                                .road_layout()
+                                .is_some_and(|roads| roads.sidewalk_at(p).is_some())
+                            {
+                                Surface::Sidewalk
+                            } else {
+                                Surface::Road
+                            }
                         }
+                        Ground::Road => Surface::Road,
+                        Ground::Pavement => Surface::Sidewalk,
+                        Ground::Trail => Surface::Trail,
+                        Ground::Gravel => Surface::Gravel,
+                        Ground::Forest => Surface::Forest,
+                        Ground::Field => Surface::Field,
+                        Ground::Grass => Surface::Grass,
                     }
-                    Ground::Road => Surface::Road,
-                    Ground::Pavement => Surface::Sidewalk,
-                    Ground::Trail => Surface::Trail,
-                    Ground::Gravel => Surface::Gravel,
-                    Ground::Forest => Surface::Forest,
-                    Ground::Field => Surface::Field,
-                    Ground::Grass => Surface::Grass,
                 };
 
                 let kind = match tile.feature {
@@ -708,28 +762,32 @@ impl CountyStage {
                     }
                     Feature::Empty => {
                         if p != self.wake && p.distance(self.wake) > 1 {
-                            if surface == Surface::Sidewalk
-                                && !tile.cache
-                                && matches!(
-                                    tile.district,
-                                    District::Residential
-                                        | District::City
-                                        | District::Hospital
-                                        | District::Police
-                                )
-                                && ((wx.rem_euclid(16) == 0 && wy.rem_euclid(8) == 0)
-                                    || (wy.rem_euclid(16) == 0 && wx.rem_euclid(8) == 0))
-                                && !any_8_neighbor(p, |q| {
-                                    world.tile_at(q).is_some_and(|nt| {
-                                        matches!(
-                                            nt.feature,
-                                            Feature::Door
-                                                | Feature::Gate
-                                                | Feature::Path
-                                                | Feature::Streetlight
-                                        )
-                                    })
-                                })
+                            if world
+                                .road_layout()
+                                .is_some_and(|roads| roads.lamp_at(p).is_some())
+                                || (world.road_layout().is_none()
+                                    && surface == Surface::Sidewalk
+                                    && !tile.cache
+                                    && matches!(
+                                        tile.district,
+                                        District::Residential
+                                            | District::City
+                                            | District::Hospital
+                                            | District::Police
+                                    )
+                                    && ((wx.rem_euclid(16) == 0 && wy.rem_euclid(8) == 0)
+                                        || (wy.rem_euclid(16) == 0 && wx.rem_euclid(8) == 0))
+                                    && !any_8_neighbor(p, |q| {
+                                        world.tile_at(q).is_some_and(|nt| {
+                                            matches!(
+                                                nt.feature,
+                                                Feature::Door
+                                                    | Feature::Gate
+                                                    | Feature::Path
+                                                    | Feature::Streetlight
+                                            )
+                                        })
+                                    }))
                             {
                                 chunk.lights.push(CountyLight {
                                     wx,
