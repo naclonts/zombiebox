@@ -111,6 +111,7 @@ pub struct Robot {
     attack_ticks: u8,
     attack_cooldown: u8,
     hurt_impulse: Vec2,
+    shock_ticks: u8,
     recalled: bool,
     path: Vec<Tile3D>,
     path_goal: Option<Tile3D>,
@@ -142,6 +143,7 @@ impl Robot {
             attack_ticks: 0,
             attack_cooldown: 0,
             hurt_impulse: Vec2::ZERO,
+            shock_ticks: 0,
             recalled: false,
             path: Vec::new(),
             path_goal: None,
@@ -258,6 +260,16 @@ impl Robot {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn shock_remaining(&self) -> u8 {
+        self.shock_ticks
+    }
+
+    pub(super) fn shock(&mut self) {
+        self.shock_ticks = 60;
+        self.velocity = Vec2::ZERO;
+    }
+
     /// Advances policy and kinematics once. Attack intent is resolved by the action runtime.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
@@ -274,6 +286,12 @@ impl Robot {
         if !self.active || self.health == 0 {
             self.behavior = RobotBehavior::Inactive;
             self.velocity = Vec2::ZERO;
+            return None;
+        }
+        if self.shock_ticks > 0 {
+            self.shock_ticks -= 1;
+            self.velocity = Vec2::ZERO;
+            self.behavior = RobotBehavior::Idle;
             return None;
         }
         self.attack_cooldown = self.attack_cooldown.saturating_sub(1);

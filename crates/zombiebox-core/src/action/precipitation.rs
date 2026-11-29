@@ -3,9 +3,8 @@ use super::{ActionGame, CombatWorld, MAX_COUNTY_FLOORS, Surface, Tile3D};
 use crate::spatial::{Aabb3, ColliderKind, FLOOR_H, SpatialWorld, resolve_tile_support};
 
 impl ActionGame {
-    /// Wet an exposed tile at its support height. Returns true if the field accepted
-    /// the pulse. Roofs, floor slabs and bridge decks intercept precipitation.
-    pub fn deposit_rain(&mut self, tile: Tile3D, amount: u16) -> bool {
+    /// Whether a tile has an unobstructed path to the sky.
+    pub fn rain_exposed(&self, tile: Tile3D) -> bool {
         let Some(cell) = self.tile_render_info(tile.pos(), tile.floor) else {
             return false;
         };
@@ -20,13 +19,40 @@ impl ActionGame {
         );
         let mut colliders = Vec::new();
         self.stage.colliders_in(column, &mut colliders);
-        let sheltered = colliders.iter().any(|c| {
+        !colliders.iter().any(|c| {
             matches!(
                 c.kind,
                 ColliderKind::BuildingSlab { .. } | ColliderKind::BridgeDeck { .. }
             )
-        });
-        !sheltered && self.deposit_water(tile, amount)
+        })
+    }
+
+    /// Local rainfall is enabled in the Birch encounter; county seed gameplay stays clear.
+    pub fn rain_active(&self) -> bool {
+        self.mode() == super::ActionMode::BirchStreet || self.rain_trial
+    }
+
+    pub fn is_rain_trial(&self) -> bool {
+        self.rain_trial
+    }
+
+    pub fn sprinkler_active(&self) -> bool {
+        self.sprinkler_active
+    }
+
+    pub fn sprinkler_tiles(&self) -> Vec<Tile3D> {
+        self.sprinkler_route.clone()
+    }
+
+    pub fn toggle_sprinkler(&mut self) -> bool {
+        self.sprinkler_active = !self.sprinkler_active;
+        self.sprinkler_active
+    }
+
+    /// Wet an exposed tile at its support height. Returns true if the field accepted
+    /// the pulse. Roofs, floor slabs and bridge decks intercept precipitation.
+    pub fn deposit_rain(&mut self, tile: Tile3D, amount: u16) -> bool {
+        self.rain_exposed(tile) && self.deposit_water(tile, amount)
     }
 }
 
@@ -41,53 +67,111 @@ pub struct RainTrial {
 impl ActionGame {
     /// Build two identical crates beside a deliberately breachable shelter.
     pub fn rain_trial(seed: u64) -> Result<(Self, RainTrial), &'static str> {
-        use super::{BuildingInfo, BuildingStyle, BuildingUid, CellAttachment, CustomCellSpec,
-            Material, PropAnchor, PropFacing, PropId, PropSpan, TileKind};
+        use super::{
+            BuildingInfo, BuildingStyle, BuildingUid, CellAttachment, CustomCellSpec, Material,
+            PropAnchor, PropFacing, PropId, PropSpan, TileKind, Weapon,
+        };
         use crate::Position;
 
         let mut game = Self::county(seed);
         let spawn = game.player_tile();
-        let start = (-12..=12).flat_map(|dy| (-12..=12).map(move |dx| (dx, dy)))
+        let start = (-12..=12)
+            .flat_map(|dy| (-12..=12).map(move |dx| (dx, dy)))
             .map(|(dx, dy)| Tile3D::new(spawn.x + dx, spawn.y + dy, 0))
-            .find(|base| (-1..=3).all(|dx| {
-                let tile = Tile3D::new(base.x + dx, base.y, 0);
-                game.stage.is_walkable(tile, false)
-                    && game.spatial_cell(tile).is_some_and(|cell| cell.building_id == 0)
-                    && game.prop_anchor_at(tile).is_none()
-            })).ok_or("no clear space for rain trial")?;
+            .find(|base| {
+                (-1..=3).all(|dx| {
+                    let tile = Tile3D::new(base.x + dx, base.y, 0);
+                    game.stage.is_walkable(tile, false)
+                        && game
+                            .spatial_cell(tile)
+                            .is_some_and(|cell| cell.building_id == 0)
+                        && game.prop_anchor_at(tile).is_none()
+                }) && (-2..=4).all(|dx| {
+                    (-2..=2).all(|dy| {
+                        game.spatial_cell(Tile3D::new(base.x + dx, base.y + dy, 0))
+                            .is_some_and(|cell| cell.building_id == 0)
+                    })
+                }) && game
+                    .monsters
+                    .iter()
+                    .all(|monster| !monster.is_alive() || monster.pos.distance(base.center()) > 8.0)
+            })
+            .ok_or("no clear space for rain trial")?;
         let support = start;
         let sheltered = Tile3D::new(start.x + 1, start.y, 0);
         let exposed = Tile3D::new(start.x + 3, start.y, 0);
         let foundation_z = resolve_tile_support(&game.stage, start).0;
         let (wings, wing_count) = BuildingInfo::single_wing_array(start.x, start.y, 2, 1, 2);
         let info = BuildingInfo {
-            id: 0, uid: BuildingUid::default(), name: "Rain trial shelter",
-            x: start.x, y: start.y, width: 2, height: 1, floors: 2,
-            style: BuildingStyle::HospitalClinical, front_door: start.pos(), foundation_z,
-            wings, wing_count,
+            id: 0,
+            uid: BuildingUid::default(),
+            name: "Rain trial shelter",
+            x: start.x,
+            y: start.y,
+            width: 2,
+            height: 1,
+            floors: 2,
+            style: BuildingStyle::HospitalClinical,
+            front_door: start.pos(),
+            foundation_z,
+            wings,
+            wing_count,
         };
         let mut cells = Vec::new();
         for x in start.x..=start.x + 1 {
             for floor in 0..2 {
                 let bearing = x == start.x && floor == 0;
                 cells.push(CustomCellSpec {
-                    pos: Position::new(x, start.y), floor, surface: Surface::WoodFloor,
-                    kind: if bearing { TileKind::InteriorWall } else { TileKind::Empty },
-                    material: if bearing { Material::Drywall } else { Material::None },
-                    indoor: true, load_bearing: bearing, door_axis: None, stair_dir: (0, 0),
+                    pos: Position::new(x, start.y),
+                    floor,
+                    surface: Surface::WoodFloor,
+                    kind: if bearing {
+                        TileKind::InteriorWall
+                    } else {
+                        TileKind::Empty
+                    },
+                    material: if bearing {
+                        Material::Drywall
+                    } else {
+                        Material::None
+                    },
+                    indoor: true,
+                    load_bearing: bearing,
+                    door_axis: None,
+                    stair_dir: (0, 0),
                 });
             }
         }
         game.stamp_custom_building(info, &cells);
         for (uid, tile) in [(u64::MAX - 1, sheltered), (u64::MAX - 2, exposed)] {
             if !game.add_prop_fixture(PropAnchor {
-                anchor_uid: uid, tile, id: PropId::Crate, span: PropSpan::new(1, 1),
-                attachment: CellAttachment::Floor, facing: PropFacing::North,
+                anchor_uid: uid,
+                tile,
+                id: PropId::Crate,
+                span: PropSpan::new(1, 1),
+                attachment: CellAttachment::Floor,
+                facing: PropFacing::North,
                 offset: Default::default(),
-            }) { return Err("could not place rain trial crate"); }
+            }) {
+                return Err("could not place rain trial crate");
+            }
         }
         game.teleport(Tile3D::new(start.x - 1, start.y, 0))
             .ok_or("could not enter rain trial")?;
-        Ok((game, RainTrial { sheltered, exposed, support }))
+        let weapon = Weapon::Flamethrower;
+        let slot = weapon.slot();
+        game.inventory.owned_mask |= weapon.bit();
+        game.inventory.equipped = Some(weapon);
+        game.inventory.mag[slot] = 10;
+        game.inventory.reserve[slot] = 90;
+        game.rain_trial = true;
+        Ok((
+            game,
+            RainTrial {
+                sheltered,
+                exposed,
+                support,
+            },
+        ))
     }
 }

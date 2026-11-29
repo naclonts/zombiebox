@@ -2,6 +2,7 @@ pub mod cache;
 pub mod snapshot;
 
 use std::collections::HashMap;
+use zombiebox_core::spatial::SpatialWorld;
 
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Position, Tile3D, TileKind,
@@ -55,6 +56,10 @@ pub struct SceneManager {
     pending_events: Vec<ActionEvent>,
     cutaways: HashMap<BuildingId, f32>,
     snap_cutaways_next_frame: bool,
+    rain_cache: Option<(
+        (ActionMode, u64, Tile3D, u64),
+        Vec<(Tile3D, zombiebox_core::Vec3)>,
+    )>,
 }
 
 impl Default for SceneManager {
@@ -86,6 +91,7 @@ impl SceneManager {
             pending_events: Vec::new(),
             cutaways: HashMap::new(),
             snap_cutaways_next_frame: true,
+            rain_cache: None,
         }
     }
 
@@ -107,6 +113,7 @@ impl SceneManager {
         self.last_prop_revision = None;
         self.static_prop_owners.clear();
         self.snap_cutaways_next_frame = true;
+        self.rain_cache = None;
     }
 
     pub fn notify_teleport(&mut self) {
@@ -377,6 +384,44 @@ impl SceneManager {
             })
             .collect();
 
+        let rain = if game.rain_active() {
+            let center = game.player_tile();
+            let key = (game.mode(), game.seed(), center, game.prop_revision());
+            if !sync.dirty_chunks.is_empty() {
+                self.rain_cache = None;
+            }
+            if self
+                .rain_cache
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != key)
+            {
+                let positions = (-7..=7)
+                    .flat_map(|y| {
+                        (-7..=7).map(move |x| Tile3D::new(center.x + x, center.y + y, center.floor))
+                    })
+                    .filter(|tile| (tile.x + tile.y).rem_euclid(2) == 0 && game.rain_exposed(*tile))
+                    .filter_map(|tile| {
+                        let mut supports = Vec::new();
+                        game.spatial().supports_at(tile.center(), &mut supports);
+                        let z = supports
+                            .iter()
+                            .filter(|s| s.floor == tile.floor)
+                            .map(|s| s.z)
+                            .max_by(f32::total_cmp)?;
+                        Some((
+                            tile,
+                            zombiebox_core::Vec3::new(tile.x as f32, tile.y as f32, z),
+                        ))
+                    })
+                    .collect();
+                self.rain_cache = Some((key, positions));
+            }
+            self.rain_cache.as_ref().unwrap().1.clone()
+        } else {
+            self.rain_cache = None;
+            Vec::new()
+        };
+
         let dynamic = DynamicSceneState {
             sim_tick: tick,
             mode: game.mode(),
@@ -400,6 +445,44 @@ impl SceneManager {
             lights,
             dynamic_flashes,
             blasts,
+            burning: game
+                .burning_tiles()
+                .into_iter()
+                .filter_map(|tile| {
+                    let mut supports = Vec::new();
+                    game.spatial().supports_at(tile.center(), &mut supports);
+                    let z = supports
+                        .iter()
+                        .filter(|s| s.floor == tile.floor)
+                        .map(|s| s.z)
+                        .max_by(f32::total_cmp)?;
+                    Some((
+                        tile,
+                        zombiebox_core::Vec3::new(tile.x as f32, tile.y as f32, z),
+                    ))
+                })
+                .collect(),
+            rain,
+            sprinkler: if game.sprinkler_active() {
+                game.sprinkler_tiles()
+                    .into_iter()
+                    .filter_map(|tile| {
+                        let mut supports = Vec::new();
+                        game.spatial().supports_at(tile.center(), &mut supports);
+                        let z = supports
+                            .iter()
+                            .filter(|s| s.floor == tile.floor)
+                            .map(|s| s.z)
+                            .max_by(f32::total_cmp)?;
+                        Some((
+                            tile,
+                            zombiebox_core::Vec3::new(tile.x as f32, tile.y as f32, z),
+                        ))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             building_cutaways,
             local_visibility,
         };
@@ -500,6 +583,34 @@ mod tests {
             true,
             &[]
         ));
+    }
+
+    #[test]
+    fn rain_cache_reuses_stable_origins_and_updates_after_roof_collapse() {
+        let (mut game, trial) = ActionGame::rain_trial(42).unwrap();
+        game.teleport(trial.exposed).unwrap();
+        let mut scene = SceneManager::new();
+        let initial = scene
+            .prepare_at_focus(&game, trial.exposed.pos(), 0.0)
+            .dynamic
+            .rain;
+        let cache_ptr = scene.rain_cache.as_ref().unwrap().1.as_ptr();
+        let same = scene
+            .prepare_at_focus(&game, trial.exposed.pos(), 0.0)
+            .dynamic
+            .rain;
+        assert_eq!(initial, same);
+        assert_eq!(cache_ptr, scene.rain_cache.as_ref().unwrap().1.as_ptr());
+        game.damage_tile(trial.support, zombiebox_core::DamageKind::RocketBlast)
+            .unwrap();
+        let after = scene
+            .prepare_at_focus(&game, trial.exposed.pos(), 0.0)
+            .dynamic
+            .rain;
+        assert_ne!(
+            initial, after,
+            "collapsed shelter must refresh exposed rain positions"
+        );
     }
 
     #[test]

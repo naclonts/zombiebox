@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::actors::{CombatTarget, SurvivorDamage};
-use super::elements::{ElementField, FLAME_HEAT_PULSE, ThermalProfile};
+use super::elements::{ElementField, FLAME_HEAT_PULSE, FireTarget, ThermalProfile};
 use super::{
     ActionEvent, ActionGame, CombatWorld, DamageKind, Floor, Material, PLAYER_RADIUS, PropAnchor,
     Tile3D, TileDamageResult, Vec2, Vec3, ai, block, weapons,
@@ -16,7 +16,8 @@ const MIN_REACTIVE_HEAT: u16 = 140;
 
 impl ActionGame {
     pub(super) fn apply_elemental_flame(&mut self, from: Vec3, to: Vec3, floor: Floor) {
-        let source = Tile3D::from_vec2(self.player_body.position.xy(), floor);
+        self.elements.last_player_flame = Some(self.tick);
+        let player_center = self.player_body.position.xy();
         let start = Tile3D::from_vec2(from.xy(), floor);
         let segment = to - from;
         let horizontal_length_squared = segment.xy().length_squared();
@@ -33,7 +34,12 @@ impl ActionGame {
             let max_floor = self.stage.bounds().2.saturating_sub(1);
             let hit_floor = (i32::from(floor) + offset).clamp(0, i32::from(max_floor)) as u8;
             let contact = Tile3D::new(tile.x, tile.y, hit_floor);
-            if contact != source {
+            let offset = contact.center() - player_center;
+            let dx = (offset.x.abs() - 0.5).max(0.0);
+            let dy = (offset.y.abs() - 0.5).max(0.0);
+            if contact.floor != self.player.floor
+                || dx * dx + dy * dy > PLAYER_RADIUS * PLAYER_RADIUS
+            {
                 self.deposit_heat(contact, FLAME_HEAT_PULSE);
             }
         };
@@ -51,6 +57,7 @@ impl ActionGame {
         }
         let heated = self.elements.heated_tiles(MIN_REACTIVE_HEAT);
         if heated.is_empty() {
+            self.step_fire();
             return;
         }
 
@@ -150,6 +157,288 @@ impl ActionGame {
                 }
             }
         }
+        self.step_fire();
+    }
+
+    pub(super) fn step_elemental_releases(&mut self) {
+        // A fixture is marked consumed before it enters the queue, including
+        // fixtures destroyed by another queued release.
+        if self.elements.scanned_prop_revision != self.prop_revision {
+            self.elements.scanned_prop_revision = self.prop_revision;
+            for anchor in &self.prop_anchors {
+                if anchor.id == super::PropId::FuelPump
+                    && self.prop_hp.get(&anchor.anchor_uid) == Some(&0)
+                    && self.elements.spent_pumps.insert(anchor.anchor_uid)
+                {
+                    self.elements.pump_queue.push_back(anchor.tile);
+                }
+            }
+        }
+        for _ in 0..8 {
+            let Some(tile) = self.elements.pump_queue.pop_front() else {
+                break;
+            };
+            let pos = tile
+                .center()
+                .extend(resolve_tile_support(&self.stage, tile).0 + 0.7);
+            self.events.push(ActionEvent::RocketBlast {
+                at: pos,
+                floor: tile.floor,
+                radius: 2.5,
+            });
+            self.deposit_heat(tile, 100);
+            for infected in &mut self.monsters {
+                if infected.is_alive()
+                    && infected.floor == tile.floor
+                    && infected.body.position.xy().distance(tile.center()) < 2.5
+                    && !weapons::is_blast_occluded_3d(
+                        &self.stage,
+                        pos,
+                        infected.body.position + Vec3::Z * 0.5,
+                    )
+                {
+                    ai::damage_monster(infected, 8, Vec2::ZERO, 0, false, &mut self.events);
+                }
+            }
+            let player =
+                CombatTarget::player(self.player, self.player_body.position, PLAYER_RADIUS);
+            if self.hurt_iframes == 0
+                && player.pose.floor == tile.floor
+                && player.foot.xy().distance(tile.center()) < 2.5
+                && !weapons::is_blast_occluded_3d(&self.stage, pos, player.chest())
+            {
+                SurvivorDamage {
+                    health: &mut self.health,
+                    iframes: &mut self.hurt_iframes,
+                    knockback: &mut self.player_knockback,
+                    robot: None,
+                }
+                .hurt(player, pos, 8, Vec2::ZERO, false, &mut self.events);
+            }
+            if let Some(robot) = CombatTarget::robot(&self.robot)
+                && robot.pose.floor == tile.floor
+                && robot.foot.xy().distance(tile.center()) < 2.5
+                && !weapons::is_blast_occluded_3d(&self.stage, pos, robot.chest())
+            {
+                self.robot.hurt(8, Vec2::ZERO);
+            }
+            for y in -2i32..=2 {
+                for x in -2i32..=2 {
+                    if x * x + y * y <= 4 {
+                        let target = Tile3D::new(tile.x + x, tile.y + y, tile.floor);
+                        let target_pos = target
+                            .center()
+                            .extend(resolve_tile_support(&self.stage, target).0 + 0.5);
+                        if target == tile
+                            || !weapons::is_blast_occluded_3d(&self.stage, pos, target_pos)
+                        {
+                            let _ = self.damage_tile(target, DamageKind::RocketBlast);
+                        }
+                    }
+                }
+            }
+        }
+        let lights: Vec<_> = self
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ActionEvent::MaterialHit { at, .. }
+                    if self.spatial_cell(*at).is_some_and(|c| {
+                        matches!(
+                            c.kind,
+                            super::TileKind::Streetlight | super::TileKind::BrokenStreetlight
+                        )
+                    }) =>
+                {
+                    Some(*at)
+                }
+                _ => None,
+            })
+            .collect();
+        for tile in lights {
+            if !self.elements.shocked_lights.contains(&tile) {
+                self.elements.damaged_lights.insert(tile);
+            }
+        }
+        if self.tick % 6 == 0 && !self.elements.damaged_lights.is_empty() {
+            let mut ready: Vec<_> = self
+                .elements
+                .damaged_lights
+                .iter()
+                .copied()
+                .filter(|tile| {
+                    self.elements.sample(*tile).wetness > 0 && self.spatial_cell(*tile).is_some()
+                })
+                .collect();
+            ready.sort_unstable_by_key(|tile| (tile.floor, tile.y, tile.x));
+            for tile in ready {
+                self.elements.damaged_lights.remove(&tile);
+                self.elements.shocked_lights.insert(tile);
+                self.shock_wet_area(tile);
+            }
+        }
+    }
+
+    fn shock_wet_area(&mut self, origin: Tile3D) {
+        use std::collections::{HashSet, VecDeque};
+        let mut queue = VecDeque::from([(origin, 12u8)]);
+        let mut visited = HashSet::new();
+        while let Some((tile, strength)) = queue.pop_front() {
+            if strength == 0 || visited.len() >= 128 || !visited.insert(tile) {
+                continue;
+            }
+            if self.elements.sample(tile).wetness == 0 {
+                continue;
+            }
+            let pos = tile
+                .center()
+                .extend(resolve_tile_support(&self.stage, tile).0 + 0.1);
+            self.events
+                .push(ActionEvent::ElectricShock { at: tile, pos });
+            for infected in &mut self.monsters {
+                if infected.is_alive()
+                    && Tile3D::from_vec2(infected.body.position.xy(), infected.floor) == tile
+                {
+                    ai::damage_monster(infected, 3, Vec2::ZERO, 0, false, &mut self.events);
+                }
+            }
+            if let Some(robot) = CombatTarget::robot(&self.robot)
+                && Tile3D::from_vec2(robot.foot.xy(), robot.pose.floor) == tile
+            {
+                self.robot.shock();
+            }
+            for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+                let next = Tile3D::new(tile.x + dx, tile.y + dy, tile.floor);
+                if self
+                    .spatial_cell(next)
+                    .is_some_and(|c| !blocks_fire(c.kind))
+                {
+                    queue.push_back((next, strength - 1));
+                }
+            }
+        }
+    }
+
+    /// Flames are run-local and remain visible while their surface fuel burns.
+    pub fn burning_tiles(&self) -> Vec<Tile3D> {
+        self.elements.burning_tiles()
+    }
+
+    fn step_fire(&mut self) {
+        // Snapshot geometry and temperatures before committing any transfer. Only
+        // loaded supported surfaces advance; off-window fuel and heat persist.
+        let heated = self.elements.heated_tiles(100);
+        let mut transfers = Vec::new();
+        let mut debits = Vec::new();
+        let mut burning = Vec::new();
+        let mut fixtures = HashSet::new();
+        for (tile, heat) in heated {
+            let Some(cell) = self.spatial_cell(tile) else {
+                continue;
+            };
+            if !self.stage.has_floor(tile) {
+                continue;
+            }
+            let fuel_capacity = match cell.surface {
+                super::Surface::Grass | super::Surface::Field | super::Surface::Forest => 180,
+                super::Surface::Porch | super::Surface::WoodFloor | super::Surface::Carpet => 300,
+                _ => 0,
+            };
+            if fuel_capacity > 0
+                && cell
+                    .surface
+                    .thermal_profile()
+                    .ignition
+                    .is_some_and(|t| heat >= t)
+            {
+                let fuel = self.elements.fuel(tile).unwrap_or(fuel_capacity);
+                if fuel > 0 {
+                    self.elements.set_fuel(tile, fuel.saturating_sub(1));
+                    burning.push(tile);
+                    transfers.push((tile, 55));
+                }
+            }
+            let mut target_burns = false;
+            if cell
+                .material
+                .thermal_profile()
+                .ignition
+                .is_some_and(|t| heat >= t)
+                && self
+                    .elements
+                    .consume_target_fuel(FireTarget::Structure(tile))
+            {
+                target_burns = true;
+            }
+            if let Some(anchor) = self.prop_anchor_at(tile)
+                && anchor
+                    .id
+                    .def()
+                    .material
+                    .thermal_profile()
+                    .ignition
+                    .is_some_and(|t| heat >= t)
+                && fixtures.insert(anchor.anchor_uid)
+                && self
+                    .elements
+                    .consume_target_fuel(FireTarget::Fixture(anchor.anchor_uid))
+            {
+                target_burns = true;
+            }
+            if target_burns {
+                if burning.last() != Some(&tile) {
+                    burning.push(tile);
+                }
+                transfers.push((tile, 55));
+            }
+            // Ground-level heat cannot pass through an intact solid cell. Limit
+            // each source's outgoing energy and only transfer over level support.
+            if blocks_fire(cell.kind) {
+                continue;
+            }
+            let z = resolve_tile_support(&self.stage, tile).0;
+            let mut remaining = heat / 8;
+            for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+                let next = Tile3D::new(tile.x + dx, tile.y + dy, tile.floor);
+                let Some(_) = self.spatial_cell(next) else {
+                    continue;
+                };
+                if !self.stage.has_floor(next)
+                    || (resolve_tile_support(&self.stage, next).0 - z).abs() > 0.35
+                {
+                    continue;
+                }
+                // A held stream must not diffuse straight back into its own
+                // muzzle footprint. Existing heat on that footprint still hurts.
+                if self
+                    .elements
+                    .last_player_flame
+                    .is_some_and(|tick| self.tick.saturating_sub(tick) <= 5)
+                    && next.floor == self.player.floor
+                {
+                    let offset = next.center() - self.player_body.position.xy();
+                    let dx = (offset.x.abs() - 0.5).max(0.0);
+                    let dy = (offset.y.abs() - 0.5).max(0.0);
+                    if dx * dx + dy * dy <= PLAYER_RADIUS * PLAYER_RADIUS {
+                        continue;
+                    }
+                }
+                let difference = heat.saturating_sub(self.elements.sample(next).heat);
+                let amount = (difference / 16).min(remaining).min(12);
+                if amount > 0 {
+                    remaining -= amount;
+                    transfers.push((next, amount));
+                    debits.push((tile, amount));
+                }
+            }
+        }
+        self.elements.set_burning(burning);
+        for (tile, amount) in debits {
+            self.elements.debit_heat(tile, amount);
+        }
+        for (tile, amount) in transfers {
+            self.deposit_heat(tile, amount);
+        }
     }
 
     fn damage_heated_fixture(&mut self, anchor: PropAnchor, heat: u16) {
@@ -195,6 +484,18 @@ impl ActionGame {
     }
 }
 
+fn blocks_fire(kind: super::TileKind) -> bool {
+    matches!(
+        kind,
+        super::TileKind::ExteriorWall
+            | super::TileKind::InteriorWall
+            | super::TileKind::Pillar
+            | super::TileKind::Window
+            | super::TileKind::Door { open: false, .. }
+            | super::TileKind::GarageDoor { open: false, .. }
+    )
+}
+
 fn contact_heat(elements: &ElementField, target: CombatTarget) -> u16 {
     footprint_heat(
         elements,
@@ -237,6 +538,359 @@ mod tests {
             facing: PropFacing::North,
             offset: Vec3::ZERO,
         }));
+    }
+
+    #[test]
+    fn fire_is_finite_and_snapshot_order_independent() {
+        let mut a = ActionGame::residential(7);
+        let mut b = ActionGame::residential(7);
+        let origin = Tile3D::from_vec2(a.player.position, a.player.floor);
+        let adjacent = Tile3D::new(origin.x + 1, origin.y, origin.floor);
+        a.deposit_heat(origin, 700);
+        a.deposit_heat(adjacent, 300);
+        b.deposit_heat(adjacent, 300);
+        b.deposit_heat(origin, 700);
+        a.step_fire();
+        b.step_fire();
+        for tile in [origin, adjacent] {
+            assert_eq!(a.element_sample(tile), b.element_sample(tile));
+        }
+        assert_eq!(a.burning_tiles(), b.burning_tiles());
+    }
+
+    #[test]
+    fn flame_pulses_do_not_heat_the_survivor_at_tile_seams() {
+        for dir in [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(-1.0, 0.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(0.0, -1.0),
+        ] {
+            let mut game = ActionGame::residential(7);
+            game.monsters.clear();
+            let center = game.player.position;
+            let seam = Vec2::new(center.x.floor() + 0.99, center.y.floor() + 0.99);
+            game.player.position = seam;
+            game.player_body.position.x = seam.x;
+            game.player_body.position.y = seam.y;
+            let weapon = Weapon::Flamethrower;
+            game.inventory.owned_mask |= weapon.bit();
+            game.inventory.mag[weapon.slot()] = 100;
+            let health = game.health;
+            for _ in 0..120 {
+                game.outcome = super::super::ActionOutcome::Playing;
+                game.step(ActionInput {
+                    aim: Some(dir),
+                    select_weapon: Some(weapon),
+                    fire: true,
+                    ..ActionInput::default()
+                });
+            }
+            assert_eq!(game.health, health, "direction {dir:?}");
+            assert_eq!(
+                footprint_heat(&game.elements, seam, PLAYER_RADIUS, game.player.floor),
+                0
+            );
+            let tile = Tile3D::from_vec2(seam, game.player.floor);
+            game.deposit_heat(tile, 300);
+            game.tick = 6;
+            game.step_elemental_targets();
+            assert!(game.health < health, "existing heat must still hurt");
+        }
+    }
+
+    #[test]
+    fn county_chunk_seam_transfer_replays_in_opposite_insertion_order() {
+        let mut a = ActionGame::county(42);
+        let mut b = ActionGame::county(42);
+        let spawn = Tile3D::from_vec2(a.player.position, 0);
+        let seam_x = (spawn.x.div_euclid(16) + 1) * 16;
+        let (left, right) = (-12..=12)
+            .find_map(|dy| {
+                let left = Tile3D::new(seam_x - 1, spawn.y + dy, 0);
+                let right = Tile3D::new(seam_x, spawn.y + dy, 0);
+                let l = a.spatial_cell(left)?;
+                let r = a.spatial_cell(right)?;
+                (a.stage.has_floor(left)
+                    && a.stage.has_floor(right)
+                    && !blocks_fire(l.kind)
+                    && !blocks_fire(r.kind)
+                    && (resolve_tile_support(&a.stage, left).0
+                        - resolve_tile_support(&a.stage, right).0)
+                        .abs()
+                        <= 0.35)
+                    .then_some((left, right))
+            })
+            .expect("open seam near county spawn");
+        a.deposit_heat(left, 600);
+        a.deposit_water(right, 1);
+        b.deposit_water(right, 1);
+        b.deposit_heat(left, 600);
+        a.step_fire();
+        b.step_fire();
+        assert_eq!(a.element_sample(left), b.element_sample(left));
+        assert_eq!(a.element_sample(right), b.element_sample(right));
+        assert!(a.element_sample(right).heat > 0);
+    }
+
+    #[test]
+    fn burning_fixture_heats_wall_without_crossing_it() {
+        let mut game = ActionGame::residential(7);
+        let spawn = Tile3D::from_vec2(game.player.position, 0);
+        let mut found = None;
+        'search: for y in spawn.y - 40..=spawn.y + 40 {
+            for x in spawn.x - 40..=spawn.x + 40 {
+                let wall = Tile3D::new(x, y, 0);
+                let Some(cell) = game.spatial_cell(wall) else {
+                    continue;
+                };
+                if !blocks_fire(cell.kind) || !game.stage.has_floor(wall) {
+                    continue;
+                }
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let source = Tile3D::new(x - dx, y - dy, 0);
+                    let behind = Tile3D::new(x + dx, y + dy, 0);
+                    let Some(a) = game.spatial_cell(source) else {
+                        continue;
+                    };
+                    let Some(b) = game.spatial_cell(behind) else {
+                        continue;
+                    };
+                    if !blocks_fire(a.kind)
+                        && game.stage.is_walkable(source, false)
+                        && !matches!(
+                            a.kind,
+                            super::super::TileKind::Door { .. }
+                                | super::super::TileKind::GarageDoor { .. }
+                                | super::super::TileKind::StairsUp
+                                | super::super::TileKind::StairsDown
+                                | super::super::TileKind::StairsBoth
+                        )
+                        && !blocks_fire(b.kind)
+                        && game.stage.has_floor(source)
+                        && game.stage.has_floor(behind)
+                        && game.prop_anchor_at(source).is_none()
+                        && (resolve_tile_support(&game.stage, source).0
+                            - resolve_tile_support(&game.stage, wall).0)
+                            .abs()
+                            <= 0.35
+                    {
+                        found = Some((source, wall, behind));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let (source, wall, behind) = found.expect("wall with two supported sides");
+        fixture(
+            &mut game,
+            0x8888,
+            source,
+            PropId::Crate,
+            PropSpan::new(1, 1),
+        );
+        game.deposit_heat(source, 900);
+        game.step_fire();
+        assert!(game.burning_tiles().contains(&source));
+        assert!(game.element_sample(wall).heat > 0);
+        game.deposit_heat(wall, 600);
+        game.step_fire();
+        assert_eq!(game.element_sample(behind).heat, 0);
+    }
+
+    #[test]
+    fn authored_pump_blast_destroys_its_neighbor() {
+        let mut game = ActionGame::residential(7);
+        let pumps: Vec<_> = game
+            .prop_anchors
+            .iter()
+            .filter(|a| a.id == PropId::FuelPump)
+            .copied()
+            .collect();
+        assert_eq!(pumps.len(), 2);
+        while game.prop_hp.get(&pumps[0].anchor_uid).copied().unwrap_or(1) != 0 {
+            game.damage_tile(pumps[0].tile, DamageKind::RocketBlast)
+                .unwrap();
+        }
+        game.step_elemental_releases();
+        assert_eq!(game.prop_hp.get(&pumps[1].anchor_uid), Some(&0));
+        game.events.clear();
+        game.step_elemental_releases();
+        assert_eq!(
+            game.events
+                .iter()
+                .filter(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn destroyed_pump_releases_only_once() {
+        let mut game = ActionGame::residential(7);
+        let tile = Tile3D::from_vec2(game.player.position, game.player.floor);
+        fixture(
+            &mut game,
+            0x6789,
+            tile,
+            PropId::FuelPump,
+            PropSpan::new(1, 1),
+        );
+        while game.prop_hp.get(&0x6789).copied().unwrap_or(1) != 0 {
+            game.damage_tile(tile, DamageKind::RocketBlast).unwrap();
+        }
+        game.events.clear();
+        game.step_elemental_releases();
+        assert_eq!(
+            game.events
+                .iter()
+                .filter(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+                .count(),
+            1
+        );
+        game.events.clear();
+        game.step_elemental_releases();
+        assert!(
+            !game
+                .events
+                .iter()
+                .any(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+        );
+    }
+
+    #[test]
+    fn fixture_fuel_is_independent_and_finite() {
+        let mut game = ActionGame::residential(7);
+        let tile = Tile3D::from_vec2(game.player.position, game.player.floor);
+        fixture(&mut game, 0x1234, tile, PropId::Crate, PropSpan::new(1, 1));
+        game.deposit_heat(tile, 500);
+        game.step_fire();
+        assert!(game.burning_tiles().contains(&tile));
+        for _ in 0..299 {
+            assert!(
+                game.elements
+                    .consume_target_fuel(FireTarget::Fixture(0x1234))
+            );
+        }
+        assert!(
+            !game
+                .elements
+                .consume_target_fuel(FireTarget::Fixture(0x1234))
+        );
+        assert!(
+            game.elements
+                .consume_target_fuel(FireTarget::Fixture(0x1235))
+        );
+    }
+
+    #[test]
+    fn damaged_dry_light_shocks_once_when_wet_and_robot_recovers() {
+        use super::super::{MonsterId, MonsterKind, robot::Robot};
+        let mut game = ActionGame::residential(7);
+        let spawn = Tile3D::from_vec2(game.player.position, 0);
+        let (light, wet, dry) = (spawn.y - 50..=spawn.y + 50)
+            .flat_map(|y| (spawn.x - 50..=spawn.x + 50).map(move |x| Tile3D::new(x, y, 0)))
+            .filter(|t| {
+                game.spatial_cell(*t)
+                    .is_some_and(|c| c.kind == super::super::TileKind::Streetlight)
+            })
+            .find_map(|light| {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .find_map(|(dx, dy)| {
+                        let wet = Tile3D::new(light.x + dx, light.y + dy, 0);
+                        let dry = Tile3D::new(light.x + 2 * dx, light.y + 2 * dy, 0);
+                        (game.stage.has_floor(wet)
+                            && game.stage.has_floor(dry)
+                            && game.spatial_cell(wet).is_some_and(|c| !blocks_fire(c.kind))
+                            && game.spatial_cell(dry).is_some_and(|c| !blocks_fire(c.kind)))
+                        .then_some((light, wet, dry))
+                    })
+            })
+            .expect("streetlight with adjacent ground");
+        let victim = ai::Monster::new(MonsterId(5000), MonsterKind::Bloater, 0, wet);
+        let body = victim.body;
+        let dry_victim = ai::Monster::new(MonsterId(5001), MonsterKind::Bloater, 0, dry);
+        game.monsters = vec![victim, dry_victim];
+        let mut pose = game.robot.view().pose;
+        pose.position = wet.center();
+        pose.floor = wet.floor;
+        game.robot = Robot::new(pose, body);
+        let damage = game
+            .damage_tile(light, DamageKind::Bullet)
+            .expect("damage streetlight");
+        weapons::emit_tile_damage_effects(
+            light,
+            light.center().extend(0.5),
+            Vec3::Z,
+            damage,
+            &mut game.events,
+            &mut game.noises,
+        );
+        game.tick = 6;
+        game.step_elemental_releases();
+        assert!(
+            !game
+                .events
+                .iter()
+                .any(|e| matches!(e, ActionEvent::ElectricShock { .. }))
+        );
+        assert_eq!(game.monsters[0].hp, 8);
+        assert_eq!(game.robot.shock_remaining(), 0);
+        game.events.clear();
+        game.deposit_water(light, 100);
+        game.deposit_water(wet, 100);
+        game.tick = 12;
+        game.step_elemental_releases();
+        assert!(
+            game.events
+                .iter()
+                .any(|e| matches!(e, ActionEvent::ElectricShock { at, .. } if *at == wet))
+        );
+        assert_eq!(game.monsters[0].hp, 5);
+        assert_eq!(game.monsters[1].hp, 8);
+        assert_eq!(game.robot.shock_remaining(), 60);
+        game.events.clear();
+        game.tick = 18;
+        game.step_elemental_releases();
+        assert_eq!(game.monsters[0].hp, 5);
+        assert!(
+            !game
+                .events
+                .iter()
+                .any(|e| matches!(e, ActionEvent::ElectricShock { .. }))
+        );
+        for tick in 0..60 {
+            let intent = game.robot.step(
+                &game.stage,
+                &mut game.ai.pathfinder,
+                game.player,
+                game.player_body,
+                &game.monsters,
+                &[],
+                game.seed,
+                tick,
+            );
+            assert!(intent.is_none());
+        }
+        assert_eq!(game.robot.shock_remaining(), 0);
+    }
+
+    #[test]
+    fn wet_shock_frontier_terminates_at_dry_tiles() {
+        let mut game = ActionGame::residential(7);
+        let origin = Tile3D::from_vec2(game.player.position, game.player.floor);
+        let adjacent = Tile3D::new(origin.x + 1, origin.y, origin.floor);
+        game.deposit_water(origin, 100);
+        game.deposit_water(adjacent, 100);
+        game.shock_wet_area(origin);
+        assert!(
+            game.events
+                .iter()
+                .filter(|e| matches!(e, ActionEvent::ElectricShock { .. }))
+                .count()
+                <= 2
+        );
     }
 
     #[test]
@@ -314,7 +968,12 @@ mod tests {
         assert_eq!(game.inventory.mag[slot], 0);
         assert!(game.prop_hp[&0xfeed] < PropId::Shed.def().durability);
         assert!(!game.prop_hp.contains_key(&0xbeef));
-        assert_eq!(game.element_sample(behind).heat, 0);
+        // The stream stops at cover; a small amount of field heat can still
+        // diffuse around the fixture without damaging the crate behind it.
+        assert!(
+            game.element_sample(behind).heat
+                < Material::WoodLight.thermal_profile().ignition.unwrap()
+        );
         assert_eq!(
             game.element_sample(Tile3D::new(target.x, target.y, target.floor + 1))
                 .heat,

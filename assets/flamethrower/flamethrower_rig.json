@@ -1,0 +1,93 @@
+{
+  "asset": "flamethrower.glb",
+  "coordinate_system": {
+    "up": "+Y",
+    "forward": "+Z",
+    "character_left": "+X",
+    "scale": "one-unit-tall survivor"
+  },
+  "root": "root",
+  "sockets": {
+    "socket_grip_R": {
+      "translation": [
+        0,
+        0,
+        0
+      ],
+      "parent": "root"
+    },
+    "socket_grip_L": {
+      "translation": [
+        0,
+        0,
+        0.314
+      ],
+      "parent": "root"
+    },
+    "socket_muzzle": {
+      "translation": [
+        0,
+        0.082,
+        0.501
+      ],
+      "parent": "root"
+    },
+    "socket_nozzle": {
+      "translation": [
+        0,
+        0.082,
+        0.501
+      ],
+      "parent": "root"
+    },
+    "socket_shoulder": {
+      "translation": [
+        0,
+        0.071,
+        -0.224
+      ],
+      "parent": "root"
+    }
+  },
+  "groups": {
+    "body": [
+      "receiver",
+      "upper_shroud",
+      "side_armor",
+      "side_vents",
+      "decorative_fasteners",
+      "rear_brace",
+      "rear_pad",
+      "rear_link",
+      "grip_R",
+      "grip_R_ribs",
+      "grip_guard",
+      "fore_end",
+      "fore_ribs",
+      "grip_L",
+      "grip_L_ribs",
+      "nozzle_stem",
+      "nozzle",
+      "nozzle_rim",
+      "nozzle_face",
+      "nozzle_glow",
+      "nozzle_shield_ribs",
+      "warning_stripes",
+      "status_light"
+    ],
+    "reload": [
+      "canister_R",
+      "canister_L",
+      "canister_markings"
+    ],
+    "socket": [
+      "socket_grip_R",
+      "socket_grip_L",
+      "socket_muzzle",
+      "socket_nozzle",
+      "socket_shoulder"
+    ]
+  },
+  "triangles": 1804,
+  "note": "Original fictional nonfunctional visual mesh; no real-world construction detail."
+}

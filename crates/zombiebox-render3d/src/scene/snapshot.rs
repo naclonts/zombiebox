@@ -510,6 +510,10 @@ pub struct DynamicSceneState {
     pub lights: Vec<LightSnapshot>,
     pub dynamic_flashes: Vec<FlashSnapshot>,
     pub blasts: Vec<BlastSnapshot>,
+    /// Visible positions of surfaces with ongoing combustion.
+    pub burning: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
+    pub rain: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
+    pub sprinkler: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
     pub building_cutaways: Vec<BuildingCutawayState>,
     pub local_visibility: LocalVisibilityGrid,
 }

@@ -794,7 +794,18 @@ impl Presentation {
     ) -> Result<RgbaImage, GpuError> {
         let started = Instant::now();
         let (camera, frame, lighting, instances, zombies) = self.prepare(ctx, game, dt);
-        let effects = self.effects.prepare(&frame, dt);
+        let muzzle = instances[ActorPart::Flamethrower.mesh_index()]
+            .first()
+            .map(|instance| {
+                let model = Mat4::from_cols_array_2d(&[
+                    instance.model_col0,
+                    instance.model_col1,
+                    instance.model_col2,
+                    instance.model_col3,
+                ]);
+                render_to_sim_point(model.transform_point3(Vec3::new(0.0, 0.082, 0.501)))
+            });
+        let effects = self.effects.prepare_with_muzzle(&frame, dt, muzzle);
         let batches = Self::batches(
             self.actor_prototypes,
             self.cache_prototypes,
@@ -877,7 +888,18 @@ impl Presentation {
         let (camera, frame, lighting, instances, zombies) = self.prepare(ctx, game, dt);
         self.camera.config_mut().iso_pixels_per_unit = original_iso_scale;
         self.camera.set_display_surface(config.width, config.height);
-        let effects = self.effects.prepare(&frame, dt);
+        let muzzle = instances[ActorPart::Flamethrower.mesh_index()]
+            .first()
+            .map(|instance| {
+                let model = Mat4::from_cols_array_2d(&[
+                    instance.model_col0,
+                    instance.model_col1,
+                    instance.model_col2,
+                    instance.model_col3,
+                ]);
+                render_to_sim_point(model.transform_point3(Vec3::new(0.0, 0.082, 0.501)))
+            });
+        let effects = self.effects.prepare_with_muzzle(&frame, dt, muzzle);
         let batches = Self::batches(
             self.actor_prototypes,
             self.cache_prototypes,

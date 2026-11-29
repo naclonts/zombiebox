@@ -1,5 +1,5 @@
 //! Run-local, transient heat and surface moisture.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Material, Surface, Tile3D};
 
@@ -79,12 +79,55 @@ pub(super) enum ElementKind {
     Water,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum FireTarget {
+    Structure(Tile3D),
+    Fixture(u64),
+}
+
 #[derive(Default)]
 pub(super) struct ElementField {
     cells: HashMap<Tile3D, ElementSample>,
+    // Remaining fuel survives cooling and streaming revisits. Zero marks spent fuel.
+    fuel: HashMap<Tile3D, u16>,
+    target_fuel: HashMap<FireTarget, u16>,
+    burning: Vec<Tile3D>,
+    pub(super) spent_pumps: HashSet<u64>,
+    pub(super) pump_queue: VecDeque<Tile3D>,
+    pub(super) scanned_prop_revision: u64,
+    pub(super) shocked_lights: HashSet<Tile3D>,
+    pub(super) damaged_lights: HashSet<Tile3D>,
+    pub(super) last_player_flame: Option<u64>,
 }
 
 impl ElementField {
+    pub fn burning_tiles(&self) -> Vec<Tile3D> {
+        self.burning.clone()
+    }
+
+    pub fn fuel(&self, tile: Tile3D) -> Option<u16> {
+        self.fuel.get(&tile).copied()
+    }
+    pub fn set_fuel(&mut self, tile: Tile3D, amount: u16) {
+        self.fuel.insert(tile, amount);
+    }
+    pub fn consume_target_fuel(&mut self, id: FireTarget) -> bool {
+        let fuel = self.target_fuel.entry(id).or_insert(300);
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        true
+    }
+    pub fn set_burning(&mut self, tiles: Vec<Tile3D>) {
+        self.burning = tiles;
+    }
+    pub fn debit_heat(&mut self, tile: Tile3D, amount: u16) {
+        if let Some(cell) = self.cells.get_mut(&tile) {
+            cell.heat = cell.heat.saturating_sub(amount);
+        }
+    }
+
     pub fn heated_tiles(&self, minimum: u16) -> Vec<(Tile3D, u16)> {
         let mut tiles: Vec<_> = self
             .cells
@@ -123,8 +166,11 @@ impl ElementField {
         true
     }
 
-    pub fn relax(&mut self) {
-        self.cells.retain(|_, cell| {
+    pub fn relax(&mut self, mut active: impl FnMut(Tile3D) -> bool) {
+        self.cells.retain(|tile, cell| {
+            if !active(*tile) {
+                return true;
+            }
             cell.heat = cell.heat.saturating_sub(1);
             cell.wetness = cell.wetness.saturating_sub(1);
             cell.heat != 0 || cell.wetness != 0

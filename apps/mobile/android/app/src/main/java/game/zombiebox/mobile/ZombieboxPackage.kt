@@ -39,7 +39,10 @@ internal class ZombieboxSurfaceManager : SimpleViewManager<ZombieboxSurfaceView>
 
     @ReactProp(name = "scenario")
     override fun setScenario(view: ZombieboxSurfaceView, scenario: String?) {
-        view.scenario = if (scenario == "birch") "birch" else "county"
+        view.scenario = when (scenario) {
+            "birch", "rain" -> scenario
+            else -> "county"
+        }
     }
 
     @ReactProp(name = "runStarted", defaultBoolean = false)

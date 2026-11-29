@@ -27,7 +27,7 @@ const MAX_U64 = BigInt('18446744073709551615');
 
 type Hud = Parameters<NonNullable<NativeProps['onHudChanged']>>[0]['nativeEvent'];
 type Menu = 'start' | 'paused' | 'won' | 'dead' | 'read';
-type ScenarioId = 'county' | 'birch';
+type ScenarioId = 'county' | 'birch' | 'rain';
 type ControlSchemeId = 'tap_stick' | 'outer_ring' | 'release_fire';
 type CameraMode = 'isometric' | 'overhead' | 'orbit' | 'chase' | 'first_person';
 const CAMERA_OPTIONS: ReadonlyArray<{id: CameraMode; label: string}> = [
@@ -88,6 +88,10 @@ function getInteractLabel(interactKind: number, floor: number): string | null {
       return 'RIGHT BIKE';
     case 11:
       return 'READ';
+    case 12:
+      return 'START SPRINKLER';
+    case 13:
+      return 'STOP SPRINKLER';
     default:
       return null;
   }
@@ -96,6 +100,7 @@ function getInteractLabel(interactKind: number, floor: number): string | null {
 const SCENARIO_OPTIONS: ReadonlyArray<{id: ScenarioId; label: string}> = [
   {id: 'county', label: 'COUNTY'},
   {id: 'birch', label: 'BIRCH STREET'},
+  {id: 'rain', label: 'RAIN TRIAL'},
 ];
 
 const SCHEME_OPTIONS: ReadonlyArray<{
@@ -164,7 +169,7 @@ const menuContentByScenario: Record<
     start: {
       title: 'Zombiebox',
       description:
-        'Scavenge the Birch Street houses for tools, firearms, and medkits, then clear the block.',
+        'Clear Birch Street in the rain. Look for the gas station and its sprinkler control.',
       action: 'Enter the block',
     },
     paused: {
@@ -182,6 +187,18 @@ const menuContentByScenario: Record<
       description: 'The infected overwhelmed you on Birch Street.',
       action: 'Try again',
     },
+    read: {title: 'Read', description: null, action: 'Close'},
+  },
+  rain: {
+    start: {
+      title: 'Zombiebox',
+      description:
+        'Use slot 5 to compare the exposed and sheltered crates. Break the shelter support to let rain reach both.',
+      action: 'Start rain trial',
+    },
+    paused: {title: 'Paused', description: null, action: 'Resume'},
+    won: {title: 'Rain trial', description: null, action: 'Play again'},
+    dead: {title: 'Survivor lost', description: null, action: 'Try again'},
     read: {title: 'Read', description: null, action: 'Close'},
   },
 };
@@ -381,9 +398,9 @@ function Game() {
   const floorLabel = `${floor + 1}F`;
   const equippedWeapon = hud?.equippedWeapon ?? -1;
   const ownedMask = hud?.ownedWeaponsMask ?? 0;
-  const zombies = hud?.zombies ?? (scenario === 'county' ? 0 : DEFAULT_ZOMBIES_TOTAL);
+  const zombies = hud?.zombies ?? (scenario === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
   const zombiesTotal =
-    hud?.zombiesTotal ?? (scenario === 'county' ? 0 : DEFAULT_ZOMBIES_TOTAL);
+    hud?.zombiesTotal ?? (scenario === 'birch' ? DEFAULT_ZOMBIES_TOTAL : 0);
   const cachesFound = hud?.cachesFound ?? 0;
   const cachesTotal = hud?.cachesTotal ?? 0;
   const interactKind = hud?.interactKind ?? 0;
@@ -432,21 +449,23 @@ function Game() {
 
   const objectiveEyebrow = dangerClose
     ? 'DANGER CLOSE'
-    : scenario === 'county'
-      ? `${districtName} · ${coordLabel}`
-      : 'OBJECTIVE';
+    : scenario === 'rain'
+      ? 'RAIN TRIAL'
+      : scenario === 'county'
+        ? `${districtName} · ${coordLabel}`
+        : 'OBJECTIVE';
 
   const objectiveText =
-    scenario === 'county'
-      ? hud?.objectiveKind === 3
-        ? 'Survivor lost'
-        : hud?.objectiveKind === 0
+    hud?.objectiveKind === 3
+      ? 'Survivor lost'
+      : scenario === 'rain'
+        ? 'Compare wet and sheltered crates'
+      : scenario === 'county'
+        ? hud?.objectiveKind === 0
           ? 'Scavenge nearby buildings for gear'
           : 'Explore county & scavenge supplies'
-      : hud?.objectiveKind === 2
-        ? 'Block cleared'
-        : hud?.objectiveKind === 3
-          ? 'Survivor lost'
+        : hud?.objectiveKind === 2
+          ? 'Block cleared'
           : hud?.objectiveKind === 1
             ? `Clear Birch Street (${zombies} left)`
             : 'Scavenge houses for gear';
@@ -470,7 +489,9 @@ function Game() {
       ? activeMenu === 'start'
         ? `PROCEDURAL COUNTY · SEED ${seed}`
         : `${districtName} · SEED ${seed}`
-      : 'BIRCH STREET · RESIDENTIAL BLOCK';
+      : scenario === 'rain'
+        ? `RAIN TRIAL · SEED ${seed}`
+        : 'BIRCH STREET · RESIDENTIAL BLOCK';
 
   return (
     <View style={styles.screen}>
@@ -597,17 +618,17 @@ function Game() {
               <View
                 accessible
                 accessibilityLabel={
-                  scenario === 'county'
+                  scenario !== 'birch'
                     ? `${zombies} infected nearby`
                     : `${zombies} of ${zombiesTotal} infected remaining`
                 }
                 pointerEvents="none"
                 style={[styles.threats, compact && styles.threatsCompact]}>
                 <Text style={styles.statusLabel}>
-                  {scenario === 'county' ? 'NEARBY' : 'INFECTED'}
+                  {scenario === 'birch' ? 'INFECTED' : 'NEARBY'}
                 </Text>
                 <Text style={styles.threatCount}>
-                  {scenario === 'county' ? zombies : `${zombies}/${zombiesTotal}`}
+                  {scenario === 'birch' ? `${zombies}/${zombiesTotal}` : zombies}
                 </Text>
               </View>
 
@@ -874,7 +895,7 @@ function Game() {
                   })}
                 </View>
 
-                {scenario === 'county' && (
+                {scenario !== 'birch' && (
                   <View style={styles.seedRow}>
                     <Text style={styles.seedLabel}>SEED</Text>
                     <TextInput

@@ -240,6 +240,7 @@ typedef struct {
 /* Create either the Birch Street encounter or the procedural county run. */
 ZbAction *zb_action_v2_create(uint64_t seed);
 ZbAction *zb_action_v2_create_county(uint64_t seed);
+ZbAction *zb_action_v2_create_rain_trial(uint64_t seed);
 void zb_action_v2_destroy(ZbAction *run);
 /* Suspend the run between display callbacks and discard all latched input. */
 void zb_action_v2_reset_clock(ZbAction *run);

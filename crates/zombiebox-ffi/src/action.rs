@@ -453,6 +453,7 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
             }
             ActionEvent::BulletTrace { .. }
             | ActionEvent::Flame { .. }
+            | ActionEvent::ElectricShock { .. }
             | ActionEvent::ThermalReaction { .. } => {}
             ActionEvent::ProjectileLaunched { kind, .. } => {
                 mask |= match kind {
@@ -531,8 +532,16 @@ pub extern "C" fn zb_action_v2_create_county(seed: u64) -> *mut ZbAction {
     Box::into_raw(Box::new(ZbAction::new_county(seed)))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn zb_action_v2_create_rain_trial(seed: u64) -> *mut ZbAction {
+    match ActionGame::rain_trial(seed) {
+        Ok((game, _)) => Box::into_raw(Box::new(ZbAction::with_game(game))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// # Safety
-/// A non-null run must come from zb_action_v2_create and have no active users.
+/// A non-null run must come from a zb_action_v2_create constructor and have no active users.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zb_action_v2_destroy(run: *mut ZbAction) {
     if !run.is_null() {

@@ -664,6 +664,7 @@ pub struct CacheLoot {
     pub pistol_ammo: u16,
     pub shotgun_ammo: u16,
     pub rockets: u16,
+    pub flame_fuel: u16,
     pub medkits: u8,
 }
 
@@ -695,6 +696,8 @@ pub enum InteractPrompt {
     Dismount = 9,
     RightBike = 10,
     Read = 11,
+    SprinklerOn = 12,
+    SprinklerOff = 13,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -929,6 +932,10 @@ pub enum ActionEvent {
         material: Material,
         destroyed: bool,
         light_changed: bool,
+    },
+    ElectricShock {
+        at: Tile3D,
+        pos: Vec3,
     },
     ThermalReaction {
         at: Tile3D,

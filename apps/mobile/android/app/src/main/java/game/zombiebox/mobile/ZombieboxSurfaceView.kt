@@ -79,7 +79,11 @@ private object Runs {
     }
 
     private fun createHandle(seed: Long, scenario: String): Long =
-        if (scenario == "birch") NativeGame.createV2(seed) else NativeGame.createCountyV2(seed)
+        when (scenario) {
+            "birch" -> NativeGame.createV2(seed)
+            "rain" -> NativeGame.createRainTrialV2(seed)
+            else -> NativeGame.createCountyV2(seed)
+        }
 }
 
 internal enum class ControlScheme {

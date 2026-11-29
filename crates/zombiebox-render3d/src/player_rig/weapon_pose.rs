@@ -5,7 +5,9 @@ use glam::{Mat4, Quat, Vec3};
 
 pub(super) fn shoulder_turn(weapon: Option<ActorPart>, action: CombatPose) -> f32 {
     match (weapon, action) {
-        (Some(ActorPart::Flamethrower | ActorPart::Shotgun | ActorPart::RocketLauncher), _) => -0.36,
+        (Some(ActorPart::Flamethrower | ActorPart::Shotgun | ActorPart::RocketLauncher), _) => {
+            -0.36
+        }
         (Some(ActorPart::Axe), CombatPose::Swing(t)) => axe_swing(t, 0.0).2 * 0.45,
         _ => 0.0,
     }
@@ -71,7 +73,13 @@ pub(super) fn weapon_stance(
             * Quat::from_rotation_x(-pitch * (1.0 - lower) - kick * recoil_pitch + lower * 0.48);
         let right_hand = rotation * Quat::from_rotation_x(-1.19);
         let left_hand = rotation * Quat::from_rotation_y(-0.28) * Quat::from_rotation_x(-1.36);
-        let support = rotation * (support_socket(model) * scale + Vec3::X * 0.021);
+        let support_point = if part == ActorPart::Flamethrower {
+            // Socket from the supplied flamethrower rig.
+            Vec3::new(0.0, 0.0, 0.314)
+        } else {
+            support_socket(model)
+        };
+        let support = rotation * (support_point * scale + Vec3::X * 0.021);
         grip = left.limit_grip(grip + support, left_hand) - support;
         grip = right.limit_grip(grip, right_hand);
         arms[1] = solve_arm(right, grip, right_hand, right.pole());
@@ -160,6 +168,7 @@ mod tests {
         for (part, model) in [
             (ActorPart::Pistol, WeaponModel::Pistol),
             (ActorPart::Shotgun, WeaponModel::Shotgun),
+            (ActorPart::Flamethrower, WeaponModel::Shotgun),
             (ActorPart::RocketLauncher, WeaponModel::RocketLauncher),
         ] {
             for pitch in [-0.5, 0.0, 0.5] {
@@ -186,8 +195,12 @@ mod tests {
                         .distance(weapon.w_axis.truncate())
                         < 1e-5
                 );
-                let left_grip =
-                    weapon.transform_point3(support_socket(model)) + aimed * (Vec3::X * 0.021);
+                let support = if part == ActorPart::Flamethrower {
+                    Vec3::new(0.0, 0.0, 0.314)
+                } else {
+                    support_socket(model)
+                };
+                let left_grip = weapon.transform_point3(support) + aimed * (Vec3::X * 0.021);
                 assert!(
                     arms[0].grip(ArmSide::Left).distance(left_grip) < 1e-4,
                     "{part:?} {pitch}"

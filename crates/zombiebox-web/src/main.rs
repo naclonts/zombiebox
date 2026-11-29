@@ -679,7 +679,7 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
     for (k, v) in fields {
         match k {
             "mode" => {
-                if !matches!(v, "county" | "birch") {
+                if !matches!(v, "county" | "birch" | "rain") {
                     return response_conn(400, "text/plain", b"invalid mode\n", keep_alive);
                 }
                 mode = v;
@@ -719,15 +719,19 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
         return response_conn(400, "text/plain", b"incomplete coordinates\n", keep_alive);
     }
 
-    let mut game = if mode == "birch" {
-        ActionGame::residential(seed)
-    } else {
-        let world = state.county_world(seed);
-        ActionGame::county_with_world(world)
+    let mut game = match mode {
+        "birch" => ActionGame::residential(seed),
+        "rain" => match ActionGame::rain_trial(seed) {
+            Ok((game, _)) => game,
+            Err(message) => {
+                return response_conn(422, "text/plain", message.as_bytes(), keep_alive);
+            }
+        },
+        _ => ActionGame::county_with_world(state.county_world(seed)),
     };
 
     let mut snapped = false;
-    if mode != "birch"
+    if mode == "county"
         && let (Some(tx), Some(ty)) = (x, y)
     {
         let target = Tile3D::new(tx, ty, floor);
@@ -817,6 +821,7 @@ fn handle_action_teleport(
     let can_preserve = {
         let session = &state.action_sessions[&id];
         session.game.mode() == ActionMode::County
+            && !session.game.is_rain_trial()
             && session.game.seed() == seed
             && session.game.outcome() == ActionOutcome::Playing
     };
@@ -1341,6 +1346,7 @@ fn action_run_json(id: u64, game: &ActionGame, preserved: bool, snapped: bool) -
     let pose = game.player_tile();
     let mode = match game.mode() {
         ActionMode::BirchStreet => "birch",
+        ActionMode::County if game.is_rain_trial() => "rain",
         ActionMode::County => "county",
     };
     format!(
@@ -1411,6 +1417,7 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
             }
             ActionEvent::BulletTrace { .. }
             | ActionEvent::Flame { .. }
+            | ActionEvent::ElectricShock { .. }
             | ActionEvent::ThermalReaction { .. } => {}
             ActionEvent::ProjectileLaunched { kind, .. } => {
                 mask |= match kind {

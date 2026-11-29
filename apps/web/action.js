@@ -390,7 +390,7 @@
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.id) return null;
       const seed = validateSeed(parsed.seed) ?? "42";
-      const mode = parsed.mode === "birch" ? "birch" : "county";
+      const mode = scenarioMode(parsed.mode);
       return {
         id: String(parsed.id),
         seed,
@@ -530,12 +530,19 @@
         return "[E] RIGHT MOTORCYCLE";
       case 11:
         return "[E] READ";
+      case 12:
+        return "[E] START SPRINKLER";
+      case 13:
+        return "[E] STOP SPRINKLER";
       default:
         return "";
     }
   }
 
   function objectiveTextFor(hud) {
+    if (state.runMode === "rain" && hud.objectiveKind !== 3) {
+      return "Compare wet and sheltered crates";
+    }
     switch (hud.objectiveKind) {
       case 2:
         return "Block cleared";
@@ -610,6 +617,9 @@
     if (dangerClose) {
       hudEyebrow.textContent = "DANGER CLOSE";
       hudEyebrow.classList.add("is-danger");
+    } else if (state.runMode === "rain") {
+      hudEyebrow.textContent = "RAIN TRIAL";
+      hudEyebrow.classList.remove("is-danger");
     } else if (hud.mode === 0) {
       hudEyebrow.textContent = "BIRCH STREET";
       hudEyebrow.classList.remove("is-danger");
@@ -685,13 +695,26 @@
     const valid = validateSeed(seedInput.value) !== null;
     seedError.hidden = valid;
     if (state.modalKind === "start") {
-      btnPrimary.textContent =
-        state.setupMode === "county" ? "Enter the county" : "Enter the block";
-      modalEyebrow.textContent =
-        state.setupMode === "county"
-          ? `PROCEDURAL COUNTY · SEED ${valid ? seedInput.value.trim() : state.setupSeed}`
-          : "BIRCH STREET · RESIDENTIAL BLOCK";
+      btnPrimary.textContent = {
+        county: "Enter the county", birch: "Enter the block", rain: "Start rain trial",
+      }[state.setupMode];
+      modalEyebrow.textContent = scenarioLabel(state.setupMode, valid ? seedInput.value.trim() : state.setupSeed);
+      modalCopy.textContent = {
+        county: "Scavenge buildings and survive across a seed-driven county.",
+        birch: "Clear Birch Street in the rain. Look for the gas station and its sprinkler control.",
+        rain: "Use slot 5 to compare the exposed and sheltered crates. Break the shelter support to let rain reach both.",
+      }[state.setupMode];
     }
+  }
+
+  function scenarioMode(mode) {
+    return mode === "rain" || mode === "birch" ? mode : "county";
+  }
+
+  function scenarioLabel(mode, seed) {
+    if (mode === "rain") return `RAIN TRIAL · SEED ${seed}`;
+    if (mode === "birch") return "BIRCH STREET · RESIDENTIAL BLOCK";
+    return `PROCEDURAL COUNTY · SEED ${seed}`;
   }
 
   function openModal(kind, customCopy) {
@@ -709,23 +732,15 @@
 
     if (kind === "start") {
       modalTitle.textContent = "Zombiebox";
-      modalCopy.textContent =
-        "Real-time isometric survival across a seed-driven county or Birch Street. Scavenge buildings, watch your noise, and outlast the dusk.";
       syncSetupUi();
     } else if (kind === "paused") {
-      modalEyebrow.textContent =
-        state.runMode === "county"
-          ? `PROCEDURAL COUNTY · SEED ${state.runSeed}`
-          : "BIRCH STREET · RESIDENTIAL BLOCK";
+      modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
       modalTitle.textContent = "Paused";
       modalCopy.textContent =
         "Clock suspended cleanly. Resume where you left off or configure a new run below.";
       btnPrimary.textContent = "Resume";
     } else if (kind === "won") {
-      modalEyebrow.textContent =
-        state.runMode === "county"
-          ? `PROCEDURAL COUNTY · SEED ${state.runSeed}`
-          : "BIRCH STREET · RESIDENTIAL BLOCK";
+      modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
       modalTitle.textContent = "Block Cleared";
       modalCopy.textContent =
         "Every infected threat on Birch Street is down. Start another run or explore the procedural county.";
@@ -736,10 +751,7 @@
       modalCopy.textContent = customCopy?.body || "";
       btnPrimary.textContent = "Close";
     } else if (kind === "dead") {
-      modalEyebrow.textContent =
-        state.runMode === "county"
-          ? `PROCEDURAL COUNTY · SEED ${state.runSeed}`
-          : "BIRCH STREET · RESIDENTIAL BLOCK";
+      modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
       modalTitle.textContent = "Survivor Lost";
       modalCopy.textContent =
         "The dusk claimed you. Adjust your scenario or seed and drop back in.";
@@ -1109,7 +1121,7 @@
       const created = await createActionRun(mode, validSeed, null);
       state.runId = String(created.id);
       state.runSeed = String(created.seed);
-      state.runMode = created.mode === "birch" ? "birch" : "county";
+      state.runMode = scenarioMode(created.mode);
       state.started = true;
       state.dead = false;
       state.hud = null;
@@ -1704,7 +1716,7 @@
 
   scenarioButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.setupMode = btn.dataset.scenario === "birch" ? "birch" : "county";
+      state.setupMode = scenarioMode(btn.dataset.scenario);
       syncSetupUi();
     });
   });

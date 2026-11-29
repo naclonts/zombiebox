@@ -12,7 +12,13 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
 
     assert!(game.deposit_heat(reverse_order, 5));
     assert!(game.deposit_water(reverse_order, 7));
-    assert_eq!(game.element_sample(reverse_order), ElementSample { heat: 0, wetness: 2 });
+    assert_eq!(
+        game.element_sample(reverse_order),
+        ElementSample {
+            heat: 0,
+            wetness: 2
+        }
+    );
 
     assert!(game.deposit_water(tile, 7));
     assert!(game.deposit_heat(tile, 5));
@@ -43,14 +49,17 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
     assert!(game.deposit_water(puddle, u16::MAX));
     assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE);
 
-    // Six active 60 Hz ticks apply one unit of ambient relaxation.
+    // These synthetic coordinates are outside the loaded county window;
+    // relaxation pauses there until the player returns.
     for _ in 0..6 {
         game.step(ActionInput::default());
     }
-    assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 3);
+    assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 2);
     assert_eq!(game.element_sample(tile).wetness, 0);
-    assert_eq!(game.element_sample(upper).heat, 8);
-    assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE - 1);
+    assert_eq!(game.element_sample(upper).heat, 9);
+    assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE);
+    let active = game.player_tile();
+    assert!(game.deposit_heat(active, 1));
 
     // Capacity overflow deterministically refuses a new key while existing keys remain writable.
     for i in 0..ELEMENT_MAX_ACTIVE_CELLS {
@@ -61,7 +70,7 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
     assert!(!game.deposit_heat(overflow, 1));
     assert_eq!(game.element_sample(overflow), ElementSample::default());
     assert!(game.deposit_heat(tile, 1));
-    // Once a nonzero entry relaxes to ambient, its slot is available again.
+    // Once a loaded nonzero entry relaxes to ambient, its slot is available again.
     for _ in 0..6 {
         game.step(ActionInput::default());
     }

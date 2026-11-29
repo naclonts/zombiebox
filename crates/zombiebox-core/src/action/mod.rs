@@ -83,6 +83,7 @@ enum InteractAction {
     Mount(VehicleId, Tile3D),
     Dismount(VehicleId, Tile3D),
     RightBike(VehicleId, Tile3D),
+    ToggleSprinkler(Tile3D, bool),
 }
 
 impl InteractAction {
@@ -99,6 +100,8 @@ impl InteractAction {
             Self::Mount(..) => InteractPrompt::Mount,
             Self::Dismount(..) => InteractPrompt::Dismount,
             Self::RightBike(..) => InteractPrompt::RightBike,
+            Self::ToggleSprinkler(_, true) => InteractPrompt::SprinklerOff,
+            Self::ToggleSprinkler(_, false) => InteractPrompt::SprinklerOn,
         }
     }
 
@@ -114,6 +117,7 @@ impl InteractAction {
             | Self::Mount(_, t)
             | Self::Dismount(_, t)
             | Self::RightBike(_, t) => t,
+            Self::ToggleSprinkler(t, _) => t,
         }
     }
 }
@@ -711,6 +715,9 @@ pub struct ActionGame {
     readable_fixtures: Vec<(ReadableId, PropAnchor)>,
     readable_id: ReadableId,
     read_open: bool,
+    rain_trial: bool,
+    sprinkler_active: bool,
+    sprinkler_route: Vec<Tile3D>,
 }
 
 impl ActionGame {
@@ -823,6 +830,9 @@ impl ActionGame {
             readable_fixtures: readable,
             readable_id: ReadableId::CountyDirectory,
             read_open: false,
+            rain_trial: false,
+            sprinkler_active: false,
+            sprinkler_route: Vec::new(),
         };
         game.sync_county_blueprint_props();
         game.sync_county_blueprint_readables();
@@ -855,10 +865,72 @@ impl ActionGame {
 
         block.update_visibility(player.position, player.floor);
 
+        let origin = block.origin();
+        let mut sprinkler_route: Vec<_> = [(21, 2), (22, 2), (21, 3), (22, 3)]
+            .into_iter()
+            .map(|(x, y)| Tile3D::new(origin.x + x, origin.y + y, 0))
+            .collect();
+        sprinkler_route.extend((7..=11).map(|x| Tile3D::new(origin.x + x, origin.y + 20, 0)));
+
         let stage = Stage::Residential(Box::new(block));
         let robot = Self::spawn_robot(&stage, player, player_body);
-        let readable = readable_fixtures(spawn, false);
-        let prop_anchors = readable.iter().map(|(_, anchor)| *anchor).collect();
+        let mut readable = readable_fixtures(spawn, false);
+        let mut prop_anchors: Vec<_> = readable.iter().map(|(_, anchor)| *anchor).collect();
+        let origin = match &stage {
+            Stage::Residential(block) => block.origin(),
+            _ => unreachable!(),
+        };
+        let station_at = |x, y| Tile3D::new(origin.x + x, origin.y + y, 0);
+        let fuel_pylon = PropAnchor {
+            anchor_uid: 0x4655_454c_0000_0003,
+            tile: station_at(29, 9),
+            id: PropId::FuelPylon,
+            span: PropSpan::new(1, 1),
+            attachment: CellAttachment::Floor,
+            facing: PropFacing::North,
+            offset: Vec3::ZERO,
+        };
+        readable.push((ReadableId::FuelPrices, fuel_pylon));
+        prop_anchors.push(fuel_pylon);
+        // The catalog meshes sit on the existing Birch Street roadside station pad.
+        prop_anchors.extend([
+            PropAnchor {
+                anchor_uid: 0x4655_454c_0000_0001,
+                tile: station_at(25, 7),
+                id: PropId::FuelPump,
+                span: PropSpan::new(1, 1),
+                attachment: CellAttachment::Floor,
+                facing: PropFacing::North,
+                offset: Vec3::ZERO,
+            },
+            PropAnchor {
+                anchor_uid: 0x4655_454c_0000_0002,
+                tile: station_at(27, 7),
+                id: PropId::FuelPump,
+                span: PropSpan::new(1, 1),
+                attachment: CellAttachment::Floor,
+                facing: PropFacing::North,
+                offset: Vec3::ZERO,
+            },
+        ]);
+        prop_anchors.push(PropAnchor {
+            anchor_uid: 0x5350_5249_4e4b_0001,
+            tile: station_at(23, 3),
+            id: PropId::Sign,
+            span: PropSpan::new(1, 1),
+            attachment: CellAttachment::WallMount,
+            facing: PropFacing::West,
+            offset: Vec3::ZERO,
+        });
+        let prop_tile_index = prop_anchors
+            .iter()
+            .flat_map(|anchor| {
+                anchor
+                    .span
+                    .covered_tiles(anchor.tile)
+                    .map(move |tile| (tile, anchor.anchor_uid))
+            })
+            .collect();
         Self {
             seed,
             world,
@@ -896,7 +968,7 @@ impl ActionGame {
             prop_anchors,
             prop_opened: Default::default(),
             prop_hp: Default::default(),
-            prop_tile_index: Default::default(),
+            prop_tile_index,
             prop_revision: 0,
             blueprint_prop_cursor: 0,
             blueprint_readable_cursor: 0,
@@ -905,6 +977,9 @@ impl ActionGame {
             readable_fixtures: readable,
             readable_id: ReadableId::BirchDirectory,
             read_open: false,
+            rain_trial: false,
+            sprinkler_active: false,
+            sprinkler_route,
         }
     }
 
@@ -1193,7 +1268,31 @@ impl ActionGame {
         }
         self.tick += 1;
         if self.tick % 6 == 0 {
-            self.elements.relax();
+            let stage = &self.stage;
+            self.elements
+                .relax(|tile| stage.spatial_cell(tile).is_some());
+            if self.sprinkler_active {
+                for tile in self.sprinkler_route.clone() {
+                    self.deposit_water(tile, 96);
+                }
+            }
+            if self.rain_active() {
+                let center = Tile3D::from_vec2(self.player.position, self.player.floor);
+                let phase = (self.tick / 6) as i32;
+                for dy in -6..=6 {
+                    for dx in -6..=6 {
+                        if dx * dx + dy * dy > 36 || (dx * 31 + dy * 17 + phase).rem_euclid(3) != 0
+                        {
+                            continue;
+                        }
+                        let tile = Tile3D::new(center.x + dx, center.y + dy, center.floor);
+                        let wet = self.element_sample(tile).wetness;
+                        if wet < 150 {
+                            self.deposit_rain(tile, (150 - wet).min(5));
+                        }
+                    }
+                }
+            }
         }
         let start_mode = self.control_mode();
 
@@ -1451,6 +1550,7 @@ impl ActionGame {
             self.apply_elemental_flame(from, to, floor);
         }
         self.step_elemental_targets();
+        self.step_elemental_releases();
         self.process_collapses();
 
         // 11. Compact dead (non-swelling) monsters and check outcome.
@@ -2250,6 +2350,22 @@ impl ActionGame {
         let floor = self.player.floor;
         let facing = self.player.facing.normalized();
 
+        if self.mode() == ActionMode::BirchStreet {
+            if let Some(panel) = self
+                .prop_anchors
+                .iter()
+                .find(|a| a.anchor_uid == 0x5350_5249_4e4b_0001)
+            {
+                let switch = Tile3D::new(panel.tile.x - 1, panel.tile.y, 0);
+                if floor == 0 && p.distance(switch.center()) <= INTERACT_FEATURE_RADIUS {
+                    return Some(InteractAction::ToggleSprinkler(
+                        switch,
+                        self.sprinkler_active,
+                    ));
+                }
+            }
+        }
+
         // Read fixtures are immediately discoverable at the seeded spawn.
         for (id, anchor) in &self.readable_fixtures {
             if self.prop_hp.get(&anchor.anchor_uid) == Some(&0) {
@@ -2622,6 +2738,9 @@ impl ActionGame {
             InteractAction::Mount(id, _) => self.try_mount(id),
             InteractAction::Dismount(id, _) => self.try_dismount(id),
             InteractAction::RightBike(id, _) => self.try_right_bike(id),
+            InteractAction::ToggleSprinkler(_, _) => {
+                self.toggle_sprinkler();
+            }
         }
     }
 
@@ -5379,5 +5498,38 @@ mod tests {
             )
             .unwrap();
         assert!(second.destroyed || hp > 0);
+    }
+
+    #[test]
+    fn birch_service_panel_uses_interact_prompt_to_toggle_sprinkler() {
+        let mut game = ActionGame::residential(42);
+        let panel = game
+            .prop_anchors
+            .iter()
+            .find(|anchor| anchor.anchor_uid == 0x5350_5249_4e4b_0001)
+            .copied()
+            .expect("service panel sign");
+        let switch = Tile3D::new(panel.tile.x - 1, panel.tile.y, 0);
+        game.player.position = switch.center();
+        game.player.floor = 0;
+        game.player.facing = Vec2::new(1.0, 0.0);
+        game.player_body = BodyState::from_pose_2d(
+            game.player.position,
+            game.player.facing,
+            0.0,
+            crate::spatial::SupportId::Terrain,
+        );
+        assert_eq!(
+            game.compute_interact_action(false)
+                .map(InteractAction::prompt),
+            Some(InteractPrompt::SprinklerOn)
+        );
+        game.resolve_interact(false);
+        assert!(game.sprinkler_active());
+        assert_eq!(
+            game.compute_interact_action(false)
+                .map(InteractAction::prompt),
+            Some(InteractPrompt::SprinklerOff)
+        );
     }
 }

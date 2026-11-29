@@ -268,6 +268,17 @@ impl CountyStage {
                 },
             );
             stage.ensure_starter_axe(entry, wake);
+            if let Some(position) = stage.find_starter_supply_tile(entry, wake) {
+                stage.add_starter_cache(
+                    (1 << 63) | 2,
+                    position,
+                    CacheLoot {
+                        weapon: Some(Weapon::Flamethrower),
+                        flame_fuel: 120,
+                        ..CacheLoot::default()
+                    },
+                );
+            }
         } else if let Some((_, ref starter_b)) = nearest_res {
             stage.setup_starter_gear(starter_b, wake);
         }
@@ -1086,7 +1097,7 @@ impl CountyStage {
             return;
         }
 
-        if let Some(axe_pos) = self.find_starter_axe_tile(entry, wake) {
+        if let Some(axe_pos) = self.find_starter_supply_tile(entry, wake) {
             self.add_starter_cache(
                 1 << 63,
                 axe_pos,
@@ -1110,7 +1121,7 @@ impl CountyStage {
         });
     }
 
-    fn find_starter_axe_tile(&self, entry: Position, wake: Position) -> Option<Position> {
+    fn find_starter_supply_tile(&self, entry: Position, wake: Position) -> Option<Position> {
         let mut candidates: Vec<(u32, u32, Position)> = Vec::new();
         for dy in -5..=5_i32 {
             for dx in -5..=5_i32 {

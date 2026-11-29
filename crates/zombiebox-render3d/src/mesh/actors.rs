@@ -166,39 +166,32 @@ impl ActorMeshLibrary {
 }
 
 fn flame_tool_mesh() -> MeshBuffer {
-    let mut b = MeshBuilder::new();
+    // Flattened triangles from the supplied GLB; the asset uses +Y up, +Z forward,
+    // and the primary hand socket at the origin, just like the other weapons.
+    const DATA: &[u8] = include_bytes!("../../../../assets/flamethrower/flamethrower.zbweapon");
     let meta = VertexMeta::DEFAULT
         .with_tag(GeometryTag::Actor)
         .with_flags(MaterialFlags::ACTOR_MIN_LIGHT | MaterialFlags::CUTAWAY_EXEMPT);
-    let iron = [0.19, 0.22, 0.23, 1.0];
-    emit_cuboid(
-        &mut b,
-        Vec3::new(0.0, 0.04, 0.12),
-        Vec3::new(0.04, 0.04, 0.25),
-        FaceMask::ALL,
-        iron,
-        meta,
-    );
-    emit_cuboid(
-        &mut b,
-        Vec3::new(0.0, 0.05, 0.37),
-        Vec3::new(0.056, 0.05, 0.06),
-        FaceMask::ALL,
-        [0.67, 0.39, 0.15, 1.0],
-        meta,
-    );
-    super::emit_cylinder(
-        &mut b,
-        Vec3::new(0.0, -0.13, -0.075),
-        0.085,
-        0.079,
-        0.23,
-        10,
-        true,
-        true,
-        [0.65, 0.16, 0.07, 1.0],
-        meta,
-    );
+    let mut b = MeshBuilder::new();
+    for tri in DATA.chunks_exact(48) {
+        let vertex = |i: usize| {
+            let p = &tri[i * 16..i * 16 + 16];
+            let f = |offset| f32::from_le_bytes(p[offset..offset + 4].try_into().unwrap());
+            (
+                Vec3::new(f(0), f(4), f(8)),
+                [
+                    p[12] as f32 / 255.0,
+                    p[13] as f32 / 255.0,
+                    p[14] as f32 / 255.0,
+                    p[15] as f32 / 255.0,
+                ],
+            )
+        };
+        let (a, color) = vertex(0);
+        let (c, _) = vertex(1);
+        let (d, _) = vertex(2);
+        b.push_triangle(a, c, d, color, meta);
+    }
     b.build()
 }
 

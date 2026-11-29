@@ -34,6 +34,7 @@ const OFFICE_SUPPLIES: Option<CacheLoot> = Some(CacheLoot {
     pistol_ammo: 6,
     shotgun_ammo: 0,
     rockets: 0,
+    flame_fuel: 0,
     medkits: 0,
 });
 
@@ -42,6 +43,7 @@ const MEDICAL_SUPPLIES: Option<CacheLoot> = Some(CacheLoot {
     pistol_ammo: 0,
     shotgun_ammo: 0,
     rockets: 0,
+    flame_fuel: 0,
     medkits: 1,
 });
 

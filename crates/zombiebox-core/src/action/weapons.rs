@@ -275,6 +275,13 @@ impl Inventory {
                 || (loot.weapon == Some(Weapon::RocketLauncher)
                     && self.mag[Weapon::RocketLauncher.slot()] == 0),
         );
+        self.add_ammo(
+            Weapon::Flamethrower,
+            loot.flame_fuel,
+            newly_unlocked == Some(Weapon::Flamethrower)
+                || (loot.weapon == Some(Weapon::Flamethrower)
+                    && self.mag[Weapon::Flamethrower.slot()] == 0),
+        );
 
         if loot.medkits > 0 {
             self.medkits = self

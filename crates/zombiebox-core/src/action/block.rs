@@ -209,8 +209,15 @@ const HOUSE_BLUEPRINTS: [HouseBlueprint; 3] = [
 ];
 
 // Streetlights (6) at exact local coordinates specified for the residential block.
-const STREETLIGHT_POSITIONS: [(usize, usize); 6] =
-    [(16, 26), (18, 28), (4, 26), (31, 26), (16, 12), (6, 10)];
+const STREETLIGHT_POSITIONS: [(usize, usize); 7] = [
+    (16, 26),
+    (18, 28),
+    (4, 26),
+    (31, 26),
+    (16, 12),
+    (6, 10),
+    (26, 5),
+];
 
 // Porch lights (5): House 1 front, House 2 west & east fronts, House 3 front, NE Park shed.
 const PORCH_LIGHT_POSITIONS: [(usize, usize); 5] = [(9, 23), (22, 23), (27, 23), (10, 9), (26, 5)];
@@ -257,8 +264,8 @@ pub fn tile_spec(kind: TileKind, wall_mat: Material) -> (Material, u16) {
 /// Damage dealt by `kind` against a structure or prop of material `mat`.
 pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
     use DamageKind::{
-        Axe, Bullet, CausticBurst, MonsterMelee, RocketBlast, RocketSplash, ShotgunPellet,
-        Thermal, VehicleImpact,
+        Axe, Bullet, CausticBurst, MonsterMelee, RocketBlast, RocketSplash, ShotgunPellet, Thermal,
+        VehicleImpact,
     };
     match mat {
         Material::Glass => match kind {
@@ -458,6 +465,7 @@ impl ResidentialBlock {
 
         block.stamp_exterior();
         block.stamp_houses();
+        block.buildings.rotate_left(2);
         block.init_lights();
         block.init_caches();
         block.init_monster_spawns();
@@ -870,6 +878,87 @@ impl ResidentialBlock {
                 cell.set_kind(kind, Material::None);
             }
         }
+
+        // Open, flat canopy over the forecourt. Its cells retain their authored
+        // ground surfaces and contents, while the building roof supplies the
+        // actual overhead support used by rain and rendering queries.
+        let (x, y, width, height) = (21usize, 5usize, 7usize, 4usize);
+        let (wx, wy) = (self.origin.x + x as i32, self.origin.y + y as i32);
+        let (wings, wing_count) =
+            BuildingInfo::single_wing_array(wx, wy, width as i32, height as i32, 1);
+        self.buildings.push(BuildingInfo {
+            id: 4,
+            uid: BuildingUid::from_coords(wx, wy, 4),
+            name: "Birch Street Fuel",
+            x: wx,
+            y: wy,
+            width: width as i32,
+            height: height as i32,
+            floors: 1,
+            style: BuildingStyle::DowntownOffice,
+            front_door: Position::new(wx + 2, wy + height as i32),
+            foundation_z: 0.0,
+            wings,
+            wing_count,
+        });
+        for ly in y..y + height {
+            for lx in x..x + width {
+                self.cell_mut(lx, ly, 0).building_id = 4;
+            }
+        }
+
+        // Compact service kiosk faces the pump apron. It gives the sprinkler
+        // control and electrical service panel a genuinely indoor fire route.
+        let (kx, ky, kw, kh) = (20usize, 1usize, 4usize, 4usize);
+        let (kwx, kwy) = (self.origin.x + kx as i32, self.origin.y + ky as i32);
+        let (wings, wing_count) =
+            BuildingInfo::single_wing_array(kwx, kwy, kw as i32, kh as i32, 1);
+        self.buildings.push(BuildingInfo {
+            id: 5,
+            uid: BuildingUid::from_coords(kwx, kwy, 5),
+            name: "Birch Street Fuel Service",
+            x: kwx,
+            y: kwy,
+            width: kw as i32,
+            height: kh as i32,
+            floors: 1,
+            style: BuildingStyle::DowntownStorefront,
+            front_door: Position::new(kwx + 2, kwy + 3),
+            foundation_z: 0.0,
+            wings,
+            wing_count,
+        });
+        for ly in ky..ky + kh {
+            for lx in kx..kx + kw {
+                let perimeter = lx == kx || lx + 1 == kx + kw || ly == ky || ly + 1 == ky + kh;
+                let door = lx == kx + 2 && ly + 1 == ky + kh;
+                let cell = self.cell_mut(lx, ly, 0);
+                cell.building_id = 5;
+                cell.surface = if door {
+                    Surface::Porch
+                } else {
+                    Surface::WoodFloor
+                };
+                cell.indoor = !door;
+                cell.load_bearing = perimeter && !door;
+                if door {
+                    cell.set_kind(
+                        TileKind::Door {
+                            open: true,
+                            exterior: true,
+                        },
+                        Material::WoodDoor,
+                    );
+                } else if perimeter {
+                    cell.set_kind(TileKind::ExteriorWall, Material::WoodSiding);
+                } else {
+                    cell.set_kind(TileKind::Empty, Material::None);
+                }
+            }
+        }
+        let service_lamp = self.cell_mut(26, 5, 0);
+        service_lamp.surface = Surface::Sidewalk;
+        service_lamp.set_kind(TileKind::Streetlight, Material::MetalPole);
     }
 
     fn stamp_houses(&mut self) {
@@ -1188,6 +1277,8 @@ impl ResidentialBlock {
                 floor: 0,
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
+                    weapon: Some(Weapon::Flamethrower),
+                    flame_fuel: 120,
                     shotgun_ammo: 6,
                     medkits: 1,
                     ..CacheLoot::default()
@@ -2376,7 +2467,7 @@ mod tests {
                     .iter()
                     .filter(|l| l.kind == LightKind::Streetlight)
                     .count(),
-                6
+                7
             );
             assert_eq!(
                 block
@@ -2396,7 +2487,7 @@ mod tests {
                 )
             );
             assert_eq!(floors, NUM_FLOORS as u8);
-            assert_eq!(block.buildings().len(), 3);
+            assert_eq!(block.buildings().len(), 5);
             assert_eq!(block.buildings()[0].style, BuildingStyle::BirchSage);
             assert_eq!(block.buildings()[1].style, BuildingStyle::ColonialBrick);
             assert_eq!(block.buildings()[2].style, BuildingStyle::BlueClapboard);

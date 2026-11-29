@@ -34,6 +34,13 @@ JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createCountyV2(
     return (jlong)(intptr_t)zb_action_v2_create_county((uint64_t)seed);
 }
 
+JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createRainTrialV2(
+    JNIEnv *env, jclass type, jlong seed) {
+    (void)env;
+    (void)type;
+    return (jlong)(intptr_t)zb_action_v2_create_rain_trial((uint64_t)seed);
+}
+
 JNIEXPORT void JNICALL Java_game_zombiebox_mobile_NativeGame_destroyV2(
     JNIEnv *env, jclass type, jlong handle) {
     (void)env;

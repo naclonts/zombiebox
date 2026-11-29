@@ -89,6 +89,8 @@ make build ZOMBIEBOX_DEBUG_LOADOUT=0  # Android APK
 
 For direct Cargo or Gradle builds, set `ZOMBIEBOX_DEBUG_LOADOUT=1` to enable the debug loadout.
 
+Choose **Birch Street** to play the block in the rain and reach the gas station. Approach the sprinkler control and use the contextual interact prompt to toggle it. Choose **Rain Trial** to compare a sheltered crate with an exposed one, then break the support and check where the rain reaches.
+
 ## Run the desktop 3D viewer
 
 ```sh

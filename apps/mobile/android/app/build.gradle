@@ -51,6 +51,7 @@ def buildZombieboxRust = tasks.register('buildZombieboxRust', Exec) {
     inputs.files(fileTree(rustSources.dir('assets/zombies/converted').asFile) {
         include '*.zbzs', '*.zbsk'
     })
+    inputs.file(rustSources.file('assets/flamethrower/flamethrower.zbweapon'))
     inputs.file(jniSource)
     inputs.property('abis', zombieboxAbis.join(','))
     inputs.property('debugLoadout', debugLoadout)
