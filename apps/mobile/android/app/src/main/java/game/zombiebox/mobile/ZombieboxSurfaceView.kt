@@ -351,7 +351,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     }
 
     fun selectWeapon(slot: Int) {
-        if (canPlay() && !riding && !recovering && slot in 0..3) {
+        if (canPlay() && !riding && !recovering && slot in 0..4) {
             pendingSelectWeapon = slot
         }
     }
@@ -1322,6 +1322,7 @@ internal class HudChangedEvent(surfaceId: Int, viewId: Int, private val words: I
         putInt("activeReserve", w2 and 0xffff)
         putInt("pistolReserve", (w2 ushr 16) and 0xffff)
         putInt("shotgunReserve", w3 and 0xffff)
+        putInt("flameFuel", words[7] ushr 16)
         putInt("rocketReserve", (w3 ushr 16) and 0xffff)
         putInt("pistolMag", w4 and 0xff)
         putInt("shotgunMag", (w4 ushr 8) and 0xff)

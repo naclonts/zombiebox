@@ -348,6 +348,7 @@ impl ActorAnimator {
             Weapon::Axe => ActorPart::Axe,
             Weapon::Pistol => ActorPart::Pistol,
             Weapon::Shotgun => ActorPart::Shotgun,
+            Weapon::Flamethrower => ActorPart::Flamethrower,
             Weapon::RocketLauncher => ActorPart::RocketLauncher,
         });
         let meta = actor_meta(p.pose.floor);

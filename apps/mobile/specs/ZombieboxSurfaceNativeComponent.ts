@@ -19,6 +19,7 @@ type Hud = Readonly<{
   pistolReserve: CodegenTypes.Int32;
   shotgunMag: CodegenTypes.Int32;
   shotgunReserve: CodegenTypes.Int32;
+  flameFuel: CodegenTypes.Int32;
   rocketMag: CodegenTypes.Int32;
   rocketReserve: CodegenTypes.Int32;
   reloadProgress: CodegenTypes.Int32;

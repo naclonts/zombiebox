@@ -50,7 +50,7 @@
     "ATTACK", "EVADE", "RETURN", "MOVING", "INACTIVE", "SCOUT BLOCKED",
   ];
 
-  const WEAPON_TITLES = ["AXE", "PISTOL", "SHOTGUN", "ROCKET"];
+  const WEAPON_TITLES = ["AXE", "PISTOL", "SHOTGUN", "ROCKET", "FLAMETHROWER"];
 
   const $ = (id) => document.getElementById(id);
 
@@ -80,7 +80,7 @@
   const btnInteract = $("btn-interact");
   const btnHeal = $("btn-heal");
   const btnReload = $("btn-reload");
-  const slotButtons = [0, 1, 2, 3].map((i) => $("slot-" + i));
+  const slotButtons = [0, 1, 2, 3, 4].map((i) => $("slot-" + i));
 
   const toastEl = $("action-toast");
   const overlayEl = $("action-overlay");
@@ -603,7 +603,7 @@
       hudWeaponTitle.textContent = WEAPON_TITLES[hud.equippedWeapon] || "WEAPON";
       hudWeaponReadout.textContent = reloading
         ? `RELOAD ${hud.reloadProgress}%`
-        : `${hud.activeMag}/${hud.activeReserve}`;
+        : `${hud.activeMag}/${hud.activeReserve}${hud.equippedWeapon === 4 ? " FUEL" : ""}`;
       hudWeaponReadout.classList.toggle("is-low", lowAmmo && !reloading);
     }
 
@@ -659,6 +659,7 @@
       hud.pistolMag + hud.pistolReserve,
       hud.shotgunMag + hud.shotgunReserve,
       hud.rocketMag + hud.rocketReserve,
+      hud.flameFuel,
     ];
     slotButtons.forEach((btn, idx) => {
       const owned = (hud.ownedWeaponsMask & (1 << idx)) !== 0;
@@ -864,16 +865,17 @@
       view.getUint8(0) !== 0x5a ||
       view.getUint8(1) !== 0x42 ||
       view.getUint8(2) !== 0x46 ||
-      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34)
+      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35)
     ) {
       throw new Error("Invalid ZBF frame header");
     }
 
     const fw = view.getUint16(4, true);
     const fh = view.getUint16(6, true);
-    const isV4 = view.getUint8(3) === 0x34;
+    const isV5 = view.getUint8(3) === 0x35;
+    const isV4 = view.getUint8(3) === 0x34 || isV5;
     const isV3 = view.getUint8(3) === 0x33 || isV4;
-    const headerSize = isV4 ? 76 : isV3 ? 72 : 64;
+    const headerSize = isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
     const needed = headerSize + fw * fh * 4;
     if (buf.byteLength < needed) {
       throw new Error("Truncated ZBF2 pixel buffer");
@@ -911,6 +913,7 @@
       activeMagCap: view.getUint8(52),
       pistolMag: view.getUint8(53),
       shotgunMag: view.getUint8(54),
+      flameFuel: isV5 ? view.getUint16(76, true) : 0,
       rocketMag: view.getUint8(55),
       reloadProgress: view.getUint8(56),
       medkits: view.getUint8(57),
@@ -1014,7 +1017,7 @@
       `&ax=${ax.toFixed(4)}&ay=${ay.toFixed(4)}` +
       `&lyaw=${lookYaw.toFixed(5)}&lpitch=${lookPitch.toFixed(5)}` +
       `&flags=${flags}&weapon=${selectWeapon}&advance=${advance ? 1 : 0}` +
-      `&camera=${state.cameraMode}&frame_version=4` +
+      `&camera=${state.cameraMode}&frame_version=5` +
       (advance && input.robotCommands.length ? `&robot_command=${input.robotCommands.shift()}` : "") +
       `&control_kind=${state.controlMode}` +
       `&steer=${state.controlMode ? mx.toFixed(4) : "0"}` +
@@ -1556,7 +1559,7 @@
       e.preventDefault();
       ensureAudio();
       input.pendingFlags |= FLAG_HEAL;
-    } else if (state.controlMode === 0 && k >= "1" && k <= "4") {
+    } else if (state.controlMode === 0 && k >= "1" && k <= "5") {
       e.preventDefault();
       ensureAudio();
       input.pendingWeapon = Number(k) - 1;

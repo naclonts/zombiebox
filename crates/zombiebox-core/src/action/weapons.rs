@@ -149,6 +149,22 @@ pub const WEAPON_SPECS: [WeaponSpec; Weapon::COUNT] = [
         move_speed_mult: 0.90,
         fire_noise_radius: 10.0,
     },
+    // Slot 4: Flamethrower. Fuel is spent in short pulses while held.
+    WeaponSpec {
+        weapon: Weapon::Flamethrower,
+        fire_cooldown: 4,
+        mag_capacity: 100,
+        max_reserve: 200,
+        reload_mode: ReloadMode::Magazine,
+        reload_ticks: 90,
+        range: 4.0,
+        pellets: 1,
+        monster_damage: 0,
+        knockback: 0.0,
+        hitstun_ticks: 0,
+        move_speed_mult: 0.9,
+        fire_noise_radius: 6.0,
+    },
 ];
 
 #[inline]
@@ -208,9 +224,14 @@ impl Inventory {
                 let slot = spec.weapon.slot();
                 inventory.owned_mask |= spec.weapon.bit();
                 if spec.mag_capacity > 0 {
-                    let loaded = STARTING_AMMO.min(u16::from(spec.mag_capacity));
+                    let starting_ammo = if spec.weapon == Weapon::Flamethrower {
+                        100
+                    } else {
+                        STARTING_AMMO
+                    };
+                    let loaded = starting_ammo.min(u16::from(spec.mag_capacity));
                     inventory.mag[slot] = loaded as u8;
-                    inventory.reserve[slot] = STARTING_AMMO - loaded;
+                    inventory.reserve[slot] = starting_ammo - loaded;
                 }
             }
         }
@@ -827,6 +848,16 @@ pub(crate) fn try_fire_or_swing_3d(
                 floor: spawn_floor,
                 dir: aim_dir3.xy(),
                 velocity: aim_dir3 * ROCKET_SPEED,
+            });
+        }
+        Weapon::Flamethrower => {
+            let distance = world
+                .raycast(Ray3::new(muzzle_pos, aim_dir3), spec.range)
+                .map_or(spec.range, |hit| hit.distance.clamp(0.0, spec.range));
+            events.push(ActionEvent::Flame {
+                from: muzzle_pos,
+                to: muzzle_pos + aim_dir3 * distance,
+                floor: player.floor,
             });
         }
         Weapon::Axe => unreachable!(),

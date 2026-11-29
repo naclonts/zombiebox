@@ -551,6 +551,7 @@ pub enum DamageKind {
     MonsterMelee,
     CausticBurst,
     VehicleImpact,
+    Thermal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -616,12 +617,18 @@ pub enum Weapon {
     Pistol = 1,
     Shotgun = 2,
     RocketLauncher = 3,
+    Flamethrower = 4,
 }
 
 impl Weapon {
-    pub const COUNT: usize = 4;
-    pub const ALL: [Self; Self::COUNT] =
-        [Self::Axe, Self::Pistol, Self::Shotgun, Self::RocketLauncher];
+    pub const COUNT: usize = 5;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Axe,
+        Self::Pistol,
+        Self::Shotgun,
+        Self::RocketLauncher,
+        Self::Flamethrower,
+    ];
 
     pub const fn slot(self) -> usize {
         self as usize
@@ -637,6 +644,7 @@ impl Weapon {
             1 => Some(Self::Pistol),
             2 => Some(Self::Shotgun),
             3 => Some(Self::RocketLauncher),
+            4 => Some(Self::Flamethrower),
             _ => None,
         }
     }
@@ -898,6 +906,12 @@ pub enum ActionEvent {
         dir: Vec2,
         velocity: Vec3,
     },
+    /// A single fuel pulse, ending at the first solid world contact.
+    Flame {
+        from: Vec3,
+        to: Vec3,
+        floor: Floor,
+    },
     RocketBlast {
         at: Vec3,
         floor: Floor,
@@ -915,6 +929,11 @@ pub enum ActionEvent {
         material: Material,
         destroyed: bool,
         light_changed: bool,
+    },
+    ThermalReaction {
+        at: Tile3D,
+        pos: Vec3,
+        melted: bool,
     },
     StructuralCollapse {
         at: Tile3D,
@@ -1055,6 +1074,8 @@ pub struct ActionHud {
     pub shotgun_reserve: u16,
     pub rocket_mag: u8,
     pub rocket_reserve: u16,
+    pub flamethrower_mag: u8,
+    pub flamethrower_reserve: u16,
     pub reloading: bool,
     pub can_reload: bool,
     pub reload_progress: u8, // 0..=100

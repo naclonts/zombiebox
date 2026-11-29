@@ -60,7 +60,7 @@ static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction 
     packed[5] = pack_u16x2(out->zombies, out->zombies_total);
     packed[6] = pack_u8x4(out->caches_found, out->caches_total, out->interact_kind,
                           out->objective_kind);
-    packed[7] = (jint)(uint32_t)out->status_flags;
+    packed[7] = pack_u16x2(out->status_flags, out->flame_fuel);
     ZbActionLocation loc;
     memset(&loc, 0, sizeof loc);
     zb_action_v2_location(run, &loc);

@@ -2,6 +2,8 @@ The trick to making weather, fire, water, electricity, and massive explosions in
 
 Instead of scripting pairwise interactions between objects, every material exposes physical properties, and lightweight simulation passes read and mutate a shared spatial grid.
 
+The [action-core framework](framework.md) specifies the first increment, target identities and simulation steps.
+
 ---
 
 ## 1. The Foundation: Sparse Grid + Material Registry

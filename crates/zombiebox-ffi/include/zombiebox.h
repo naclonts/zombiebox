@@ -60,7 +60,8 @@ enum ZbWeapon {
     ZB_WEAPON_AXE = 0,
     ZB_WEAPON_PISTOL = 1,
     ZB_WEAPON_SHOTGUN = 2,
-    ZB_WEAPON_ROCKET = 3
+    ZB_WEAPON_ROCKET = 3,
+    ZB_WEAPON_FLAMETHROWER = 4
 };
 
 #define ZB_WEAPON_NONE UINT8_C(255)
@@ -200,6 +201,7 @@ typedef struct {
     uint8_t caches_total;
     uint8_t interact_kind;
     uint8_t objective_kind;
+    uint16_t flame_fuel;
 } ZbActionFrameOutput;
 
 enum ZbActionControlKind {

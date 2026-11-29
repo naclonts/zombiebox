@@ -129,6 +129,7 @@ const WEAPON_SLOTS: ReadonlyArray<{
   {slot: 1, short: 'PST', title: 'PISTOL'},
   {slot: 2, short: 'SHT', title: 'SHOTGUN'},
   {slot: 3, short: 'RKT', title: 'ROCKET'},
+  {slot: 4, short: 'FLM', title: 'FLAMETHROWER'},
 ];
 
 const menuContentByScenario: Record<
@@ -427,7 +428,7 @@ function Game() {
         ? 'MELEE'
         : reloading
           ? `RELOAD ${hud?.reloadProgress ?? 0}%`
-          : `${hud?.activeMag ?? 0}/${hud?.activeReserve ?? 0}`;
+          : `${hud?.activeMag ?? 0}/${hud?.activeReserve ?? 0}${equippedWeapon === 4 ? ' FUEL' : ''}`;
 
   const objectiveEyebrow = dangerClose
     ? 'DANGER CLOSE'
@@ -458,7 +459,8 @@ function Game() {
     if (!hud) return '0';
     if (slot === 1) return String(hud.pistolMag + hud.pistolReserve);
     if (slot === 2) return String(hud.shotgunMag + hud.shotgunReserve);
-    return String(hud.rocketMag + hud.rocketReserve);
+    if (slot === 3) return String(hud.rocketMag + hud.rocketReserve);
+    return String(hud.flameFuel);
   };
 
   const content = activeMenu ? menuContentByScenario[scenario][activeMenu] : null;

@@ -57,6 +57,36 @@ impl Effects {
                 ActionEvent::ShotFired { muzzle, floor, .. } => {
                     self.add(muzzle, floor, [1.0, 0.73, 0.25, 1.0], 0.08, 0.13)
                 }
+                ActionEvent::Flame { from, to, floor } => {
+                    let delta = to - from;
+                    let steps = ((delta.length() * 6.0).ceil() as usize).clamp(1, 28);
+                    for i in 0..steps {
+                        let t = (i as f32 + 0.5) / steps as f32;
+                        let glow = [1.0, 0.84 - 0.55 * t, 0.13 - 0.10 * t, 1.0];
+                        self.add(from + delta * t, floor, glow, 0.09, 0.07 + 0.09 * t);
+                    }
+                }
+                ActionEvent::ThermalReaction { at, pos, melted } => {
+                    if melted {
+                        self.add(pos, at.floor, [1.0, 0.86, 0.48, 1.0], 0.24, 0.13);
+                        self.add(
+                            pos - SimVec3::Z * 0.17,
+                            at.floor,
+                            [1.0, 0.46, 0.07, 1.0],
+                            0.29,
+                            0.065,
+                        );
+                    } else {
+                        self.add(pos, at.floor, [1.0, 0.32, 0.035, 1.0], 0.20, 0.15);
+                        self.add(
+                            pos + SimVec3::Z * 0.19,
+                            at.floor,
+                            [1.0, 0.69, 0.08, 1.0],
+                            0.16,
+                            0.085,
+                        );
+                    }
+                }
                 ActionEvent::BulletTrace { from, to, .. } => self.traces.push(Trace {
                     from,
                     to,
@@ -268,6 +298,43 @@ mod tests {
             cell.visibility = TileVisibility::Visible;
         }
         assert!(effects.prepare(&frame, 0.1).is_empty());
+    }
+
+    #[test]
+    fn flame_stream_and_target_reactions_produce_visible_geometry() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        let from = frame.dynamic.player.foot_pos + SimVec3::Z;
+        let to = from + SimVec3::X * 2.0;
+        let tile = zombiebox_core::Tile3D::from_vec2(to.xy(), 0);
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        frame.events = vec![ActionEvent::Flame { from, to, floor: 0 }];
+        let mut effects = Effects::new();
+        let stream = effects.prepare(&frame, 0.0);
+        stream.validate().unwrap();
+        assert!(!stream.is_empty());
+        assert!(effects.sparks.first().unwrap().at.x < from.x + 0.2);
+        assert!(effects.sparks.last().unwrap().at.x > to.x - 0.2);
+        for melted in [false, true] {
+            let mut effects = Effects::new();
+            frame.events = vec![ActionEvent::ThermalReaction {
+                at: tile,
+                pos: to,
+                melted,
+            }];
+            let mesh = effects.prepare(&frame, 0.0);
+            mesh.validate().unwrap();
+            assert!(!mesh.is_empty());
+            let secondary = effects.sparks[1].at;
+            assert_eq!(secondary.z < to.z, melted);
+            frame.events.clear();
+            for _ in 0..3 {
+                effects.prepare(&frame, 0.1);
+            }
+            assert!(effects.sparks.is_empty());
+        }
     }
 
     #[test]

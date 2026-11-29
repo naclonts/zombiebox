@@ -258,7 +258,7 @@ pub fn tile_spec(kind: TileKind, wall_mat: Material) -> (Material, u16) {
 pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
     use DamageKind::{
         Axe, Bullet, CausticBurst, MonsterMelee, RocketBlast, RocketSplash, ShotgunPellet,
-        VehicleImpact,
+        Thermal, VehicleImpact,
     };
     match mat {
         Material::Glass => match kind {
@@ -267,6 +267,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             ShotgunPellet | MonsterMelee => 15,
             RocketBlast => 200,
             RocketSplash => 100,
+            Thermal => 20,
         },
         Material::WoodLight => match kind {
             Axe | CausticBurst => 25,
@@ -276,6 +277,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             RocketSplash => 120,
             MonsterMelee => 12,
             VehicleImpact => 100,
+            Thermal => 8,
         },
         Material::WoodDoor => match kind {
             Axe => 20,
@@ -285,6 +287,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             RocketSplash => 120,
             CausticBurst => 25,
             VehicleImpact => 120,
+            Thermal => 8,
         },
         Material::TreeWood => match kind {
             Axe | CausticBurst => 20,
@@ -293,6 +296,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             RocketBlast => 300,
             RocketSplash => 120,
             VehicleImpact => 160,
+            Thermal => 8,
         },
         Material::MetalPole => match kind {
             Axe | Bullet => 25,
@@ -302,6 +306,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             MonsterMelee => 5,
             CausticBurst => 20,
             VehicleImpact => 200,
+            Thermal => 12,
         },
         Material::Drywall => match kind {
             Axe | ShotgunPellet | MonsterMelee => 2,
@@ -310,6 +315,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             RocketSplash => 350,
             CausticBurst => 15,
             VehicleImpact => 90,
+            Thermal => 8,
         },
         Material::WoodSiding | Material::BrickMasonry => match kind {
             Axe | ShotgunPellet | MonsterMelee => 1,
@@ -318,6 +324,7 @@ pub fn damage_against(mat: Material, kind: DamageKind) -> u16 {
             RocketSplash => 380,
             CausticBurst => 10,
             VehicleImpact => 120,
+            Thermal => 16,
         },
         Material::None | Material::Flesh | Material::Caustic => 0,
     }

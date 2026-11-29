@@ -107,6 +107,7 @@ pub struct ZbActionFrameOutput {
     pub caches_total: u8,
     pub interact_kind: u8,
     pub objective_kind: u8,
+    pub flame_fuel: u16,
 }
 
 #[repr(C)]
@@ -323,7 +324,7 @@ impl ZbAction {
         let hud = self.game.hud();
         let low_ammo = matches!(
             hud.equipped,
-            Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher)
+            Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher | Weapon::Flamethrower)
         ) && (hud.active_mag == 0
             || (hud.active_mag_cap >= 4 && hud.active_mag <= hud.active_mag_cap / 4));
 
@@ -381,6 +382,9 @@ impl ZbAction {
             caches_total: hud.caches_total,
             interact_kind: hud.interact_prompt as u8,
             objective_kind: hud.objective_kind as u8,
+            flame_fuel: hud
+                .flamethrower_reserve
+                .saturating_add(u16::from(hud.flamethrower_mag)),
         }
     }
 
@@ -444,9 +448,12 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
                     Weapon::Pistol => ZB_SFX_PISTOL_FIRE,
                     Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
                     Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
+                    Weapon::Flamethrower => 0,
                 };
             }
-            ActionEvent::BulletTrace { .. } => {}
+            ActionEvent::BulletTrace { .. }
+            | ActionEvent::Flame { .. }
+            | ActionEvent::ThermalReaction { .. } => {}
             ActionEvent::ProjectileLaunched { kind, .. } => {
                 mask |= match kind {
                     ProjectileKind::Rocket => ZB_SFX_ROCKET_LAUNCH,
@@ -749,7 +756,8 @@ mod tests {
         assert_eq!(parse_select_weapon(2), Ok(Some(Weapon::Shotgun)));
         assert_eq!(parse_select_weapon(3), Ok(Some(Weapon::RocketLauncher)));
         assert!(parse_select_weapon(-2).is_err());
-        assert!(parse_select_weapon(4).is_err());
+        assert_eq!(parse_select_weapon(4), Ok(Some(Weapon::Flamethrower)));
+        assert!(parse_select_weapon(5).is_err());
     }
 
     #[test]

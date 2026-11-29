@@ -909,6 +909,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 "2" => frame_version = 2,
                 "3" => frame_version = 3,
                 "4" => frame_version = 4,
+                "5" => frame_version = 5,
                 _ => {
                     return response_conn(
                         400,
@@ -1069,7 +1070,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
         .get_mut(&id)
         .expect("run checked above");
     session.frame_version = frame_version;
-    if advance == 1 && frame_version == 4 {
+    if advance == 1 && frame_version >= 4 {
         if let Some(command) = robot_command {
             match command {
                 0 => session.game.command_robot(RobotCommand::Defensive),
@@ -1180,7 +1181,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 4 {
+    let payload = if session.frame_version == 5 {
+        encode_zbf5_frame(&session.game, w, h, audio_events, &pixels)
+    } else if session.frame_version == 4 {
         encode_zbf4_frame(&session.game, w, h, audio_events, &pixels)
     } else if session.frame_version == 3 {
         encode_zbf3_frame(&session.game, w, h, audio_events, &pixels)
@@ -1200,7 +1203,7 @@ fn encode_zbf2_frame(
     let hud = game.hud();
     let low_ammo = matches!(
         hud.equipped,
-        Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher)
+        Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher | Weapon::Flamethrower)
     ) && (hud.active_mag == 0
         || (hud.active_mag_cap >= 4 && hud.active_mag <= hud.active_mag_cap / 4));
 
@@ -1315,6 +1318,25 @@ fn encode_zbf4_frame(
     out
 }
 
+fn encode_zbf5_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio_events: u64,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf4_frame(game, w, h, audio_events, &[]);
+    let hud = game.hud();
+    let fuel = hud
+        .flamethrower_reserve
+        .saturating_add(u16::from(hud.flamethrower_mag));
+    out[0..4].copy_from_slice(b"ZBF5");
+    out.reserve(2 + pixels.len());
+    out.extend_from_slice(&fuel.to_le_bytes());
+    out.extend_from_slice(pixels);
+    out
+}
+
 fn action_run_json(id: u64, game: &ActionGame, preserved: bool, snapped: bool) -> String {
     let pose = game.player_tile();
     let mode = match game.mode() {
@@ -1384,9 +1406,12 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
                     Weapon::Pistol => ZB_SFX_PISTOL_FIRE,
                     Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
                     Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
+                    Weapon::Flamethrower => 0,
                 };
             }
-            ActionEvent::BulletTrace { .. } => {}
+            ActionEvent::BulletTrace { .. }
+            | ActionEvent::Flame { .. }
+            | ActionEvent::ThermalReaction { .. } => {}
             ActionEvent::ProjectileLaunched { kind, .. } => {
                 mask |= match kind {
                     ProjectileKind::Rocket => ZB_SFX_ROCKET_LAUNCH,
@@ -1611,6 +1636,15 @@ mod tests {
         assert_eq!(&v4[4..72], &v3[4..72]);
         assert_eq!(&v4[72..76], &game.robot_status());
         assert_eq!(&v4[76..], &pixels);
+        let v5 = encode_zbf5_frame(&game, 1, 1, 0, &pixels);
+        assert_eq!(&v5[..4], b"ZBF5");
+        assert_eq!(&v5[4..76], &v4[4..76]);
+        let hud = game.hud();
+        assert_eq!(
+            u16::from_le_bytes([v5[76], v5[77]]),
+            hud.flamethrower_reserve + u16::from(hud.flamethrower_mag)
+        );
+        assert_eq!(&v5[78..], &pixels);
     }
 
     #[test]

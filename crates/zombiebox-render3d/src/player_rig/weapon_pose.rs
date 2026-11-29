@@ -5,7 +5,7 @@ use glam::{Mat4, Quat, Vec3};
 
 pub(super) fn shoulder_turn(weapon: Option<ActorPart>, action: CombatPose) -> f32 {
     match (weapon, action) {
-        (Some(ActorPart::Shotgun | ActorPart::RocketLauncher), _) => -0.36,
+        (Some(ActorPart::Flamethrower | ActorPart::Shotgun | ActorPart::RocketLauncher), _) => -0.36,
         (Some(ActorPart::Axe), CombatPose::Swing(t)) => axe_swing(t, 0.0).2 * 0.45,
         _ => 0.0,
     }
@@ -43,7 +43,7 @@ pub(super) fn weapon_stance(
                 0.16,
                 0.025,
             ),
-            ActorPart::Shotgun => (
+            ActorPart::Shotgun | ActorPart::Flamethrower => (
                 WeaponModel::Shotgun,
                 Vec3::new(-0.087, 0.169, 0.150),
                 0.85,

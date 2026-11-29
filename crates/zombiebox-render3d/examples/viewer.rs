@@ -159,6 +159,7 @@ impl App {
             (KeyCode::KeyX, Weapon::Pistol),
             (KeyCode::KeyC, Weapon::Shotgun),
             (KeyCode::KeyV, Weapon::RocketLauncher),
+            (KeyCode::KeyB, Weapon::Flamethrower),
         ]
         .into_iter()
         .find_map(|(k, w)| self.once.contains(&k).then_some(w));

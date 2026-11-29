@@ -112,6 +112,7 @@ pub const fn weapon_look_ahead_distance(weapon: Option<Weapon>) -> f32 {
     match weapon {
         Some(Weapon::RocketLauncher) => 1.6,
         Some(Weapon::Pistol) => 1.4,
+        Some(Weapon::Flamethrower) => 0.9,
         Some(Weapon::Shotgun) => 1.15,
         Some(Weapon::Axe) => 0.7,
         None => 0.5,

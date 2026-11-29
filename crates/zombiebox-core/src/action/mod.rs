@@ -5,16 +5,24 @@ mod actors;
 pub mod ai;
 pub mod block;
 pub mod county;
+mod elements;
+mod precipitation;
 pub mod prop_catalog;
 pub mod props;
 pub mod readables;
 mod robot;
+mod thermal;
 pub mod types;
 pub mod vehicles;
 pub mod weapons;
 
 pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
+pub use elements::{
+    ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE,
+    ROCKET_HEAT_PULSE, ThermalProfile,
+};
+pub use precipitation::RainTrial;
 pub use prop_catalog::{PropCover, PropDef, PropId};
 pub use props::{CellAttachment, PropAnchor, PropFacing, PropSpan, PropState, PropView};
 pub use readables::{ReadableId, readable_text};
@@ -662,6 +670,7 @@ pub struct ActionGame {
     world: World,
     stage: Stage,
     tick: u64,
+    elements: elements::ElementField,
     player: Pose,
     player_body: BodyState,
     fall_peak_z: Option<f32>,
@@ -705,6 +714,23 @@ pub struct ActionGame {
 }
 
 impl ActionGame {
+    /// Sample transient heat and surface wetness at an absolute world tile.
+    pub fn element_sample(&self, tile: Tile3D) -> ElementSample {
+        self.elements.sample(tile)
+    }
+
+    /// Deposit heat; returns false when a new tile is rejected at capacity.
+    pub fn deposit_heat(&mut self, tile: Tile3D, amount: u16) -> bool {
+        self.elements
+            .deposit(tile, amount, elements::ElementKind::Heat)
+    }
+
+    /// Deposit water; returns false when a new tile is rejected at capacity.
+    pub fn deposit_water(&mut self, tile: Tile3D, amount: u16) -> bool {
+        self.elements
+            .deposit(tile, amount, elements::ElementKind::Water)
+    }
+
     pub fn new(seed: u64) -> Self {
         Self::county(seed)
     }
@@ -756,6 +782,7 @@ impl ActionGame {
             world,
             stage,
             tick: 0,
+            elements: Default::default(),
             player,
             player_body,
             fall_peak_z: None,
@@ -837,6 +864,7 @@ impl ActionGame {
             world,
             stage,
             tick: 0,
+            elements: Default::default(),
             player,
             player_body,
             fall_peak_z: None,
@@ -1164,6 +1192,9 @@ impl ActionGame {
             return;
         }
         self.tick += 1;
+        if self.tick % 6 == 0 {
+            self.elements.relax();
+        }
         let start_mode = self.control_mode();
 
         // 1. Tick timers, active blasts & dynamic light flashes.
@@ -1370,6 +1401,11 @@ impl ActionGame {
         for ev in &self.events[ev_combat_start..] {
             match *ev {
                 ActionEvent::RocketBlast { at, floor, radius } => {
+                    self.elements.deposit(
+                        Tile3D::from_vec2(at.xy(), floor),
+                        ROCKET_HEAT_PULSE,
+                        elements::ElementKind::Heat,
+                    );
                     let id = self.next_blast_id;
                     self.next_blast_id = self.next_blast_id.wrapping_add(1);
                     self.active_blasts.push(ActiveBlast {
@@ -1400,6 +1436,22 @@ impl ActionGame {
                 _ => {}
             }
         }
+
+        let flame_pulses: Vec<_> = self.events[ev_combat_start..]
+            .iter()
+            .filter_map(|event| {
+                if let ActionEvent::Flame { from, to, floor } = *event {
+                    Some((from, to, floor))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (from, to, floor) in flame_pulses {
+            self.apply_elemental_flame(from, to, floor);
+        }
+        self.step_elemental_targets();
+        self.process_collapses();
 
         // 11. Compact dead (non-swelling) monsters and check outcome.
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
@@ -2200,6 +2252,9 @@ impl ActionGame {
 
         // Read fixtures are immediately discoverable at the seeded spawn.
         for (id, anchor) in &self.readable_fixtures {
+            if self.prop_hp.get(&anchor.anchor_uid) == Some(&0) {
+                continue;
+            }
             let read_center = anchor.tile.center();
             let read_delta = read_center - p;
             let read_dist = read_delta.length();
@@ -2794,37 +2849,45 @@ impl ActionGame {
     }
 
     pub fn damage_tile(&mut self, tile: Tile3D, kind: DamageKind) -> Option<TileDamageResult> {
-        if let Some(anchor) = self.prop_anchor_at(tile) {
-            let def = anchor.id.def();
-            let hp = self
-                .prop_hp
-                .entry(anchor.anchor_uid)
-                .or_insert(def.durability);
-            if *hp == 0 {
-                return None;
-            }
-            let dmg = block::damage_against(def.material, kind);
-            if dmg == 0 {
-                return None;
-            }
-            *hp = hp.saturating_sub(dmg);
-            self.prop_revision = self.prop_revision.wrapping_add(1);
-            return Some(TileDamageResult {
-                damaged: true,
-                destroyed: *hp == 0,
-                material: def.material,
-                old_kind: TileKind::Prop(crate::action::types::PropKind::Crate),
-                new_kind: if *hp == 0 {
-                    TileKind::Rubble
-                } else {
-                    TileKind::Prop(crate::action::types::PropKind::Crate)
-                },
-                sound_radius: if *hp == 0 { 7.5 } else { 3.5 },
-                light_changed: false,
-                collapsed_cells: 0,
-            });
+        match self.prop_anchor_at(tile) {
+            Some(anchor) => self.damage_prop_anchor(anchor, kind),
+            None => self.stage.damage_tile(tile, kind),
         }
-        self.stage.damage_tile(tile, kind)
+    }
+
+    fn damage_prop_anchor(
+        &mut self,
+        anchor: PropAnchor,
+        kind: DamageKind,
+    ) -> Option<TileDamageResult> {
+        let def = anchor.id.def();
+        let hp = self
+            .prop_hp
+            .entry(anchor.anchor_uid)
+            .or_insert(def.durability);
+        if *hp == 0 {
+            return None;
+        }
+        let dmg = block::damage_against(def.material, kind);
+        if dmg == 0 {
+            return None;
+        }
+        *hp = hp.saturating_sub(dmg);
+        self.prop_revision = self.prop_revision.wrapping_add(1);
+        Some(TileDamageResult {
+            damaged: true,
+            destroyed: *hp == 0,
+            material: def.material,
+            old_kind: TileKind::Prop(crate::action::types::PropKind::Crate),
+            new_kind: if *hp == 0 {
+                TileKind::Rubble
+            } else {
+                TileKind::Prop(crate::action::types::PropKind::Crate)
+            },
+            sound_radius: if *hp == 0 { 7.5 } else { 3.5 },
+            light_changed: false,
+            collapsed_cells: 0,
+        })
     }
 
     pub const fn prop_revision(&self) -> u64 {
@@ -3267,6 +3330,8 @@ impl ActionGame {
             shotgun_reserve: self.inventory.reserve[Weapon::Shotgun.slot()],
             rocket_mag: self.inventory.mag[Weapon::RocketLauncher.slot()],
             rocket_reserve: self.inventory.reserve[Weapon::RocketLauncher.slot()],
+            flamethrower_mag: self.inventory.mag[Weapon::Flamethrower.slot()],
+            flamethrower_reserve: self.inventory.reserve[Weapon::Flamethrower.slot()],
             reloading: self.inventory.reload.is_some(),
             can_reload: self.inventory.can_reload(),
             reload_progress: self.inventory.reload_progress_pct(),
@@ -3363,7 +3428,11 @@ mod tests {
                 let slot = weapon.slot();
                 let loaded = inventory.mag[slot];
                 assert_eq!(loaded, weapons::weapon_spec(weapon).mag_capacity);
-                let expected = if weapon == Weapon::Axe { 0 } else { 20 };
+                let expected = match weapon {
+                    Weapon::Axe => 0,
+                    Weapon::Flamethrower => 100,
+                    _ => 20,
+                };
                 assert_eq!(u16::from(loaded) + inventory.reserve[slot], expected);
             }
 

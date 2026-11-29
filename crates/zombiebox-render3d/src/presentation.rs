@@ -549,6 +549,7 @@ impl Presentation {
                 | ActorPart::Axe
                 | ActorPart::Pistol
                 | ActorPart::Shotgun
+                | ActorPart::Flamethrower
                 | ActorPart::RocketLauncher => survivor_opacity,
                 _ => 255,
             };

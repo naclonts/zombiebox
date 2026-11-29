@@ -21,7 +21,7 @@ pub(crate) fn draw_first_person(
     let (drop, depth) = match part {
         ActorPart::Axe => (0.215, 0.251),
         ActorPart::Pistol => (0.382, 0.153),
-        ActorPart::Shotgun => (0.342, 0.183),
+        ActorPart::Shotgun | ActorPart::Flamethrower => (0.342, 0.183),
         ActorPart::RocketLauncher => (0.317, 0.204),
         _ => return,
     };

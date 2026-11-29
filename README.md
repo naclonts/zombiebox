@@ -18,7 +18,7 @@ From the repository root, start the dev server with stable Rust 1.87 or newer. T
 cargo run --locked -p zombiebox-web
 ```
 
-Open `http://127.0.0.1:8765` and choose **Enter the county**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, aim with the mouse, and click or press **Space** to fire. **C** cycles the camera. On foot, click once in **Chase** or **First Person** to capture the mouse. Move the mouse to look around and click again to fire. **Escape** releases the mouse. If the browser blocks capture, move the cursor over the scene to look. **Iso**, **Top**, and **Orbit** use screen-relative aiming. Use **E** to interact, **1–4** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
+Open `http://127.0.0.1:8765` and choose **Enter the county**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, aim with the mouse, and click or press **Space** to fire. **C** cycles the camera. On foot, click once in **Chase** or **First Person** to capture the mouse. Move the mouse to look around and click again to fire. **Escape** releases the mouse. If the browser blocks capture, move the cursor over the scene to look. **Iso**, **Top**, and **Orbit** use screen-relative aiming. Use **E** to interact, **1–5** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
 
 The original tile-command playtest is available at `http://127.0.0.1:8765/legacy`. Stand on the marked crate and press **L** to scavenge. **Fire** highlights when the pistol has a clear shot, and **Space** fires.
 
@@ -78,7 +78,7 @@ Open `http://<tailscale-ip>:8765` on the phone, substituting the development mac
 
 ### Debug starting loadout
 
-`make run` and `make build` enable the debug loadout by default. Each new county or Birch Street run starts with all four weapons and 20 rounds per firearm, including the loaded magazine.
+`make run` and `make build` enable the debug loadout by default. Each new county or Birch Street run starts with all five weapons, 100 units of flamethrower fuel, and 20 rounds each for the pistol, shotgun, and rocket launcher, including loaded ammunition. Select slot **5** and hold fire to use the flamethrower.
 
 Set `ZOMBIEBOX_DEBUG_LOADOUT=0` to restore the normal starting inventory:
 

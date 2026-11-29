@@ -16,6 +16,7 @@ pub enum ActorPart {
     Pistol,
     Shotgun,
     RocketLauncher,
+    Flamethrower,
     BoltLauncher,
     ZombieBody,
     ZombieHead,
@@ -43,7 +44,7 @@ const SURVIVOR_RENDER_NODES: [SurvivorNode; 15] = [
     SurvivorNode::ShinR,
     SurvivorNode::FootR,
 ];
-const ACTOR_PARTS: [ActorPart; 20] = [
+const ACTOR_PARTS: [ActorPart; 21] = [
     ActorPart::Body,
     ActorPart::Survivor(SurvivorNode::Pelvis),
     ActorPart::Survivor(SurvivorNode::Torso),
@@ -64,9 +65,10 @@ const ACTOR_PARTS: [ActorPart; 20] = [
     ActorPart::Pistol,
     ActorPart::Shotgun,
     ActorPart::RocketLauncher,
+    ActorPart::Flamethrower,
 ];
 impl ActorPart {
-    pub const MESH_PARTS: [Self; 20] = ACTOR_PARTS;
+    pub const MESH_PARTS: [Self; 21] = ACTOR_PARTS;
     pub const MESH_COUNT: usize = Self::MESH_PARTS.len();
     #[must_use]
     pub fn mesh_index(self) -> usize {
@@ -106,7 +108,7 @@ impl ActorMeshLibrary {
             .into_iter()
             .filter_map(|n| survivor_mesh(n).map(|m| (n, m)))
             .collect();
-        let weapons = [
+        let mut weapons: Vec<_> = [
             (WeaponModel::Axe, ActorPart::Axe),
             (WeaponModel::Pistol, ActorPart::Pistol),
             (WeaponModel::Shotgun, ActorPart::Shotgun),
@@ -132,6 +134,7 @@ impl ActorMeshLibrary {
             (part, mesh)
         })
         .collect();
+        weapons.push((ActorPart::Flamethrower, flame_tool_mesh()));
         Self {
             unit: b.build(),
             survivor,
@@ -147,16 +150,56 @@ impl ActorMeshLibrary {
                 .find(|(node, _)| *node == n)
                 .map(|(_, m)| m)
                 .unwrap_or(&self.unit),
-            ActorPart::Axe | ActorPart::Pistol | ActorPart::Shotgun | ActorPart::RocketLauncher => {
-                self.weapons
-                    .iter()
-                    .find(|(p, _)| *p == part)
-                    .map(|(_, m)| m)
-                    .unwrap_or(&self.unit)
-            }
+            ActorPart::Axe
+            | ActorPart::Flamethrower
+            | ActorPart::Pistol
+            | ActorPart::Shotgun
+            | ActorPart::RocketLauncher => self
+                .weapons
+                .iter()
+                .find(|(p, _)| *p == part)
+                .map(|(_, m)| m)
+                .unwrap_or(&self.unit),
             _ => &self.unit,
         }
     }
+}
+
+fn flame_tool_mesh() -> MeshBuffer {
+    let mut b = MeshBuilder::new();
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Actor)
+        .with_flags(MaterialFlags::ACTOR_MIN_LIGHT | MaterialFlags::CUTAWAY_EXEMPT);
+    let iron = [0.19, 0.22, 0.23, 1.0];
+    emit_cuboid(
+        &mut b,
+        Vec3::new(0.0, 0.04, 0.12),
+        Vec3::new(0.04, 0.04, 0.25),
+        FaceMask::ALL,
+        iron,
+        meta,
+    );
+    emit_cuboid(
+        &mut b,
+        Vec3::new(0.0, 0.05, 0.37),
+        Vec3::new(0.056, 0.05, 0.06),
+        FaceMask::ALL,
+        [0.67, 0.39, 0.15, 1.0],
+        meta,
+    );
+    super::emit_cylinder(
+        &mut b,
+        Vec3::new(0.0, -0.13, -0.075),
+        0.085,
+        0.079,
+        0.23,
+        10,
+        true,
+        true,
+        [0.65, 0.16, 0.07, 1.0],
+        meta,
+    );
+    b.build()
 }
 
 #[cfg(test)]
@@ -181,6 +224,7 @@ mod tests {
             ActorPart::Pistol,
             ActorPart::Shotgun,
             ActorPart::RocketLauncher,
+            ActorPart::Flamethrower,
         ] {
             let mesh = library.mesh(part);
             assert!(
