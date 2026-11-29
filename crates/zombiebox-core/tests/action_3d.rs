@@ -79,7 +79,7 @@ fn walk_path_on_floor(game: &mut ActionGame, goal: Tile3D, max_ticks_per_tile: u
             }
             let interact = game.hud().interact_prompt == InteractPrompt::OpenDoor;
             game.step(ActionInput {
-                movement: delta.normalized(),
+                movement: delta * 0.8,
                 interact,
                 ..ActionInput::default()
             });

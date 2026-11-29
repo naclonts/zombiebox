@@ -295,26 +295,28 @@ impl ZbAction {
         let on_foot = ride.is_none()
             && run.game.control_mode() == ControlMode::OnFoot
             && !run.game.is_recovering_from_vehicle_crash();
-        let (movement, aim) = match (on_foot, camera.mode()) {
-            (false, _) => (Vec2::ZERO, None),
+        let (movement, aim, look) = match (on_foot, camera.mode()) {
+            (false, _) => (Vec2::ZERO, None, None),
             (true, CameraMode::Chase | CameraMode::FirstPerson) => {
-                camera.apply_look_input(Vec2::new(input.aim_x, input.aim_y), dt);
-                let frame = camera.current_frame();
-                let movement = frame.map_stick_to_world(Vec2::new(input.move_x, input.move_y));
-                let aim = Vec2::new(-frame.yaw.cos(), -frame.yaw.sin());
-                (movement, Some(aim))
+                let movement = Vec2::new(input.move_x, input.move_y);
+                let look = Some(LookInput {
+                    delta: Vec2::ZERO,
+                    stick: Vec2::new(input.aim_x, -input.aim_y),
+                });
+                (movement, None, look)
             }
             (true, _) => {
                 let frame = camera.current_frame();
                 let movement = frame.map_stick_to_world(Vec2::new(input.move_x, input.move_y));
                 let aim = frame.map_stick_to_world(Vec2::new(input.aim_x, input.aim_y));
-                (movement, (aim != Vec2::ZERO).then_some(aim))
+                (movement, (aim != Vec2::ZERO).then_some(aim), None)
             }
         };
         let audio = run.advance(
             frame_time_ns,
             movement,
             aim,
+            look,
             input.action_flags,
             weapon,
             ride,

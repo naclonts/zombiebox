@@ -40,9 +40,13 @@ const EXTERIOR_MAP: &str = include_str!("../../../../content/story/scenarios/bir
 #[serde(deny_unknown_fields)]
 struct HouseDef {
     id: BuildingId,
-    x: usize, y: usize, width: usize, height: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
     front_door: [usize; 2],
-    f0: Vec<String>, f1: Vec<String>,
+    f0: Vec<String>,
+    f1: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -62,45 +66,112 @@ pub(crate) struct BirchContent {
     pub(super) panel: [usize; 2],
     pub(super) sprinkler_tiles: Vec<[usize; 2]>,
     pub(super) group_export: String,
-    #[serde(skip)] exterior: String,
-    #[serde(skip)] members: Vec<roster::Member>,
-    #[serde(skip)] pub(super) objective: Option<super::objectives::ObjectiveDef>,
+    #[serde(skip)]
+    exterior: String,
+    #[serde(skip)]
+    members: Vec<roster::Member>,
+    #[serde(skip)]
+    pub(super) objective: Option<super::objectives::ObjectiveDef>,
 }
 
 impl BirchContent {
-    pub(crate) fn parse(block: &str, exterior: &str, roster: &str, objective: &str) -> Result<Self, String> {
+    pub(crate) fn parse(
+        block: &str,
+        exterior: &str,
+        roster: &str,
+        objective: &str,
+    ) -> Result<Self, String> {
         let mut data: Self = serde_json::from_str(block).map_err(|e| format!("block: {e}"))?;
-        if data.schema_version != 1 { return Err(format!("unsupported block schema {}", data.schema_version)); }
+        if data.schema_version != 1 {
+            return Err(format!("unsupported block schema {}", data.schema_version));
+        }
         let valid = |p: [usize; 2]| p[0] < BLOCK_WIDTH && p[1] < BLOCK_HEIGHT;
-        let rect = |r: [usize; 4]| r[2] >= 3 && r[3] >= 3 && r[0].checked_add(r[2]).is_some_and(|v| v <= BLOCK_WIDTH) && r[1].checked_add(r[3]).is_some_and(|v| v <= BLOCK_HEIGHT);
-        if !rect(data.canopy) || !rect(data.service) || !valid(data.spawn) || !valid(data.service_lamp) || !valid(data.pylon) || !valid(data.panel) || data.pumps.len() != 2 || data.caches.len() != 8 || data.caches.iter().any(|p| p[0] >= BLOCK_WIDTH || p[1] >= BLOCK_HEIGHT || p[2] >= NUM_FLOORS) || data.pumps.iter().chain(&data.sprinkler_tiles).chain(&data.streetlights).chain(&data.porch_lights).any(|p| !valid(*p)) || data.group_export.is_empty() {
+        let rect = |r: [usize; 4]| {
+            r[2] >= 3
+                && r[3] >= 3
+                && r[0].checked_add(r[2]).is_some_and(|v| v <= BLOCK_WIDTH)
+                && r[1].checked_add(r[3]).is_some_and(|v| v <= BLOCK_HEIGHT)
+        };
+        if !rect(data.canopy)
+            || !rect(data.service)
+            || !valid(data.spawn)
+            || !valid(data.service_lamp)
+            || !valid(data.pylon)
+            || !valid(data.panel)
+            || data.pumps.len() != 2
+            || data.caches.len() != 8
+            || data
+                .caches
+                .iter()
+                .any(|p| p[0] >= BLOCK_WIDTH || p[1] >= BLOCK_HEIGHT || p[2] >= NUM_FLOORS)
+            || data
+                .pumps
+                .iter()
+                .chain(&data.sprinkler_tiles)
+                .chain(&data.streetlights)
+                .chain(&data.porch_lights)
+                .any(|p| !valid(*p))
+            || data.group_export.is_empty()
+        {
             return Err("invalid Birch placement or empty group".into());
         }
-        if data.houses.len() != HOUSE_BLUEPRINTS.len() { return Err("expected three house definitions".into()); }
+        if data.houses.len() != HOUSE_BLUEPRINTS.len() {
+            return Err("expected three house definitions".into());
+        }
         for (i, house) in data.houses.iter().enumerate() {
-            if house.id as usize != i + 1 || !rect([house.x, house.y, house.width, house.height]) || !valid(house.front_door)
-                || [&house.f0, &house.f1].iter().any(|floor| floor.len() != house.height || floor.iter().any(|row| row.len() != house.width || !row.bytes().all(|c| b"P#WODidUV.k,ctqsb".contains(&c)))) {
+            if house.id as usize != i + 1
+                || !rect([house.x, house.y, house.width, house.height])
+                || !valid(house.front_door)
+                || [&house.f0, &house.f1].iter().any(|floor| {
+                    floor.len() != house.height
+                        || floor.iter().any(|row| {
+                            row.len() != house.width
+                                || !row.bytes().all(|c| b"P#WODidUV.k,ctqsb".contains(&c))
+                        })
+                })
+            {
                 return Err(format!("invalid house {} geometry", house.id));
             }
-            for y in 0..house.height { for x in 0..house.width {
-                let up = house.f0[y].as_bytes()[x] == b'U';
-                let down = house.f1[y].as_bytes()[x] == b'V';
-                if up != down || (up && (x == 0 || !b".k,".contains(&house.f0[y].as_bytes()[x - 1]) || !b".k,".contains(&house.f1[y].as_bytes()[x - 1]))) {
-                    return Err(format!("invalid stairs in house {}", house.id));
+            for y in 0..house.height {
+                for x in 0..house.width {
+                    let up = house.f0[y].as_bytes()[x] == b'U';
+                    let down = house.f1[y].as_bytes()[x] == b'V';
+                    if up != down
+                        || (up
+                            && (x == 0
+                                || !b".k,".contains(&house.f0[y].as_bytes()[x - 1])
+                                || !b".k,".contains(&house.f1[y].as_bytes()[x - 1])))
+                    {
+                        return Err(format!("invalid stairs in house {}", house.id));
+                    }
                 }
-            }}
+            }
         }
         let rows: Vec<_> = exterior.lines().collect();
-        if rows.len() != BLOCK_HEIGHT || rows.iter().any(|row| row.len() != BLOCK_WIDTH || !row.bytes().all(|c| b"Rs dpg.LTfbmMcS".contains(&c) && c != b' ')) {
+        if rows.len() != BLOCK_HEIGHT
+            || rows.iter().any(|row| {
+                row.len() != BLOCK_WIDTH
+                    || !row
+                        .bytes()
+                        .all(|c| b"Rs dpg.LTfbmMcS".contains(&c) && c != b' ')
+            })
+        {
             return Err("invalid Birch exterior dimensions or glyph".into());
         }
         data.exterior = exterior.to_owned();
         data.members = roster::parse(roster)?;
-        data.objective = Some(serde_json::from_str(objective).map_err(|e| format!("objective: {e}"))?);
+        data.objective =
+            Some(serde_json::from_str(objective).map_err(|e| format!("objective: {e}"))?);
         Ok(data)
     }
     pub(super) fn bundled() -> Self {
-        Self::parse(include_str!("../../../../content/story/scenarios/birch/block.json"), EXTERIOR_MAP, include_str!("../../../../content/story/scenarios/birch/roster.json"), include_str!("../../../../content/story/scenarios/birch/objective.json")).expect("valid bundled Birch content")
+        Self::parse(
+            include_str!("../../../../content/story/scenarios/birch/block.json"),
+            EXTERIOR_MAP,
+            include_str!("../../../../content/story/scenarios/birch/roster.json"),
+            include_str!("../../../../content/story/scenarios/birch/objective.json"),
+        )
+        .expect("valid bundled Birch content")
     }
 }
 
@@ -112,9 +183,24 @@ struct HouseAppearance {
 }
 
 const HOUSE_BLUEPRINTS: [HouseAppearance; 3] = [
-    HouseAppearance { name: "Birch Bungalow", style: BuildingStyle::BirchSage, wall_mat: Material::WoodSiding, corner_mat: Material::WoodSiding },
-    HouseAppearance { name: "Elm Corner Duplex", style: BuildingStyle::ColonialBrick, wall_mat: Material::BrickMasonry, corner_mat: Material::BrickMasonry },
-    HouseAppearance { name: "Oak Ridge Split-Level", style: BuildingStyle::BlueClapboard, wall_mat: Material::WoodSiding, corner_mat: Material::BrickMasonry },
+    HouseAppearance {
+        name: "Birch Bungalow",
+        style: BuildingStyle::BirchSage,
+        wall_mat: Material::WoodSiding,
+        corner_mat: Material::WoodSiding,
+    },
+    HouseAppearance {
+        name: "Elm Corner Duplex",
+        style: BuildingStyle::ColonialBrick,
+        wall_mat: Material::BrickMasonry,
+        corner_mat: Material::BrickMasonry,
+    },
+    HouseAppearance {
+        name: "Oak Ridge Split-Level",
+        style: BuildingStyle::BlueClapboard,
+        wall_mat: Material::WoodSiding,
+        corner_mat: Material::BrickMasonry,
+    },
 ];
 
 #[cfg(test)]
@@ -127,7 +213,6 @@ const STREETLIGHT_POSITIONS: [(usize, usize); 7] = [
     (6, 10),
     (26, 5),
 ];
-
 
 /// Material specification `(Material, max_hp)` for any tile kind.
 pub fn tile_spec(kind: TileKind, wall_mat: Material) -> (Material, u16) {
@@ -2298,9 +2383,28 @@ mod tests {
         let roster = include_str!("../../../../content/story/scenarios/birch/roster.json");
         let objective = include_str!("../../../../content/story/scenarios/birch/objective.json");
         assert!(BirchContent::parse(source, EXTERIOR_MAP, roster, objective).is_ok());
-        assert!(BirchContent::parse(source, &EXTERIOR_MAP.replace('R', "?"), roster, objective).is_err());
-        assert!(BirchContent::parse(&source.replace("\"schema_version\": 1", "\"schema_version\": 2"), EXTERIOR_MAP, roster, objective).is_err());
-        assert!(BirchContent::parse(&source.replace("W......U#", "W.......#"), EXTERIOR_MAP, roster, objective).is_err());
+        assert!(
+            BirchContent::parse(source, &EXTERIOR_MAP.replace('R', "?"), roster, objective)
+                .is_err()
+        );
+        assert!(
+            BirchContent::parse(
+                &source.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+                EXTERIOR_MAP,
+                roster,
+                objective
+            )
+            .is_err()
+        );
+        assert!(
+            BirchContent::parse(
+                &source.replace("W......U#", "W.......#"),
+                EXTERIOR_MAP,
+                roster,
+                objective
+            )
+            .is_err()
+        );
         assert!(BirchContent::parse(source, EXTERIOR_MAP, roster, "{} ").is_err());
     }
 

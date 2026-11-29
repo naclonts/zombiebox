@@ -228,7 +228,7 @@ function Game() {
   const [sfxMuted, setSfxMuted] = useState<boolean>(false);
   const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(true);
   const [aimLookAhead, setAimLookAhead] = useState<boolean>(true);
-  const [cameraMode, setCameraMode] = useState<CameraMode>('isometric');
+  const [cameraMode, setCameraMode] = useState<CameraMode>('first_person');
 
   // Read payloads are additive to the native HUD contract. Keeping this
   // narrowing here lets older APKs continue to render their normal HUD.

@@ -392,6 +392,10 @@ impl Presentation {
     }
 
     fn update_camera(camera: &mut CameraRig, game: &ActionGame, dt: f32) -> CameraFrame {
+        if matches!(camera.mode(), CameraMode::FirstPerson | CameraMode::Chase) {
+            let (yaw, pitch) = game.view_angles();
+            camera.set_authoritative_look(yaw + std::f32::consts::PI, -pitch);
+        }
         let mounted_id = game.mounted_vehicle();
         let mounted_view = mounted_id.and_then(|id| {
             game.vehicle_views()

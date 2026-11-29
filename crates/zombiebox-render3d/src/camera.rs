@@ -849,6 +849,19 @@ impl CameraRig {
         }
     }
 
+    /// Synchronizes look angles owned by the action simulation (yaw follows the renderer's
+    /// heading convention; pitch is positive downward in camera space).
+    pub fn set_authoritative_look(&mut self, yaw: f32, pitch: f32) {
+        if yaw.is_finite() {
+            self.view_yaw = wrap_angle_pi(yaw);
+            self.view_yaw_initialized = true;
+        }
+        if pitch.is_finite() {
+            let (min_pitch, max_pitch) = self.pitch_limits();
+            self.view_pitch = pitch.clamp(min_pitch, max_pitch);
+        }
+    }
+
     /// Integrates conventional look-stick input into the independent view orientation.
     /// Stick `+x` turns right and stick `+y` (screen-down) looks down.
     pub fn apply_look_input(&mut self, stick: SimVec2, dt: f32) {

@@ -499,8 +499,21 @@ pub fn step_kinematic_body(
                 } else if let Some(obs) = raw_match.or_else(|| {
                     find_blocking_obstacle(&supports, state.position.z, shape.height, params)
                 }) {
+                    if !obs.is_stair
+                        && obs.walkable
+                        && obs.surface != Surface::Mountain
+                        && obs.slope() > params.max_walkable_slope
+                        && (cand_xy - state.position.xy()).dot(obs.normal.xy()) > 0.0
+                    {
+                        state.position.x = cand_xy.x;
+                        state.position.y = cand_xy.y;
+                        state.motion = MotionState::Airborne;
+                        state.velocity.z = (state.velocity.z - params.gravity * dt_sub)
+                            .max(-params.terminal_velocity);
+                        continue;
+                    }
                     let n_slope = if !obs.is_stair && obs.slope() > params.max_walkable_slope {
-                        (-obs.normal.xy()).normalized()
+                        obs.normal.xy().normalized()
                     } else {
                         (state.position.xy() - cand_xy).normalized()
                     };

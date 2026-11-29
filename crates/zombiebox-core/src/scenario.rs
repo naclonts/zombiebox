@@ -19,21 +19,32 @@ pub struct Scenario {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum ScenarioBackend { County, Birch, BirchEdited, Rain }
+pub enum ScenarioBackend {
+    County,
+    Birch,
+    BirchEdited,
+    Rain,
+}
 
 pub fn scenarios() -> &'static [Scenario] {
     static CATALOG: OnceLock<Vec<Scenario>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let entries: Vec<Scenario> = serde_json::from_str(SCENARIO_CATALOG_JSON).expect("invalid scenario catalog");
+        let entries: Vec<Scenario> =
+            serde_json::from_str(SCENARIO_CATALOG_JSON).expect("invalid scenario catalog");
         let mut ids = std::collections::HashSet::new();
         for entry in &entries {
-            assert!(!entry.id.is_empty() && ids.insert(&entry.id), "invalid or duplicate scenario id");
+            assert!(
+                !entry.id.is_empty() && ids.insert(&entry.id),
+                "invalid or duplicate scenario id"
+            );
         }
         entries
     })
 }
 
-pub fn scenario(id: &str) -> Option<&'static Scenario> { scenarios().iter().find(|s| s.id == id) }
+pub fn scenario(id: &str) -> Option<&'static Scenario> {
+    scenarios().iter().find(|s| s.id == id)
+}
 
 /// Build an authored variant from the same validated Birch content format.
 pub fn edited_birch(seed: u64) -> Result<crate::ActionGame, String> {

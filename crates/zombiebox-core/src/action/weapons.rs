@@ -579,6 +579,7 @@ pub fn try_fire_or_swing(
         inventory,
         player,
         player_body,
+        None,
         monsters,
         projectiles,
         next_proj_id,
@@ -595,6 +596,7 @@ pub(crate) fn try_fire_or_swing_3d(
     inventory: &mut Inventory,
     player: Pose,
     player_body: BodyState,
+    direct_pitch: Option<f32>,
     monsters: &mut [Monster],
     projectiles: &mut Vec<Projectile>,
     next_proj_id: &mut u32,
@@ -678,7 +680,7 @@ pub(crate) fn try_fire_or_swing_3d(
     inventory.mag[slot] -= 1;
     inventory.fire_cooldown = spec.fire_cooldown;
 
-    let (muzzle_pos, aim_dir3) = compute_player_aim_3d(
+    let (mut muzzle_pos, mut aim_dir3) = compute_player_aim_3d(
         world,
         player_body,
         player.floor,
@@ -686,6 +688,11 @@ pub(crate) fn try_fire_or_swing_3d(
         spec.range,
         monsters,
     );
+
+    if let Some(pitch) = direct_pitch {
+        (muzzle_pos, aim_dir3) =
+            direct_player_aim_3d(world, player_body, facing, pitch, spec.range);
+    }
 
     events.push(ActionEvent::ShotFired {
         weapon,
@@ -771,7 +778,7 @@ pub(crate) fn try_fire_or_swing_3d(
                 let dir3 = Vec3::new(
                     horiz_dir.x * horiz_len.max(0.05),
                     horiz_dir.y * horiz_len.max(0.05),
-                    aim_dir3.z,
+                    aim_dir3.z + (((h >> 16 & 0xffff) as f32 / 65535.0) * 2.0 - 1.0) * 0.04,
                 )
                 .normalized();
 
@@ -869,6 +876,32 @@ pub(crate) fn try_fire_or_swing_3d(
         }
         Weapon::Axe => unreachable!(),
     }
+}
+
+/// Resolve the crosshair from the eye, then fire from the muzzle toward that point.
+/// The muzzle trace still tests intervening cover.
+pub(crate) fn direct_player_aim_3d(
+    world: &dyn CombatWorld,
+    body: BodyState,
+    facing: Vec2,
+    pitch: f32,
+    range: f32,
+) -> (Vec3, Vec3) {
+    let direction = Vec3::new(facing.x * pitch.cos(), facing.y * pitch.cos(), pitch.sin());
+    let eye = body.position + Vec3::new(0.0, 0.0, super::PLAYER_EYE_HEIGHT);
+    let muzzle = body.position + Vec3::new(0.0, 0.0, WEAPON_MUZZLE_HEIGHT);
+    let target = world
+        .raycast(Ray3::new(eye, direction), range)
+        .map_or(eye + direction * range, |hit| hit.point);
+    let delta = target - muzzle;
+    (
+        muzzle,
+        if delta.length_squared() > 1e-8 {
+            delta.normalized()
+        } else {
+            direction
+        },
+    )
 }
 
 /// Computes `(muzzle_pos, aim_dir3)` with 3D target assist, upper-window downward pitch,
@@ -1508,6 +1541,7 @@ pub fn step_projectiles(
 ) {
     let (pz, sup, _) = resolve_actor_support(world, player_pose.position, player_pose.floor);
     let player_body = BodyState::from_pose_2d(player_pose.position, player_pose.facing, pz, sup);
+    let mut unused_impulse = Vec3::ZERO;
     step_projectiles_3d(
         world,
         projectiles,
@@ -1517,6 +1551,7 @@ pub fn step_projectiles(
         player_health,
         player_iframes,
         player_knockback,
+        &mut unused_impulse,
         monsters,
         events,
         noises,
@@ -1534,6 +1569,7 @@ pub(crate) fn step_projectiles_3d(
     player_health: &mut u8,
     player_iframes: &mut u8,
     player_knockback: &mut Vec2,
+    player_impulse: &mut Vec3,
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
@@ -1608,6 +1644,7 @@ pub(crate) fn step_projectiles_3d(
                             player_health,
                             player_iframes,
                             player_knockback,
+                            player_impulse,
                             monsters,
                             events,
                             noises,
@@ -1628,6 +1665,7 @@ pub(crate) fn step_projectiles_3d(
                             player_health,
                             player_iframes,
                             player_knockback,
+                            player_impulse,
                             monsters,
                             events,
                             noises,
@@ -1752,6 +1790,7 @@ pub(crate) fn step_projectiles_3d(
                         player_health,
                         player_iframes,
                         player_knockback,
+                        player_impulse,
                         monsters,
                         events,
                         noises,
@@ -1798,6 +1837,7 @@ fn detonate_rocket_3d(
     player_health: &mut u8,
     player_iframes: &mut u8,
     player_knockback: &mut Vec2,
+    player_impulse: &mut Vec3,
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
@@ -1935,15 +1975,15 @@ fn detonate_rocket_3d(
         } else {
             1
         };
-        let diff_xy = player_body.position.xy() - center.xy();
-        let dist_xy = diff_xy.length();
-        let dir = if dist_xy > 0.001 {
-            diff_xy * (1.0 / dist_xy)
+        let offset = p_torso - center;
+        let direction = if offset.length_squared() > 1e-6 {
+            offset.normalized()
         } else {
-            Vec2::new(1.0, 0.0)
+            Vec3::Z
         };
         let t = (p_dist3 / ROCKET_BLAST_RADIUS).clamp(0.0, 1.0);
-        *player_knockback += dir * (0.28 * (1.0 - 0.5 * t));
+        // One instantaneous velocity change; do not feed it through decaying knockback.
+        *player_impulse += direction * (6.0 * (1.0 - 0.5 * t));
         if *player_iframes == 0 {
             *player_health = player_health.saturating_sub(dmg);
             *player_iframes = PLAYER_HURT_IFRAMES;
@@ -1980,7 +2020,7 @@ fn detonate_rocket_3d(
 pub fn is_rocket_danger_close(world: &dyn CombatWorld, player: Pose, monsters: &[Monster]) -> bool {
     let (pz, sup, _) = resolve_actor_support(world, player.position, player.floor);
     let player_body = BodyState::from_pose_2d(player.position, player.facing, pz, sup);
-    is_rocket_danger_close_3d(world, player, player_body, monsters)
+    is_rocket_danger_close_3d(world, player, player_body, monsters, None)
 }
 
 pub(crate) fn is_rocket_danger_close_3d(
@@ -1988,6 +2028,7 @@ pub(crate) fn is_rocket_danger_close_3d(
     player: Pose,
     player_body: BodyState,
     monsters: &[Monster],
+    direct_pitch: Option<f32>,
 ) -> bool {
     let dir = player.facing.normalized();
     if dir.length_squared() <= 0.01 {
@@ -1995,8 +2036,11 @@ pub(crate) fn is_rocket_danger_close_3d(
     }
 
     let range = weapon_spec(Weapon::RocketLauncher).range;
-    let (muzzle, aim_dir3) =
+    let (mut muzzle, mut aim_dir3) =
         compute_player_aim_3d(world, player_body, player.floor, dir, range, monsters);
+    if let Some(pitch) = direct_pitch {
+        (muzzle, aim_dir3) = direct_player_aim_3d(world, player_body, dir, pitch, range);
+    }
     let end = muzzle + aim_dir3 * ROCKET_BLAST_RADIUS;
 
     // Any living monster swept within blast radius is danger close.
@@ -2074,6 +2118,108 @@ fn in_world_bounds(world: &dyn CombatWorld, tile: Tile3D) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rocket_blast_applies_one_3d_impulse_with_range_and_occlusion() {
+        let mut world = MockWorld::new(20, 20, 1);
+        let pose = Pose {
+            position: Vec2::new(5.0, 5.0),
+            floor: 0,
+            facing: Vec2::new(1.0, 0.0),
+        };
+        let body = BodyState::grounded(Vec3::new(5.0, 5.0, 0.0), 0.0, crate::SupportId::Terrain);
+        let mut hp = 6;
+        let mut iframes = 0;
+        let mut knockback = Vec2::ZERO;
+        let mut impulse = Vec3::ZERO;
+        let mut monsters = Vec::new();
+        let mut events = Vec::new();
+        let mut noises = Vec::new();
+        detonate_rocket_3d(
+            &mut world,
+            Vec3::new(4.5, 5.0, 0.0),
+            Vec3::Z,
+            pose,
+            body,
+            &mut hp,
+            &mut iframes,
+            &mut knockback,
+            &mut impulse,
+            &mut monsters,
+            &mut events,
+            &mut noises,
+            None,
+        );
+        assert!(
+            impulse.x > 0.0 && impulse.z > 0.0,
+            "blast should launch away and up: {impulse:?}"
+        );
+        assert_eq!(
+            knockback,
+            Vec2::ZERO,
+            "rocket impulse must not also enter decaying knockback"
+        );
+        let initial = impulse;
+        let mut projectiles = Vec::new();
+        step_projectiles_3d(
+            &mut world,
+            &mut projectiles,
+            pose,
+            body,
+            0.23,
+            &mut hp,
+            &mut iframes,
+            &mut knockback,
+            &mut impulse,
+            &mut monsters,
+            &mut events,
+            &mut noises,
+            None,
+        );
+        assert_eq!(
+            impulse, initial,
+            "an empty subsequent tick must not repeat the impulse"
+        );
+        let mut distant = Vec3::ZERO;
+        detonate_rocket_3d(
+            &mut world,
+            Vec3::new(12.0, 5.0, 0.0),
+            Vec3::Z,
+            pose,
+            body,
+            &mut hp,
+            &mut iframes,
+            &mut knockback,
+            &mut distant,
+            &mut monsters,
+            &mut events,
+            &mut noises,
+            None,
+        );
+        assert_eq!(distant, Vec3::ZERO);
+        world.set_tile(
+            Tile3D::new(4, 5, 0),
+            TileObstruction::Wall(Material::BrickMasonry),
+            65535,
+        );
+        let mut blocked = Vec3::ZERO;
+        detonate_rocket_3d(
+            &mut world,
+            Vec3::new(3.2, 5.0, 0.2),
+            Vec3::Z,
+            pose,
+            body,
+            &mut hp,
+            &mut iframes,
+            &mut knockback,
+            &mut blocked,
+            &mut monsters,
+            &mut events,
+            &mut noises,
+            None,
+        );
+        assert_eq!(blocked, Vec3::ZERO, "cover must block the impulse");
+    }
+
     use super::*;
     use crate::action::types::{BuildingId, MonsterId, MonsterKind, TileKind};
     use crate::spatial::{

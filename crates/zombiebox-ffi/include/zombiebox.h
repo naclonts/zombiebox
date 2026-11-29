@@ -72,7 +72,8 @@ enum ZbActionInputFlags {
     ZB_INPUT_INTERACT = 1u << 2,
     ZB_INPUT_RELOAD = 1u << 3,
     ZB_INPUT_HEAL = 1u << 4,
-    ZB_INPUT_LOOK_AHEAD = 1u << 5
+    ZB_INPUT_LOOK_AHEAD = 1u << 5,
+    ZB_INPUT_JUMP = 1u << 6
 };
 
 enum ZbInteractKind {

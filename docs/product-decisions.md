@@ -1,6 +1,6 @@
 # Zombiebox product decisions
 
-Zombiebox is a single-player isometric action-adventure and zombie survival sandbox. Exploration, scavenging, combat, vehicle traversal, and escape flow together in real time as threats move around the player. The default playable scenario is the seed-driven county on Android and in the browser. The rainy, dusk-lit Birch Street block and the controlled Rain Trial are selectable encounters. Near-term work covers physical handset validation and drivable motorcycles.
+Zombiebox is a single-player first-person action-adventure and zombie survival sandbox with Quake 1-like movement and shooting. Exploration, scavenging, combat, vehicle traversal, and escape flow together in real time as threats move around the player. The default playable scenario is the seed-driven county on Android and in the browser. Isometric, overhead, orbit, chase, and first-person views remain selectable on the shared simulation. The rainy, dusk-lit Birch Street block and the controlled Rain Trial are selectable encounters. Near-term work covers physical handset validation and drivable motorcycles.
 
 Check marks indicate what is in the current build or world scaffold. For work on a milestone, use its completion checks to verify player-visible behavior and record what was exercised. Implementation details can evolve within these decisions.
 
@@ -8,7 +8,7 @@ Check marks indicate what is in the current build or world scaffold. For work on
 
 Aim for moderate visual fidelity with the finish of a high-quality Sega Genesis or early PlayStation game. Give the county detailed, recognizable places, characters and vehicles with distinct silhouettes and expressive movement, and lighting and effects that make combat and high-speed traversal easy to read. Use the console era as an art reference and choose rendering techniques that suit the game.
 
-Isometric is the default on foot. Chase and First Person are selectable on foot. While riding vehicles (starting with motorcycles), exploring an alternate **behind-overhead / chase-aligned camera** is explicitly in scope if it makes handlebar steering and left/right body leaning more intuitive on touchscreens.
+First Person is the default on foot. Isometric, overhead, orbit, and chase remain selectable on foot and use the same simulation state. First-person look and aim are simulation-owned, with movement relative to view; the top-down views retain screen-relative movement and aim. Downhill slopes can build momentum and slide the player, in the spirit of Healey's downhill surfing. While riding vehicles (starting with motorcycles), exploring an alternate **behind-overhead / chase-aligned camera** remains in scope if it makes handlebar steering and left/right body leaning more intuitive on touchscreens.
 
 For visual changes, use Birch Street (and, as new regions and vehicles land, representative procedural district and road scenes from a fixed reference seed) as review scenes. During movement, riding, and combat, the player should be able to pick out the survivor, threats, entrances, loot, and hazards at a glance. Check substantial rendering changes on a modest physical Android handset and record the device and frame pacing during movement, aiming, repeated shots, and high-speed travel. Responsive touch input and smooth action are part of the target. [Device criteria](architecture.md#first-device-decision)
 
@@ -31,6 +31,10 @@ For visual changes, use Birch Street (and, as new regions and vehicles land, rep
 
 
 ## Camera completion checks
+
+- **Quake-style controls and view:** Start in First Person in county and Birch Street on browser and Android. Verify WASD movement relative to view, mouse/touch look, pitch limits, centered reticle, held mouse fire, and Space jump. Confirm keyboard/mouse capture never fires by itself, Escape releases capture, and changing to isometric preserves the shared world state and screen-relative controls.
+- **Movement and downhill surf:** On a known flat, ramp, and downhill route, verify acceleration, air steering, jump, collision/step-slide, and momentum retention. Measure run-up and stopping distance, jump height/airtime, and downhill speed over repeated runs with a fixed seed; record values and platform. Check that terrain keeps the player grounded and that downhill speed remains controllable.
+- **Android first-person controls:** Verify jump is reachable without interrupting movement/look/fire, all touch firing schemes still work, and lean/mounted controls retain their current behavior. Record device and frame pacing during movement, aiming, jumping, repeated shots, and high-speed travel.
 
 - **Chase indoors:** Turn fully around after entering a Birch Street house and inside a multi-floor seed `42` county building. Walk through doorways, along walls, and up and down stairs. Check that the camera holds its heading, the lens stays clear of walls and ceilings, and the view opens smoothly as space returns. When the boom retracts close to the survivor, check that the model leaves the room visible.
 - **Browser mouse look:** In First Person and Chase, click the scene to capture the mouse without firing. Turn through 360 degrees in one direction, look up and down, and then click to fire. Release capture with Escape, pause, and switch camera modes. Mount and dismount in a look mode and verify that mouse lean takes over while riding and mouse look can be recaptured on foot. Check screen-relative aiming and touch controls.
@@ -100,9 +104,8 @@ For visual changes, use Birch Street (and, as new regions and vehicles land, rep
 - [ ] Add textures to buildings
   - eg wood / brick / etc painted houses; grocery store and gas station textures
 - [ ] glass sliding doors for store buildings
-- [ ] Quake 1-like movement, action and sound
-  - [ ] on steep slopes, slide when going down instead of getting stuck
-  - [ ] see https://healeycodes.com/the-math-behind-counter-strike-surfing for inspiration
+- [ ] **Quake 1-like movement, action and sound.** First Person is the default across browser, Android and the native viewer; all five camera modes remain available on the shared simulation. Controls include view-relative movement, pitch/look, jump, held firing and a readable reticle. Downhill slopes build and preserve momentum, inspired by [Healey's surfing explanation](https://healeycodes.com/the-math-behind-counter-strike-surfing).
+  - **Completion checks.** Use a fixed seed and a flat route, ramp and downhill slope. Record acceleration, stopping distance, jump height/airtime and downhill speed across repeated runs. Verify collisions, air steering, grounded transitions and that downhill momentum remains controllable. On browser and Android, verify default First Person, camera switching without state loss, look/pitch limits, simultaneous movement and fire, and jump. Browser: capture pointer without firing, Escape releases capture, mouse click/hold fires. Android: use Jump while moving, looking and firing; retain touch fire schemes and mounted lean controls. Record device and frame pacing for movement, aiming, jump and repeated shots. Run the renderer and browser host checks; record native build and physical-device results separately.
 - [ ] swimming in water
 - [ ] generated dungeons
 

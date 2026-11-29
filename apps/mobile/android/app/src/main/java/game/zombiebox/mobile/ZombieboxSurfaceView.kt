@@ -100,7 +100,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     var sfxMuted: Boolean = false
     var hapticsEnabled: Boolean = true
     var aimLookAhead: Boolean = true
-    var cameraMode: String = "isometric"
+    var cameraMode: String = "first_person"
     var mountedIsometric: Boolean = false
     private var appliedCameraMode: String? = null
     private var appliedMountedIsometric = false
@@ -115,8 +115,11 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     private var interactQueued = false
     private var reloadQueued = false
     private var healQueued = false
+    private var jumpQueued = false
     private var pendingSelectWeapon = WEAPON_UNCHANGED
     private var currentInteractKind = 0
+    private var jumpX = 0f
+    private var jumpY = 0f
 
     // Presented-frame rate for the subtle HUD readout.
     private var fpsWindowStartNanos = 0L
@@ -458,6 +461,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         aimStick.centerY = y
         leanStick.centerX = aimStick.centerX
         leanStick.centerY = y
+        jumpX = width * 0.78f
+        jumpY = height * 0.62f
     }
 
     private fun canAudioRun(): Boolean =
@@ -529,6 +534,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         interactQueued = false
         reloadQueued = false
         healQueued = false
+        jumpQueued = false
         pendingSelectWeapon = WEAPON_UNCHANGED
         parent?.requestDisallowInterceptTouchEvent(false)
     }
@@ -550,6 +556,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             if (aimStick.isFireHold(nowMs)) actionFlags = actionFlags or INPUT_FIRE_HOLD
             if (reloadQueued) actionFlags = actionFlags or INPUT_RELOAD
             if (healQueued) actionFlags = actionFlags or INPUT_HEAL
+            if (jumpQueued) actionFlags = actionFlags or INPUT_JUMP
             selectWeapon = pendingSelectWeapon
         }
         if (activeInput && interactQueued) actionFlags = actionFlags or INPUT_INTERACT
@@ -566,7 +573,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         val token = generation
         framePending = true
         if (advance) {
-            interactQueued = false; reloadQueued = false; healQueued = false
+            interactQueued = false; reloadQueued = false; healQueued = false; jumpQueued = false
             pendingSelectWeapon = WEAPON_UNCHANGED
         }
         Runs.post {
@@ -650,7 +657,35 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             val nowMs = SystemClock.uptimeMillis()
             drawMoveStick(canvas)
             if (riding) drawLeanStick(canvas) else drawAimStick(canvas, nowMs)
+            if (!riding) drawJumpButton(canvas)
+            if (!riding && (cameraMode == "first_person" || cameraMode == "chase")) drawReticle(canvas)
         }
+    }
+
+    private fun drawReticle(canvas: Canvas) {
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        controlPaint.style = Paint.Style.STROKE
+        controlPaint.strokeWidth = 1.5f * density
+        controlPaint.color = 0xFFEFE1C7.toInt()
+        canvas.drawLine(cx - 8f * density, cy, cx - 3f * density, cy, controlPaint)
+        canvas.drawLine(cx + 3f * density, cy, cx + 8f * density, cy, controlPaint)
+        canvas.drawLine(cx, cy - 8f * density, cx, cy - 3f * density, controlPaint)
+        canvas.drawLine(cx, cy + 3f * density, cx, cy + 8f * density, controlPaint)
+    }
+
+    private fun jumpButtonContains(x: Float, y: Float): Boolean =
+        hypot(x - jumpX, y - jumpY) <= 32f * density
+
+    private fun drawJumpButton(canvas: Canvas) {
+        controlPaint.style = Paint.Style.FILL
+        controlPaint.color = if (jumpQueued) 0xDDDA8A42.toInt() else 0xB5171D22.toInt()
+        canvas.drawCircle(jumpX, jumpY, 30f * density, controlPaint)
+        controlPaint.style = Paint.Style.STROKE
+        controlPaint.strokeWidth = 1.4f * density
+        controlPaint.color = 0xFFE1AE63.toInt()
+        canvas.drawCircle(jumpX, jumpY, 30f * density, controlPaint)
+        drawStickLabel(canvas, "JUMP", jumpX, jumpY + 4f * density, 0xFFF1EAE0.toInt())
     }
 
     private fun drawMoveStick(canvas: Canvas) {
@@ -817,6 +852,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         val moveHitRadius = stickRadius + 14f * density
         val aimHitRadius = stickRadius + 16f * density
         when {
+            !riding && jumpButtonContains(x, y) -> jumpQueued = true
             moveStick.contains(x, y, moveHitRadius) -> {
                 if (!moveStick.active) moveStick.take(pointer, x, y, stickRadius)
             }
@@ -1271,6 +1307,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         private const val INPUT_RELOAD = 1 shl 3
         private const val INPUT_HEAL = 1 shl 4
         private const val INPUT_LOOK_AHEAD = 1 shl 5
+        private const val INPUT_JUMP = 1 shl 6
 
         private fun parseScheme(value: String?): ControlScheme = when (value) {
             "outer_ring" -> ControlScheme.OUTER_RING

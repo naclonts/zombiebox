@@ -10,6 +10,7 @@
   const FLAG_RELOAD = 1 << 3;
   const FLAG_HEAL = 1 << 4;
   const FLAG_LOOK_AHEAD = 1 << 5;
+  const FLAG_JUMP = 1 << 6;
 
   // Camera modes that integrate the right stick/mouse as a look control.
   const CAMERA_CHASE = 3;
@@ -113,7 +114,7 @@
     playing: false,
     inFlight: false,
     lookAhead: true,
-    cameraMode: 0,
+    cameraMode: 4,
     muted: false,
     lastTNs: 0,
     toastTimer: 0,
@@ -133,7 +134,7 @@
     keysDown: new Set(),
     shiftHeld: false,
     mouseHold: false,
-    spaceHold: false,
+    jumpPulse: false,
     mouseAimX: 0,
     mouseAimY: 0,
     mouseClientX: 0,
@@ -463,7 +464,7 @@
     input.keysDown.clear();
     input.shiftHeld = false;
     input.mouseHold = false;
-    input.spaceHold = false;
+    input.jumpPulse = false;
     input.pendingFlags = 0;
     input.pendingWeapon = -1;
     input.robotCommands.length = 0;
@@ -903,6 +904,20 @@
     if (drawImage) {
       const imageData = new ImageData(pixels, fw, fh);
       ctx.putImageData(imageData, 0, 0);
+      if (state.playing && isLookCamera()) {
+        const x = fw * 0.5;
+        const y = fh * 0.5;
+        ctx.save();
+        ctx.strokeStyle = "rgba(247, 232, 203, 0.88)";
+        ctx.lineWidth = Math.max(1, fw / 480);
+        ctx.beginPath();
+        ctx.moveTo(x - 5, y); ctx.lineTo(x - 2, y);
+        ctx.moveTo(x + 2, y); ctx.lineTo(x + 5, y);
+        ctx.moveTo(x, y - 5); ctx.lineTo(x, y - 2);
+        ctx.moveTo(x, y + 2); ctx.lineTo(x, y + 5);
+        ctx.stroke();
+        ctx.restore();
+      }
       if (state.playing) recordPresentedFrame();
     }
 
@@ -1013,10 +1028,12 @@
       }
       input.mouseLookYaw = 0;
       input.mouseLookPitch = 0;
+      if (input.jumpPulse) flags |= FLAG_JUMP;
+      input.jumpPulse = false;
 
       flags |= input.pendingFlags;
       input.pendingFlags = 0;
-      if (state.controlMode === 0 && (input.mouseHold || input.spaceHold || input.touchAim.fireHold)) {
+      if (state.controlMode === 0 && (input.mouseHold || input.touchAim.fireHold)) {
         flags |= FLAG_FIRE_HOLD;
       }
       if (state.controlMode === 1) flags &= ~(FLAG_FIRE_PULSE | FLAG_FIRE_HOLD | FLAG_RELOAD | FLAG_HEAL);
@@ -1553,8 +1570,7 @@
       e.preventDefault();
       if (state.controlMode === 0 && !e.repeat) {
         ensureAudio();
-        input.spaceHold = true;
-        input.pendingFlags |= FLAG_FIRE_PULSE;
+        input.jumpPulse = true;
       }
       return;
     }
@@ -1585,9 +1601,6 @@
     input.keysDown.delete(k);
     if (k === "Shift") {
       input.shiftHeld = false;
-    }
-    if (k === " ") {
-      input.spaceHold = false;
     }
   });
 

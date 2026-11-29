@@ -18,7 +18,7 @@ use zombiebox_core::{
 use zombiebox_render3d::{CameraMode, GpuContext, Presentation, SurfaceFrameOutcome};
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
-const HELP: &str = "WASD move · arrows aim · Space fire · E interact · Z/X/C/V weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · drag to orbit · wheel zoom · B Birch · N county · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
+const HELP: &str = "WASD move · arrows look · left mouse drag to look/orbit, hold to fire · Space jump · E interact · Z/X/C/V weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · wheel zoom · B Birch · N county · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
 
 #[derive(Clone, Copy)]
 enum CountyScene {
@@ -72,6 +72,7 @@ struct App {
     once: HashSet<KeyCode>,
     paused: bool,
     mouse_down: bool,
+    mouse_look_delta: Vec2,
     cursor: Option<(f64, f64)>,
     last: Instant,
     accumulator: Duration,
@@ -95,6 +96,7 @@ impl App {
             once: HashSet::new(),
             paused: false,
             mouse_down: false,
+            mouse_look_delta: Vec2::ZERO,
             cursor: None,
             last: Instant::now(),
             accumulator: Duration::ZERO,
@@ -134,25 +136,21 @@ impl App {
             axis(KeyCode::ArrowLeft, KeyCode::ArrowRight),
             axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
         );
-        let (movement, aim) = {
+        let look_mode = self.view.as_ref().is_some_and(|v| matches!(
+            v.presentation.camera().mode(), CameraMode::Chase | CameraMode::FirstPerson
+        ));
+        let movement = if look_mode { movement_stick } else {
             let Some(v) = &mut self.view else { return };
-            let camera = v.presentation.camera_mut();
-            match (self.game.mounted_vehicle(), camera.mode()) {
-                (Some(_), _) => (Vec2::ZERO, None),
-                (None, CameraMode::Chase | CameraMode::FirstPerson) => {
-                    camera.apply_look_input(look_stick, TICK.as_secs_f32());
-                    let frame = camera.current_frame();
-                    let movement = frame.map_stick_to_world(movement_stick);
-                    let aim = Vec2::new(-frame.yaw.cos(), -frame.yaw.sin());
-                    (movement, Some(aim))
-                }
-                (None, _) => {
-                    let frame = camera.current_frame();
-                    let movement = frame.map_stick_to_world(movement_stick);
-                    let aim = frame.map_stick_to_world(look_stick);
-                    (movement, Some(aim))
-                }
-            }
+            v.presentation.camera().current_frame().map_stick_to_world(movement_stick)
+        };
+        let look = look_mode.then_some(zombiebox_core::LookInput {
+            delta: Vec2::new(self.mouse_look_delta.x * 0.005, -self.mouse_look_delta.y * 0.005),
+            stick: Vec2::new(look_stick.x, -look_stick.y),
+        });
+        self.mouse_look_delta = Vec2::ZERO;
+        let aim = if look_mode { None } else {
+            let Some(v) = &mut self.view else { return };
+            Some(v.presentation.camera().current_frame().map_stick_to_world(look_stick))
         };
         let selected = [
             (KeyCode::KeyZ, Weapon::Axe),
@@ -165,8 +163,10 @@ impl App {
         .find_map(|(k, w)| self.once.contains(&k).then_some(w));
         let input = ActionInput {
             movement,
+            look,
+            jump: self.down(KeyCode::Space),
             aim,
-            fire: self.down(KeyCode::Space),
+            fire: self.mouse_down,
             interact: self.once.contains(&KeyCode::KeyE),
             select_weapon: selected,
             reload: self.once.contains(&KeyCode::KeyR),
@@ -296,6 +296,9 @@ impl ApplicationHandler for App {
             .expect("surface configuration");
         surface.configure(&gpu.device, &config);
         let presentation = Presentation::new(&gpu, config.width, config.height);
+        let mut presentation = presentation;
+        presentation.camera_mut().set_mode(CameraMode::FirstPerson);
+        presentation.camera_mut().initialize_view_from_heading(self.game.player_body().heading);
         self.view = Some(View {
             window,
             surface,
@@ -378,10 +381,12 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if self.mouse_down {
                     if let (Some((x, y)), Some(v)) = (self.cursor, &mut self.view) {
-                        v.presentation.camera_mut().orbit_rotate(
-                            (position.x - x) as f32 * 0.005,
-                            (position.y - y) as f32 * 0.005,
-                        );
+                        let delta = Vec2::new((position.x - x) as f32, (position.y - y) as f32);
+                        if matches!(v.presentation.camera().mode(), CameraMode::Chase | CameraMode::FirstPerson) {
+                            self.mouse_look_delta += delta;
+                        } else {
+                            v.presentation.camera_mut().orbit_rotate(delta.x * 0.005, delta.y * 0.005);
+                        }
                     }
                 }
                 self.cursor = Some((position.x, position.y));

@@ -1,7 +1,7 @@
 use std::mem;
 
 use zombiebox_core::{
-    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode,
+    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode, LookInput,
     FloorTransition, InteractPrompt, Material, MotorcycleInput, ProjectileKind, RideInput,
     RobotCommand, Tile3D, Vec2, Weapon,
 };
@@ -17,6 +17,7 @@ const ZB_INPUT_FIRE_HOLD: u32 = 1 << 1;
 const ZB_INPUT_INTERACT: u32 = 1 << 2;
 const ZB_INPUT_RELOAD: u32 = 1 << 3;
 const ZB_INPUT_HEAL: u32 = 1 << 4;
+const ZB_INPUT_JUMP: u32 = 1 << 6;
 #[cfg(target_os = "android")]
 const ZB_INPUT_LOOK_AHEAD: u32 = 1 << 5;
 
@@ -246,6 +247,7 @@ impl ZbAction {
         frame_time_ns: u64,
         movement: Vec2,
         aim: Option<Vec2>,
+        look: Option<LookInput>,
         mut action_flags: u32,
         select_weapon: Option<Weapon>,
         ride: Option<RideInput>,
@@ -285,6 +287,8 @@ impl ZbAction {
 
             let input = ActionInput {
                 movement: if accept_input { movement } else { Vec2::ZERO },
+                jump: accept_input && (action_flags & ZB_INPUT_JUMP) != 0,
+                look: look.filter(|_| accept_input),
                 aim: aim.filter(|_| accept_input),
                 fire,
                 interact,
@@ -642,6 +646,7 @@ pub unsafe extern "C" fn zb_action_v2_update(
         frame_time_ns,
         movement,
         (aim != Vec2::ZERO).then_some(aim),
+        None,
         input.action_flags,
         weapon,
         None,
@@ -680,6 +685,7 @@ pub unsafe extern "C" fn zb_action_v3_update(
         frame_time_ns,
         movement,
         (aim != Vec2::ZERO).then_some(aim),
+        None,
         input.base.action_flags,
         weapon,
         ride,

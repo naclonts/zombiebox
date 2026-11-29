@@ -89,7 +89,7 @@ internal class ZombieboxSurfaceManager : SimpleViewManager<ZombieboxSurfaceView>
 
     @ReactProp(name = "cameraMode")
     override fun setCameraMode(view: ZombieboxSurfaceView, cameraMode: String?) {
-        view.cameraMode = cameraMode ?: "isometric"
+        view.cameraMode = cameraMode ?: "first_person"
     }
 
     @ReactProp(name = "mountedIsometric", defaultBoolean = false)

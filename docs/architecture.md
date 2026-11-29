@@ -32,7 +32,7 @@ The `/legacy` route retains the original tile-command encounter. It sends batche
 3. After each tick, the FFI reads events before the next step clears them and informs both the renderer and the Android audio/haptics engine. The core resolves combat, destruction, AI awareness, physics, and outcomes. The renderer draws muzzle flashes, blasts, debris, lighting, and hit reactions. The HUD status packs health, ammunition, equipped tools, medkits, nearby threats, interact prompts, and outcome for the React Native layer.
 4. The renderer uploads static chunk meshes when the loaded window or structure state changes. Actors, effects, lighting, visibility, and cutaways update independently. It depth-tests the scene at an internal resolution and presents a nearest-neighbor upscale to the surface. React Native draws the HUD and menus above it. [3D architecture](render3d-architecture.md)
 
-The default camera uses a 2:1 isometric projection. The camera frame also maps thumbstick directions into world coordinates. The overhead, orbit, chase, and first-person views use the same simulation and room visibility. [Visual and performance target](product-decisions.md#visual-and-performance-target)
+First Person is the default camera. Its look angles are owned by the action simulation, which keeps movement, aiming, and rendering aligned across hosts. Isometric, overhead, orbit, and chase remain selectable; the top-down modes map thumbstick directions through the camera frame. All views share the same simulation and room visibility. [Visual and performance target](product-decisions.md#visual-and-performance-target)
 
 ## Scaling from one street to the county
 

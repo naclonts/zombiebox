@@ -65,10 +65,10 @@ Choose **County atlas** on the opening menu or **Map** during play. Enter a deci
 
 ## Controls and encounter
 
-Settings offers five camera views. Isometric is the default.
+Settings offers five camera views. First Person is the default; Isometric, Overhead, Orbit, and Chase remain selectable.
 
 - Drag the **left stick** to move briskly; light tilt (`<= 52%`) walks quietly without emitting footstep noise.
-- Use the **right stick** to aim and fire without moving your thumb to the center of the screen. Select your preferred scheme in **Settings**:
+- First Person is the default view. Use the **right stick** to look and fire without moving your thumb to the center of the screen; tap **JUMP** to jump. Select your preferred firing scheme in **Settings**:
   - **Tap Stick (default):** drag to aim (aim stays locked on release), tap the right stick to fire/swing, or double-tap & hold for continuous fire/chopping.
   - **Outer Ring:** inner 78% aims; push past the amber ring to auto-fire.
   - **Release:** drag past deadzone to aim and release to fire; pull back to center to cancel safely.

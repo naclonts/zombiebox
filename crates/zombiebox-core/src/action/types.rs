@@ -841,9 +841,17 @@ pub struct NoiseEvent {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LookInput {
+    pub delta: Vec2,
+    pub stick: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ActionInput {
     /// Directional movement, with analog magnitude preserved up to one (`<= 0.52` is quiet walk).
     pub movement: Vec2,
+    pub jump: bool,
+    pub look: Option<LookInput>,
     /// Aim direction. A zero vector or `None` preserves the prior aim direction.
     pub aim: Option<Vec2>,
     pub fire: bool,

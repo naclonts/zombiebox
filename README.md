@@ -18,7 +18,7 @@ From the repository root, start the dev server with stable Rust 1.87 or newer. T
 cargo run --locked -p zombiebox-web
 ```
 
-Open `http://127.0.0.1:8765` and choose **Enter the county**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, aim with the mouse, and click or press **Space** to fire. **C** cycles the camera. On foot, click once in **Chase** or **First Person** to capture the mouse. Move the mouse to look around and click again to fire. **Escape** releases the mouse. If the browser blocks capture, move the cursor over the scene to look. **Iso**, **Top**, and **Orbit** use screen-relative aiming. Use **E** to interact, **1–5** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
+Open `http://127.0.0.1:8765` and choose **Enter the county**. Play starts in **First Person**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, use the mouse to look and click or hold to fire, and press **Space** to jump. **C** cycles the camera. In **Chase** or **First Person**, click once to capture the mouse without firing; **Escape** releases it. **Iso**, **Top**, and **Orbit** keep screen-relative aiming. Use **E** to interact, **1–5** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
 
 The original tile-command playtest is available at `http://127.0.0.1:8765/legacy`. Stand on the marked crate and press **L** to scavenge. **Fire** highlights when the pistol has a clear shot, and **Space** fires.
 
@@ -83,7 +83,7 @@ Choose **Birch Street** to play the block in the rain and reach the gas station.
 cargo run --locked -p zombiebox-render3d --features viewer --example viewer -- --seed 42
 ```
 
-Add `--birch` for Birch Street. Use **1–5** to switch between isometric, overhead, orbit, chase, and first-person views. The window title displays controls and frame statistics.
+Add `--birch` for Birch Street. First Person is the default; use **1–5** to switch between isometric, overhead, orbit, chase, and first-person views. Move with **WASD**, look with the arrow keys or drag the left mouse button, hold the left button to fire, and press **Space** to jump. The window title displays controls and frame statistics.
 
 ## Replay the encounter headlessly
 

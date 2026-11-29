@@ -82,9 +82,9 @@ impl CountyStage {
             return;
         };
         // Named encounter and slot identities stay independent of chunk slots.
-        let group_key = mix64(
-            world.seed() ^ 0x726f_6164_7061_636b ^ ordinal.wrapping_mul(0x9e37_79b9),
-        ) & ((1 << 61) - 4);
+        let group_key =
+            mix64(world.seed() ^ 0x726f_6164_7061_636b ^ ordinal.wrapping_mul(0x9e37_79b9))
+                & ((1 << 61) - 4);
         let prefix = if ordinal == 0 {
             PACK_ID_PREFIX
         } else {
@@ -94,12 +94,14 @@ impl CountyStage {
         let pack_size = seeded_pack_size(world.seed(), ordinal);
         let pack = RoadPack {
             route: route.clone(),
-            members: (0..pack_size).map(|slot| Member {
-                id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
-                waypoint: slot * route.len() / pack_size,
-                interrupted: false,
-                location: MemberLocation::Waiting,
-            }).collect(),
+            members: (0..pack_size)
+                .map(|slot| Member {
+                    id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
+                    waypoint: slot * route.len() / pack_size,
+                    interrupted: false,
+                    location: MemberLocation::Waiting,
+                })
+                .collect(),
         };
         self.total_monsters_spawned += pack_size;
         self.road_packs.push(pack);
@@ -360,10 +362,19 @@ mod tests {
         }
         assert_eq!(game.teleport(start), Some(start));
         let revisited = live_members(&game);
-        assert_eq!(revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), survivors.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>());
+        assert_eq!(
+            revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(),
+            survivors.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>()
+        );
         assert_eq!(game.teleport(start), Some(start));
         let revisited_again = live_members(&game);
-        assert_eq!(revisited_again.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>());
+        assert_eq!(
+            revisited_again
+                .iter()
+                .map(|m| (m.0, m.2))
+                .collect::<Vec<_>>(),
+            revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>()
+        );
         assert!(matches!(
             pack(&game).members[0].location,
             MemberLocation::Killed
@@ -374,9 +385,16 @@ mod tests {
     fn county_installs_multiple_distinct_seeded_road_packs() {
         let first = ActionGame::county(0);
         let second = ActionGame::county(0);
-        let Stage::County(a) = &first.stage else { panic!("expected county") };
-        let Stage::County(b) = &second.stage else { panic!("expected county") };
-        assert!(a.road_packs.len() >= 2, "seed 0 should expose multiple circuits");
+        let Stage::County(a) = &first.stage else {
+            panic!("expected county")
+        };
+        let Stage::County(b) = &second.stage else {
+            panic!("expected county")
+        };
+        assert!(
+            a.road_packs.len() >= 2,
+            "seed 0 should expose multiple circuits"
+        );
         let ids: Vec<_> = a
             .road_packs
             .iter()
@@ -394,7 +412,9 @@ mod tests {
     #[test]
     fn reference_seed_reaches_pack_budget_with_connected_separate_routes() {
         let game = ActionGame::county(42);
-        let Stage::County(county) = &game.stage else { panic!("expected county") };
+        let Stage::County(county) = &game.stage else {
+            panic!("expected county")
+        };
         assert_eq!(county.road_packs.len(), COUNTY_PACK_COUNT);
         for pack in &county.road_packs {
             assert!(pack.route.len() >= 8);
@@ -406,9 +426,11 @@ mod tests {
         }
         for (a, b) in county.road_packs.iter().enumerate() {
             for c in county.road_packs.iter().skip(a + 1) {
-                assert!(b.route.iter().all(|p| {
-                    c.route.iter().all(|q| p.manhattan_2d(*q) > 1)
-                }));
+                assert!(
+                    b.route
+                        .iter()
+                        .all(|p| { c.route.iter().all(|q| p.manhattan_2d(*q) > 1) })
+                );
             }
         }
     }

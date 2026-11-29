@@ -13,7 +13,7 @@ use std::{
 };
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome,
-    Command, Direction, Event, FloorTransition, Game, Ground, Material, MotorcycleInput, Position,
+    Command, Direction, Event, FloorTransition, Game, Ground, LookInput, Material, MotorcycleInput, Position,
     ProjectileKind, RideInput, RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
 };
 use zombiebox_render3d::{CameraFrame, CameraMode, GpuContext, Presentation};
@@ -40,6 +40,7 @@ const ZB_INPUT_INTERACT: u32 = 1 << 2;
 const ZB_INPUT_RELOAD: u32 = 1 << 3;
 const ZB_INPUT_HEAL: u32 = 1 << 4;
 const ZB_INPUT_LOOK_AHEAD: u32 = 1 << 5;
+const ZB_INPUT_JUMP: u32 = 1 << 6;
 
 const ZB_V2_WON: u16 = 1 << 0;
 const ZB_V2_DEAD: u16 = 1 << 1;
@@ -106,6 +107,9 @@ struct ActionSession {
     pending_reload: bool,
     pending_heal: bool,
     pending_select_weapon: Option<Weapon>,
+    pending_jump: bool,
+    pending_look_delta: Vec2,
+    look_stick: Option<Vec2>,
     frame_version: u8,
 }
 
@@ -122,6 +126,9 @@ impl ActionSession {
             pending_reload: false,
             pending_heal: false,
             pending_select_weapon: None,
+            pending_jump: false,
+            pending_look_delta: Vec2::ZERO,
+            look_stick: None,
             frame_version: 2,
         }
     }
@@ -135,6 +142,9 @@ impl ActionSession {
         self.pending_reload = false;
         self.pending_heal = false;
         self.pending_select_weapon = None;
+        self.pending_jump = false;
+        self.pending_look_delta = Vec2::ZERO;
+        self.look_stick = None;
     }
 
     fn ensure_renderer(&mut self, ctx: &GpuContext, width: u32, height: u32) {
@@ -175,6 +185,7 @@ impl ActionSession {
         self.pending_interact |= (action_flags & ZB_INPUT_INTERACT) != 0 && request_mode_matches;
         self.pending_reload |= (action_flags & ZB_INPUT_RELOAD) != 0;
         self.pending_heal |= (action_flags & ZB_INPUT_HEAL) != 0;
+        self.pending_jump |= (action_flags & ZB_INPUT_JUMP) != 0;
         if let Some(weapon) = select_weapon {
             self.pending_select_weapon = Some(weapon);
         }
@@ -189,11 +200,18 @@ impl ActionSession {
             let reload = mem::take(&mut self.pending_reload);
             let use_medkit = mem::take(&mut self.pending_heal);
             let select_weapon = self.pending_select_weapon.take();
+            let jump = mem::take(&mut self.pending_jump);
+            let look = self.look_stick.map(|stick| LookInput {
+                delta: mem::replace(&mut self.pending_look_delta, Vec2::ZERO),
+                stick,
+            });
 
             let mode_before = self.game.control_mode();
             let recovery_before = self.game.is_recovering_from_vehicle_crash();
             let input = ActionInput {
                 movement,
+                jump,
+                look,
                 aim,
                 fire,
                 interact,
@@ -217,6 +235,7 @@ impl ActionSession {
                 self.pending_reload = false;
                 self.pending_heal = false;
                 self.pending_select_weapon = None;
+                self.pending_jump = false;
                 movement = Vec2::ZERO;
                 aim = None;
                 fire_hold = false;
@@ -1125,7 +1144,6 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
     }
 
     let audio_events = if advance == 1 {
-        let look_dt = session.last_dt;
         let mounted = session.game.control_mode() == zombiebox_core::ControlMode::Motorcycle;
         let camera = session
             .renderer
@@ -1133,21 +1151,20 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             .expect("renderer initialized")
             .camera_mut();
         let (movement, aim) = if mounted {
+            session.look_stick = None;
+            session.pending_look_delta = Vec2::ZERO;
             (Vec2::ZERO, None)
         } else {
             match camera.mode() {
                 CameraMode::Chase | CameraMode::FirstPerson => {
-                    // Browser mouse-look arrives as a direct angular delta so a flick
-                    // turns by the same amount regardless of frame pacing and stops
-                    // immediately when the pointer stops. Touch keeps the stick-rate path.
-                    camera.adjust_first_person_look(look_yaw, look_pitch);
-                    camera.apply_look_input(Vec2::new(ax, ay), look_dt);
-                    let frame = camera.current_frame();
-                    let movement = stick(mx, my, &frame);
-                    let aim = Vec2::new(-frame.yaw.cos(), -frame.yaw.sin());
-                    (movement, Some(aim))
+                    if session.look_stick.is_none() {
+                        session.pending_look_delta = Vec2::ZERO;
+                    }
+                    session.look_stick = Some(Vec2::new(ax, -ay));
+                    (Vec2::new(mx, my), None)
                 }
                 _ => {
+                    session.look_stick = None;
                     let frame = camera.current_frame();
                     let movement = stick(mx, my, &frame);
                     let aim = stick(ax, ay, &frame);
@@ -1155,6 +1172,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 }
             }
         };
+        if !mounted && session.look_stick.is_some() {
+            session.pending_look_delta += Vec2::new(look_yaw, -look_pitch);
+        }
         let ride = (frame_version >= 3 && control_kind == 1).then_some(MotorcycleInput {
             steer,
             throttle,
@@ -1171,6 +1191,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             control_kind,
         )
     } else {
+        session.look_stick = None;
         session.reset_clock_and_latches();
         0
     };

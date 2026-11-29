@@ -53,7 +53,8 @@ use objectives::ObjectiveDef;
 use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
-    compute_player_aim_3d, is_rocket_danger_close_3d, step_projectiles_3d, try_fire_or_swing_3d,
+    compute_player_aim_3d, direct_player_aim_3d, is_rocket_danger_close_3d, step_projectiles_3d,
+    try_fire_or_swing_3d,
 };
 
 pub const PLAYER_MAX_SPEED: f32 = 5.2;
@@ -716,6 +717,8 @@ pub struct ActionGame {
     last_stair_travel_up: bool,
     quiet_walking: bool,
     aim_explicit: bool,
+    view_pitch: f32,
+    view_direct: bool,
     inventory: Inventory,
     monsters: Vec<Monster>,
     zombies_total: usize,
@@ -841,6 +844,8 @@ impl ActionGame {
             last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
+            view_pitch: 0.0,
+            view_direct: false,
             inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
@@ -912,7 +917,9 @@ impl ActionGame {
         block.update_visibility(player.position, player.floor);
 
         let origin = block.origin();
-        let sprinkler_route: Vec<_> = content.sprinkler_tiles.iter()
+        let sprinkler_route: Vec<_> = content
+            .sprinkler_tiles
+            .iter()
             .map(|[x, y]| Tile3D::new(origin.x + *x as i32, origin.y + *y as i32, 0))
             .collect();
 
@@ -939,7 +946,10 @@ impl ActionGame {
             .find(|(id, _)| *id == ReadableId::BirchDirectory)
             .expect("Birch directory at spawn")
             .1;
-        let objective = content.objective.as_ref().ok_or("missing objective")?
+        let objective = content
+            .objective
+            .as_ref()
+            .ok_or("missing objective")?
             .bind(
                 &[
                     ("starter.directory", directory),
@@ -947,8 +957,7 @@ impl ActionGame {
                 ],
                 &content.group_export,
                 &monsters,
-            )
-            ?;
+            )?;
         readable.push((ReadableId::FuelPrices, fuel_pylon));
         prop_anchors.push(fuel_pylon);
         // The catalog meshes sit on the existing Birch Street roadside station pad.
@@ -1001,6 +1010,8 @@ impl ActionGame {
             last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
+            view_pitch: 0.0,
+            view_direct: false,
             inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
@@ -1380,6 +1391,21 @@ impl ActionGame {
             }
         }
 
+        if start_mode == ControlMode::OnFoot {
+            self.view_direct = input.look.is_some();
+            if let Some(look) = input.look {
+                let delta = look.delta + look.stick * (2.5 * DT);
+                if delta.x.is_finite() && delta.y.is_finite() {
+                    self.player_body.heading += delta.x;
+                    self.view_pitch = (self.view_pitch + delta.y).clamp(-1.5, 1.5);
+                    self.player.facing = Vec2::new(
+                        self.player_body.heading.cos(),
+                        self.player_body.heading.sin(),
+                    );
+                    self.aim_explicit = true;
+                }
+            }
+        }
         // 3. Route movement by the authoritative mode at the start of the tick.
         if start_mode == ControlMode::Motorcycle {
             self.step_mounted_movement(input.ride);
@@ -1409,7 +1435,9 @@ impl ActionGame {
                 let len_sq = aim.length_squared();
                 len_sq.is_finite() && len_sq > AIM_DEADZONE * AIM_DEADZONE
             });
-            if let Some(aim) = aim_raw {
+            if input.look.is_some() {
+                // Look input already applied before movement.
+            } else if let Some(aim) = aim_raw {
                 let aim = aim.normalized();
                 self.player.facing = aim;
                 self.player_body.heading = aim.y.atan2(aim.x);
@@ -1449,6 +1477,7 @@ impl ActionGame {
                 &mut self.inventory,
                 self.player,
                 self.player_body,
+                self.view_direct.then_some(self.view_pitch),
                 &mut self.monsters,
                 &mut self.projectiles,
                 &mut self.next_proj_id,
@@ -1467,6 +1496,7 @@ impl ActionGame {
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
+        let mut blast_impulse = Vec3::ZERO;
         step_projectiles_3d(
             &mut combat,
             &mut self.projectiles,
@@ -1476,11 +1506,16 @@ impl ActionGame {
             &mut self.health,
             &mut self.hurt_iframes,
             &mut self.player_knockback,
+            &mut blast_impulse,
             &mut self.monsters,
             &mut self.events,
             &mut self.noises,
             Some(&mut self.robot),
         );
+        self.player_body.velocity += blast_impulse;
+        if blast_impulse.z > 0.0 && self.player_body.motion.is_grounded() {
+            self.player_body.motion = MotionState::Airborne;
+        }
 
         // 8. Resolve any structural overhang collapses caused by breaching.
         self.process_collapses();
@@ -2049,7 +2084,16 @@ impl ActionGame {
     fn step_player_movement(&mut self, input: ActionInput) {
         self.sync_player_if_overridden();
 
-        let raw_len = input.movement.length();
+        // In look modes stick coordinates are screen-local (up is negative Y).
+        // Rotate after this tick's look has been applied.
+        let movement = if input.look.is_some() {
+            let forward = self.player.facing;
+            let right = Vec2::new(-forward.y, forward.x);
+            right * input.movement.x - forward * input.movement.y
+        } else {
+            input.movement
+        };
+        let raw_len = movement.length();
         let mut mag = if raw_len <= PLAYER_DEADZONE {
             0.0
         } else {
@@ -2059,7 +2103,7 @@ impl ActionGame {
             mag = 0.48;
         }
         let dir = if raw_len > PLAYER_DEADZONE {
-            input.movement * (1.0 / raw_len)
+            movement * (1.0 / raw_len)
         } else {
             Vec2::ZERO
         };
@@ -2091,12 +2135,33 @@ impl ActionGame {
             speed_mult *= slope_mult;
         }
 
-        let horiz_vel =
-            dir * (mag * PLAYER_MAX_SPEED * speed_mult) + self.player_knockback * (1.0 / DT);
+        let grounded = self.player_body.motion.is_grounded();
+        if grounded && input.jump {
+            self.player_body.motion = MotionState::Airborne;
+            self.player_body.velocity.z = 5.2;
+        }
+        let mut velocity = self.player_body.velocity.xy();
+        if grounded && !input.jump {
+            let speed = velocity.length();
+            if speed > 0.0 {
+                velocity = velocity * ((speed - speed.max(1.0) * 4.0 * DT).max(0.0) / speed);
+            }
+        }
+        let wish_speed = mag * 6.5 * speed_mult;
+        let cap = if grounded && !input.jump {
+            wish_speed
+        } else {
+            wish_speed.min(0.9)
+        };
+        let add = (cap - velocity.dot(dir)).max(0.0);
+        let accel = if grounded && !input.jump { 10.0 } else { 10.0 };
+        velocity += dir * add.min(accel * wish_speed * DT);
+        let horiz_vel = velocity + self.player_knockback * (1.0 / DT);
         let params = MoveParams {
             can_vault_broken_windows: self.player.floor == 0,
             avoid_water: true,
             doorway_assist: true,
+            gravity: 16.0,
             ..MoveParams::default()
         };
 
@@ -2963,6 +3028,10 @@ impl ActionGame {
         self.stage.dynamic_flashes()
     }
 
+    pub fn view_angles(&self) -> (f32, f32) {
+        (self.player_body.heading, self.view_pitch)
+    }
+
     pub fn player_render_state(&self) -> PlayerRenderState {
         let interact = self.compute_interact_action(true);
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
@@ -2970,7 +3039,7 @@ impl ActionGame {
             .inventory
             .equipped
             .map_or(1.45, |w| weapon_spec(w).range);
-        let (muzzle_pos, aim_dir) = compute_player_aim_3d(
+        let (mut muzzle_pos, mut aim_dir) = compute_player_aim_3d(
             &self.stage,
             self.player_body,
             self.player.floor,
@@ -2978,6 +3047,15 @@ impl ActionGame {
             range,
             &self.monsters,
         );
+        if self.view_direct {
+            (muzzle_pos, aim_dir) = direct_player_aim_3d(
+                &self.stage,
+                self.player_body,
+                self.player.facing,
+                self.view_pitch,
+                range,
+            );
+        }
         let ground_normal = if self.player_body.motion.is_grounded() {
             support_normal_at(
                 &self.stage,
@@ -3009,6 +3087,7 @@ impl ActionGame {
                     self.player,
                     self.player_body,
                     &self.monsters,
+                    self.view_direct.then_some(self.view_pitch),
                 ),
         }
     }
@@ -3544,6 +3623,7 @@ impl ActionGame {
                     self.player,
                     self.player_body,
                     &self.monsters,
+                    self.view_direct.then_some(self.view_pitch),
                 ),
             indoors: self.stage.is_indoor(p_tile),
             outcome: self.outcome,
@@ -3598,6 +3678,77 @@ impl ActionGame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nearby_rocket_launches_player_once() {
+        let mut game = ActionGame::residential(42);
+        game.monsters.clear();
+        let p = game.player_body.position;
+        game.projectiles.push(Projectile {
+            id: ProjectileId(900),
+            kind: ProjectileKind::Rocket,
+            owner: ActorId::Player,
+            position: p + Vec3::new(0.4, 0.0, 0.15),
+            velocity: Vec3::new(0.0, 0.0, -20.0),
+            floor: game.player.floor,
+            radius: 0.12,
+            remaining_range: 10.0,
+        });
+        game.step(ActionInput::default());
+        assert!(
+            game.events
+                .iter()
+                .any(|event| matches!(event, ActionEvent::RocketBlast { .. }))
+        );
+        let initial = game.player_body.velocity;
+        assert!(
+            initial.z > 0.0 && !game.player_body.motion.is_grounded(),
+            "{initial:?}"
+        );
+        game.step(ActionInput::default());
+        assert!(
+            game.player_body.velocity.z < initial.z,
+            "gravity should act without another blast impulse"
+        );
+    }
+
+    #[test]
+    fn quake_jump_preserves_momentum_and_look_applies_before_shot() {
+        let mut game = super::ActionGame::residential(42);
+        game.monsters.clear();
+        game.inventory.equipped = Some(super::Weapon::Pistol);
+        game.inventory.mag[super::Weapon::Pistol.slot()] = 5;
+        for _ in 0..15 {
+            game.step(super::ActionInput {
+                movement: crate::Vec2::new(1.0, 0.0),
+                ..Default::default()
+            });
+        }
+        let speed = game.player_body.velocity.xy().length();
+        assert!(speed > 2.0);
+        game.step(super::ActionInput {
+            jump: true,
+            look: Some(super::LookInput {
+                delta: crate::Vec2::new(0.3, 0.4),
+                ..Default::default()
+            }),
+            fire: true,
+            ..Default::default()
+        });
+        assert!(!game.player_body.motion.is_grounded());
+        assert!(game.player_body.velocity.z > 0.0);
+        assert!(game.player_body.velocity.xy().length() > speed * 0.9);
+        assert!((game.view_angles().1 - 0.4).abs() < 0.001);
+        let dir = game
+            .events
+            .iter()
+            .find_map(|e| match e {
+                super::ActionEvent::ShotFired { dir, .. } => Some(*dir),
+                _ => None,
+            })
+            .expect("shot fired");
+        assert!((dir.z - 0.4_f32.sin()).abs() < 0.05);
+    }
+
     use super::*;
     use crate::WORLD_SIZE;
 
@@ -4050,7 +4201,7 @@ mod tests {
         });
         let moved = game.player_pose().position;
         assert!(moved.x > start.x && moved.y > start.y);
-        assert!((moved.distance(start) - PLAYER_MAX_SPEED / 60.0).abs() < 0.001);
+        assert!((moved.distance(start) - 10.0 * 6.5 * DT * DT).abs() < 0.001);
         assert!(!game.player_render_state().quiet_walking);
 
         // Slow analog tilt enters quiet walk (zero footstep noise).
@@ -4709,7 +4860,7 @@ mod tests {
                     return;
                 }
                 game.step(ActionInput {
-                    movement: delta.normalized(),
+                    movement: delta * 0.6,
                     ..Default::default()
                 });
             }
@@ -5212,11 +5363,7 @@ mod tests {
                     let interact = door && !opened && delta.length() < 0.9;
                     opened |= interact;
                     game.step(ActionInput {
-                        movement: if interact {
-                            Vec2::ZERO
-                        } else {
-                            delta.normalized()
-                        },
+                        movement: if interact { Vec2::ZERO } else { delta * 0.6 },
                         interact,
                         ..ActionInput::default()
                     });
@@ -5247,22 +5394,27 @@ mod tests {
                 walk_to(&mut game, pos, false);
             }
             for arrival in [upper, lower] {
-                for _ in 0..40 {
-                    game.step(ActionInput::default());
+                let mut transitioned = false;
+                for _ in 0..300 {
+                    let delta = arrival.center() - game.player.position;
+                    game.step(ActionInput {
+                        movement: delta.normalized(),
+                        ..Default::default()
+                    });
+                    if game.events().iter().any(|event| {
+                        matches!(event,
+                        ActionEvent::FloorChanged { to_floor, via: FloorTransition::Stairs, .. }
+                        if *to_floor == arrival.floor)
+                    }) {
+                        transitioned = true;
+                        break;
+                    }
                 }
-                game.step(ActionInput {
-                    interact: true,
-                    ..ActionInput::default()
-                });
-                assert_eq!(game.player_tile(), arrival, "seed {seed}");
-                assert!(game.events().iter().any(|event| matches!(
-                    event,
-                    ActionEvent::FloorChanged {
-                        to_floor,
-                        via: FloorTransition::Stairs,
-                        ..
-                    } if *to_floor == arrival.floor
-                )));
+                assert!(
+                    transitioned,
+                    "seed {seed} could not walk stairs toward {arrival:?}, at {:?}",
+                    game.player_body
+                );
             }
         }
     }

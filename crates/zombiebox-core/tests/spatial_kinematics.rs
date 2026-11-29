@@ -1483,3 +1483,56 @@ fn county_seed_42_bridge_underpass_and_3story_apartments() {
         )))
     );
 }
+
+#[test]
+fn steep_ramp_slides_downhill_and_keeps_cross_slope_momentum() {
+    let world = SyntheticWorld {
+        support_fn: Some(Box::new(|xy, out| {
+            let z = (4.0 - xy.x).clamp(0.0, 4.0);
+            out.push(SupportSurface {
+                id: SupportId::Terrain,
+                z,
+                normal: if xy.x >= 0.0 && xy.x < 4.0 {
+                    Vec3::new(1.0, 0.0, 1.0).normalized()
+                } else {
+                    Vec3::Z
+                },
+                walkable: true,
+                is_stair: false,
+                floor: 0,
+                surface: Surface::Grass,
+                water_z: None,
+            });
+        })),
+        ..Default::default()
+    };
+    let mut body = BodyState::grounded(Vec3::new(-0.1, 0.0, 4.0), 0.0, SupportId::Terrain);
+    body.velocity = Vec3::new(2.0, 1.0, 0.0);
+    let mut maximum_x_speed = 0.0_f32;
+    for _ in 0..180 {
+        body = step_kinematic_body(
+            &world,
+            BodyShape::new(0.23, 1.05),
+            body,
+            DT,
+            &MoveParams::default(),
+        )
+        .state;
+        maximum_x_speed = maximum_x_speed.max(body.velocity.x);
+        if body.position.x > 4.2 {
+            break;
+        }
+    }
+    assert!(
+        body.position.x > 4.0,
+        "body must reach flat ground: {body:?}"
+    );
+    assert!(
+        maximum_x_speed > 2.5,
+        "gravity should accelerate the downhill slide: {maximum_x_speed}"
+    );
+    assert!(
+        body.velocity.y > 0.9,
+        "cross-slope velocity should survive: {body:?}"
+    );
+}
