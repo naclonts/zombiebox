@@ -188,7 +188,7 @@ pub(crate) fn populate(
         .filter(|(p, _)| !layout.tiles.get(&(p.x, p.y)).is_some_and(|t| t.bridge))
         .collect();
     let mut crosswalks = Vec::new();
-    let mut crosswalk_tiles = BTreeSet::new();
+    let mut crossing_centers: Vec<(u64, [f32; 2], [f32; 2])> = Vec::new();
     for (p, _) in junctions {
         let approaches: Vec<_> = neighbors(p)
             .into_iter()
@@ -198,32 +198,70 @@ pub(crate) fn populate(
             continue;
         }
         for q in approaches {
-            let direction = unit([(q.x - p.x) as f32, (q.y - p.y) as f32]);
-            let center = Position::new(
-                p.x + (direction[0] * 3.0).round() as i32,
-                p.y + (direction[1] * 3.0).round() as i32,
-            );
-            let lateral = [-direction[1], direction[0]];
+            let radial = unit([(q.x - p.x) as f32, (q.y - p.y) as f32]);
             let route_id = layout.tiles.get(&(q.x, q.y)).map_or(0, |t| t.route_id);
+            let sample = [p.x as f32 + radial[0] * 3.0, p.y as f32 + radial[1] * 3.0];
+            let Some(segment) = layout
+                .chunks
+                .values()
+                .flat_map(|c| &c.segments)
+                .filter(|s| s.route_id == route_id)
+                .min_by(|a, b| {
+                    let distance = |s: &RoadSegment| {
+                        let (v, _, _) = s.projection(sample);
+                        (v[0] - sample[0]).hypot(v[1] - sample[1])
+                    };
+                    distance(a).total_cmp(&distance(b))
+                })
+            else {
+                continue;
+            };
+            let mut direction = unit([segment.b[0] - segment.a[0], segment.b[1] - segment.a[1]]);
+            if direction[0] * radial[0] + direction[1] * radial[1] < 0.0 {
+                direction = [-direction[0], -direction[1]];
+            }
+            let (centerline, _, _) = segment.projection(sample);
+            if crossing_centers.iter().any(|(id, c, d)| {
+                *id == route_id
+                    && (c[0] - centerline[0]).hypot(c[1] - centerline[1]) < 4.0
+                    && (d[0] * direction[0] + d[1] * direction[1]).abs() > 0.85
+            }) {
+                continue;
+            }
+            crossing_centers.push((route_id, centerline, direction));
+            let lateral = [-direction[1], direction[0]];
             let profile = layout.route(route_id).map(|r| r.profile);
             let half_width = profile.map_or(2.0, |r| {
                 (r.lanes_forward as f32 + r.lanes_reverse as f32) * r.lane_width * 0.5
                     + r.shoulder_width
             });
-            let mut lateral_offset = -half_width;
-            while lateral_offset <= half_width {
-                let tile = Position::new(
-                    center.x + (lateral[0] * lateral_offset).round() as i32,
-                    center.y + (lateral[1] * lateral_offset).round() as i32,
-                );
-                if layout.tiles.contains_key(&(tile.x, tile.y))
-                    && tile_index(tile).is_some_and(|i| tiles[i].ground != Ground::Bridge)
-                    && crosswalk_tiles.insert((tile.x, tile.y))
-                {
-                    crosswalks.push(Crosswalk {
-                        tile,
-                        facing: direction,
-                    });
+            let mut lateral_offset = -half_width + 0.6;
+            while lateral_offset < half_width {
+                let center = [
+                    centerline[0] + lateral[0] * lateral_offset,
+                    centerline[1] + lateral[1] * lateral_offset,
+                ];
+                for y in (center[1] - 2.0).floor() as i32..=(center[1] + 2.0).ceil() as i32 {
+                    for x in (center[0] - 2.0).floor() as i32..=(center[0] + 2.0).ceil() as i32 {
+                        let tile = Position::new(x, y);
+                        let delta = [x as f32 - center[0], y as f32 - center[1]];
+                        let along = (delta[0] * direction[0] + delta[1] * direction[1]).abs();
+                        let across = (delta[0] * lateral[0] + delta[1] * lateral[1]).abs();
+                        if along <= 2.21
+                            && across <= 0.97
+                            && layout
+                                .tiles
+                                .get(&(x, y))
+                                .is_some_and(|t| t.route_id == route_id)
+                            && tile_index(tile).is_some_and(|i| tiles[i].ground != Ground::Bridge)
+                        {
+                            crosswalks.push(Crosswalk {
+                                tile,
+                                center,
+                                facing: direction,
+                            });
+                        }
+                    }
                 }
                 lateral_offset += 1.8;
             }
@@ -360,12 +398,18 @@ pub(crate) fn populate(
                     let away = [q[0] - x as f32, q[1] - y as f32];
                     if away[0].hypot(away[1]) > 3.0 && away[0].hypot(away[1]) < 9.0 {
                         let radial = away[0].hypot(away[1]);
-                        approaches.push(((radial - 6.0).abs(), unit(away)));
+                        let mut tangent = unit([s.b[0] - s.a[0], s.b[1] - s.a[1]]);
+                        if tangent[0] * away[0] + tangent[1] * away[1] < 0.0 {
+                            tangent = [-tangent[0], -tangent[1]];
+                        }
+                        approaches.push(((radial - 6.0).abs(), tangent, q));
                     }
                 }
             }
         }
-        if let Some((_score, away)) = approaches.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)) {
+        if let Some((_score, away, center)) =
+            approaches.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
+        {
             let incoming = [-away[0], -away[1]];
             let next_dir = unit([(next.x - junction.x) as f32, (next.y - junction.y) as f32]);
             let cross = incoming[0] * next_dir[1] - incoming[1] * next_dir[0];
@@ -389,10 +433,8 @@ pub(crate) fn populate(
                 -1.0
             };
             let p = Position::new(
-                (junction.x as f32 + away[0] * 5.0 + side[0] * lateral_offset * sign_side).round()
-                    as i32,
-                (junction.y as f32 + away[1] * 5.0 + side[1] * lateral_offset * sign_side).round()
-                    as i32,
+                (center[0] + side[0] * lateral_offset * sign_side).round() as i32,
+                (center[1] + side[1] * lateral_offset * sign_side).round() as i32,
             );
             if occupied(p)
                 || layout.tiles.contains_key(&(p.x, p.y))
@@ -408,7 +450,7 @@ pub(crate) fn populate(
             pending_signs.push(RoadSign {
                 id,
                 tile: p,
-                facing: unit([-side[0] * sign_side, -side[1] * sign_side]),
+                facing: away,
                 destination,
                 arrow,
             });
@@ -466,7 +508,7 @@ mod tests {
             crosswalk_count > 0,
             "usable urban junctions should have crosswalks"
         );
-        assert!(crosswalk_count <= junction_centers(roads_a).len() * 32);
+        assert!(crosswalk_count <= junction_centers(roads_a).len() * 1000);
         assert_eq!(sidewalks_a, sidewalks_b);
         assert_eq!(lamps_a, lamps_b);
         assert_eq!(signs_a, signs_b);
@@ -483,6 +525,41 @@ mod tests {
                 t.ground,
                 Ground::River | Ground::Lake | Ground::Mountain
             )));
+        }
+    }
+
+    #[test]
+    fn county_paved_roads_have_profile_owners() {
+        for seed in [0, 1, 2, 7, 42] {
+            let world = World::new(seed);
+            let roads = world.road_layout().expect("county road layout");
+            let mut unowned = Vec::new();
+            for y in 0..crate::WORLD_SIZE {
+                for x in 0..crate::WORLD_SIZE {
+                    let p = Position::new(x, y);
+                    if world
+                        .tile_at(p)
+                        .is_some_and(|tile| tile.ground == Ground::Road)
+                    {
+                        let Some(owner) = roads.tile(p) else {
+                            unowned.push(p);
+                            continue;
+                        };
+                        let profile = roads
+                            .route(owner.route_id)
+                            .expect("every paved road owner has a profile")
+                            .profile;
+                        assert!(
+                            profile.lanes_forward > 0 && profile.lanes_reverse > 0,
+                            "seed {seed} paved road at {p:?} has no opposing lanes"
+                        );
+                    }
+                }
+            }
+            assert!(
+                unowned.is_empty(),
+                "seed {seed}: unprofiled roads {unowned:?}"
+            );
         }
     }
 }

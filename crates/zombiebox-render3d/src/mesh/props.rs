@@ -461,18 +461,18 @@ pub fn build_chunk_props_mesh(chunk: &ChunkSnapshot) -> MeshBuffer {
                 RoadArrow::Straight => '↑',
                 RoadArrow::Right => '→',
             };
-            let panel = super::signage::build_sign(&format!("{destination} {arrow}"), 2.4);
+            let panel = super::signage::build_road_sign(&format!("{destination} {arrow}"), 1.45);
             let rotation = Quat::from_rotation_y(sign.facing[0].atan2(sign.facing[1]));
             let position = Vec3::new(sign.tile.x as f32, height, sign.tile.y as f32);
             let mut post = MeshBuilder::new();
-            cylinder(&mut post, Vec3::ZERO, 0.055, 1.8, METAL);
+            cylinder(&mut post, Vec3::ZERO, 0.035, 1.30, METAL);
             out.append_transformed(&post.build(), Mat4::from_translation(position));
             out.append_transformed(
                 &panel,
                 Mat4::from_scale_rotation_translation(
-                    Vec3::splat(2.0),
+                    Vec3::ONE,
                     rotation,
-                    position + Vec3::Y * 1.45,
+                    position + Vec3::Y * 1.30,
                 ),
             );
         }

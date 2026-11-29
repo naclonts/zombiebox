@@ -2006,10 +2006,20 @@ mod tests {
                     (sp_bridge.px.x as u32).min(639),
                     (sp_bridge.px.y as u32).min(359),
                 );
-                if world.road_layout().and_then(|r| r.tile(bridge_pos)).is_some() {
-                    assert!(bpx[0] < 150 && bpx[1] < 150 && bpx[2] < 150, "classified bridge should have a dark asphalt deck, got {bpx:?}");
+                if world
+                    .road_layout()
+                    .and_then(|r| r.tile(bridge_pos))
+                    .is_some()
+                {
+                    assert!(
+                        bpx[0] < 150 && bpx[1] < 150 && bpx[2] < 150,
+                        "classified bridge should have a dark asphalt deck, got {bpx:?}"
+                    );
                 } else {
-                    assert!(bpx[0] > bpx[2], "unclassified bridge should retain warm timber, got {bpx:?}");
+                    assert!(
+                        bpx[0] > bpx[2],
+                        "unclassified bridge should retain warm timber, got {bpx:?}"
+                    );
                 }
 
                 // Find adjacent open river water tile

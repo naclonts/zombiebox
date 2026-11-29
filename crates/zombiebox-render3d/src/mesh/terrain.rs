@@ -525,29 +525,29 @@ fn emit_classified_road(
     };
     let tx = chunk.coord.cx * CHUNK_SIZE + lx as i32;
     let ty = chunk.coord.cy * CHUNK_SIZE + ly as i32;
-    if let Some(crosswalk) = road
+    for crosswalk in road
         .chunk
         .crosswalks
         .iter()
-        .find(|c| c.tile.x == tx && c.tile.y == ty)
+        .filter(|c| c.tile.x == tx && c.tile.y == ty)
     {
         let f = crosswalk.facing;
         let length = f[0].hypot(f[1]);
         if length > 0.001 {
             let n = [f[0] / length, f[1] / length];
             let t = [-n[1], n[0]];
-            for offset in [-0.36, 0.0, 0.36] {
+            for offset in [0.0] {
                 let point = |along: f32, across: f32| {
                     [
-                        tx as f32 + n[0] * along + t[0] * across,
-                        ty as f32 + n[1] * along + t[1] * across,
+                        crosswalk.center[0] + n[0] * along + t[0] * across,
+                        crosswalk.center[1] + n[1] * along + t[1] * across,
                     ]
                 };
                 let mut poly = vec![
-                    point(offset - 0.09, -1.0),
-                    point(offset + 0.09, -1.0),
-                    point(offset + 0.09, 1.0),
-                    point(offset - 0.09, 1.0),
+                    point(offset - 1.5, -0.26),
+                    point(offset + 1.5, -0.26),
+                    point(offset + 1.5, 0.26),
+                    point(offset - 1.5, 0.26),
                 ];
                 for (axis, bound) in [
                     ([1.0, 0.0], tx as f32 + 0.5),
@@ -726,45 +726,64 @@ fn emit_classified_road(
                     ] {
                         clipped = clip_road_polygon(clipped, axis, bound);
                     }
-                    for (axis, bound) in [
-                        ([1.0, -1.0], (tx - ty) as f32),
-                        ([-1.0, 1.0], (ty - tx) as f32),
-                    ] {
-                        let part = clip_road_polygon(clipped.clone(), axis, bound);
-                        if part.len() < 3 {
-                            continue;
-                        }
-                        let vertex = |p: [f32; 2]| {
-                            let (z, _, _) = sample_quad_00_11(
-                                quad[0],
-                                quad[1],
-                                quad[2],
-                                quad[3],
-                                p[0] - tx as f32 + 0.5,
-                                p[1] - ty as f32 + 0.5,
-                            );
-                            Vec3::new(p[0], z + ROAD_MARKING_Y_BIAS, p[1])
-                        };
-                        for i in 1..part.len() - 1 {
-                            let a = vertex(part[0]);
-                            let mut c = vertex(part[i]);
-                            let mut d = vertex(part[i + 1]);
-                            let cross = (c - a).cross(d - a);
-                            if cross.length_squared() < 1e-10 {
+                    // Stop paint at crossings on this route. The tile-sized
+                    // margin provides a short setback around each stripe.
+                    if flags != MaterialFlags::SHOULDER
+                        && road.chunk.crosswalks.iter().any(|crossing| {
+                            crossing.tile.x == tx
+                                && crossing.tile.y == ty
+                                && (crossing.facing[0] * dx + crossing.facing[1] * dy).abs() / len
+                                    > 0.85
+                                && ((tx as f32 - crossing.center[0]) * crossing.facing[0]
+                                    + (ty as f32 - crossing.center[1]) * crossing.facing[1])
+                                    .abs()
+                                    <= 2.0
+                        })
+                    {
+                        continue;
+                    }
+                    let pieces = [clipped];
+                    for clipped in pieces {
+                        for (axis, bound) in [
+                            ([1.0, -1.0], (tx - ty) as f32),
+                            ([-1.0, 1.0], (ty - tx) as f32),
+                        ] {
+                            let part = clip_road_polygon(clipped.clone(), axis, bound);
+                            if part.len() < 3 {
                                 continue;
                             }
-                            if cross.y < 0.0 {
-                                std::mem::swap(&mut c, &mut d);
+                            let vertex = |p: [f32; 2]| {
+                                let (z, _, _) = sample_quad_00_11(
+                                    quad[0],
+                                    quad[1],
+                                    quad[2],
+                                    quad[3],
+                                    p[0] - tx as f32 + 0.5,
+                                    p[1] - ty as f32 + 0.5,
+                                );
+                                Vec3::new(p[0], z + ROAD_MARKING_Y_BIAS, p[1])
+                            };
+                            for i in 1..part.len() - 1 {
+                                let a = vertex(part[0]);
+                                let mut c = vertex(part[i]);
+                                let mut d = vertex(part[i + 1]);
+                                let cross = (c - a).cross(d - a);
+                                if cross.length_squared() < 1e-10 {
+                                    continue;
+                                }
+                                if cross.y < 0.0 {
+                                    std::mem::swap(&mut c, &mut d);
+                                }
+                                b.push_triangle(
+                                    a,
+                                    c,
+                                    d,
+                                    color,
+                                    VertexMeta::DEFAULT
+                                        .with_tag(GeometryTag::Road)
+                                        .with_flags(flags),
+                                );
                             }
-                            b.push_triangle(
-                                a,
-                                c,
-                                d,
-                                color,
-                                VertexMeta::DEFAULT
-                                    .with_tag(GeometryTag::Road)
-                                    .with_flags(flags),
-                            );
                         }
                     }
                 }
@@ -1150,8 +1169,15 @@ fn emit_bridge_tile(
     bq: [f32; 4],
 ) {
     let meta = VertexMeta::DEFAULT.with_tag(GeometryTag::Bridge);
-    let paved = chunk.road.as_ref().is_some_and(|r| r.tiles[ly * CHUNK_SIZE as usize + lx].is_some());
-    let deck_meta = meta.with_flags(if paved { MaterialFlags::ASPHALT } else { MaterialFlags::NONE });
+    let paved = chunk
+        .road
+        .as_ref()
+        .is_some_and(|r| r.tiles[ly * CHUNK_SIZE as usize + lx].is_some());
+    let deck_meta = meta.with_flags(if paved {
+        MaterialFlags::ASPHALT
+    } else {
+        MaterialFlags::NONE
+    });
     let [z00, z10, z01, z11] = bq;
     let (x0, y0) = grid_vertex_xz(chunk.coord, lx, ly, 0, 0);
     let (x1, y1) = grid_vertex_xz(chunk.coord, lx, ly, 1, 1);
@@ -1162,7 +1188,11 @@ fn emit_bridge_tile(
     let p01 = sim_xyz_to_render(x0, y1, z01);
 
     let v = (hash2(tx, ty) % 6) as u8;
-    let deck_color = if paved { rgba8(82 + v, 85 + v, 84 + v, 255) } else { rgba8(132 + v, 106 + v, 74 + v, 255) };
+    let deck_color = if paved {
+        rgba8(82 + v, 85 + v, 84 + v, 255)
+    } else {
+        rgba8(132 + v, 106 + v, 74 + v, 255)
+    };
 
     let (_, sim_n_ul, _) = sample_quad_00_11(z00, z10, z01, z11, 0.25, 0.75);
     let (_, sim_n_lr, _) = sample_quad_00_11(z00, z10, z01, z11, 0.75, 0.25);
@@ -1170,7 +1200,13 @@ fn emit_bridge_tile(
     let n_lr = sim_to_render_normal(sim_n_lr);
 
     // Top deck: 00 -> 11 diagonal split
-    let push_tri = |b: &mut MeshBuilder, a: Vec3, c: Vec3, d: Vec3, n: Vec3, col: [f32; 4], meta: VertexMeta| {
+    let push_tri = |b: &mut MeshBuilder,
+                    a: Vec3,
+                    c: Vec3,
+                    d: Vec3,
+                    n: Vec3,
+                    col: [f32; 4],
+                    meta: VertexMeta| {
         let i0 = b.push_vertex(WorldVertex::with_meta(a, n, col, meta));
         let i1 = b.push_vertex(WorldVertex::with_meta(c, n, col, meta));
         let i2 = b.push_vertex(WorldVertex::with_meta(d, n, col, meta));
@@ -1196,7 +1232,11 @@ fn emit_bridge_tile(
     let s_span = is_road_conn(chunk.local_tile(lxi, lyi + 1));
     let span_y = n_span || s_span;
     let plank_color = rgba8(78, 60, 42, 255);
-    for c in if paved { &[][..] } else { &[0.16_f32, 0.50, 0.84][..] } {
+    for c in if paved {
+        &[][..]
+    } else {
+        &[0.16_f32, 0.50, 0.84][..]
+    } {
         let c = *c;
         if span_y {
             emit_sloped_subquad(

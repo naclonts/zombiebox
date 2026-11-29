@@ -62,6 +62,9 @@ pub struct TownPlan {
     pub fallback_reason: Option<&'static str>,
     pub junctions: Vec<RoadJunction>,
     pub roads: Vec<Road>,
+    /// Regional links already stamped by geography. Keep their centerline for
+    /// paint ownership without changing the town planner's road raster.
+    pub paint_only_roads: Vec<Road>,
     pub frontages: Vec<FrontageSlot>,
     pub core_anchor: Position,
     pub collector_junction: Position,
@@ -260,6 +263,7 @@ impl TownPlan {
                         },
                     ],
                     roads,
+                    paint_only_roads: Vec::new(),
                     frontages: Vec::new(),
                     core_anchor: junction,
                     collector_junction: junction,

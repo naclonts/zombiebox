@@ -72,6 +72,35 @@ impl Plan {
         });
     }
 
+    fn road_centerline(&self, a: (i32, i32), b: (i32, i32)) -> Vec<Position> {
+        let (mut x, mut y) = a;
+        let dx = (b.0 - x).abs();
+        let dy = (b.1 - y).abs();
+        let sx = if x < b.0 { 1 } else { -1 };
+        let sy = if y < b.1 { 1 } else { -1 };
+        let mut err = dx - dy;
+        let mut out = Vec::new();
+        loop {
+            let point = self.point(x, y);
+            if out.last() != Some(&point) {
+                out.push(point);
+            }
+            if (x, y) == b {
+                break;
+            }
+            let e = 2 * err;
+            if e > -dy {
+                err -= dy;
+                x += sx;
+            }
+            if e < dx {
+                err += dx;
+                y += sy;
+            }
+        }
+        out
+    }
+
     fn paint_corridor(&self, a: (i32, i32), b: (i32, i32), mut paint: impl FnMut(i32, i32)) {
         let (mut x, mut y) = a;
         let dx = (b.0 - x).abs();
@@ -809,6 +838,18 @@ pub(super) fn generate_ribbon(
     let base_x = 90 + (noise(seed, 22, 0, 0) % 3) as i32;
     let base_y = 330 + (noise(seed, 23, 0, 0) % 22) as i32;
     let arterial_y = town_y0 + 75;
+    let regional_centerline =
+        plan.road_centerline((town_x0 + 5, arterial_y), (base_x + 10, base_y));
+    town_plan.paint_only_roads.push(super::town_planner::Road {
+        class: RoadClass::Collector,
+        turnaround: None,
+        bridge: None,
+        continuous_centerline: regional_centerline
+            .iter()
+            .map(|p| [p.x as f32, p.y as f32])
+            .collect(),
+        centerline: regional_centerline,
+    });
     plan.extension_line(
         tiles,
         (town_x0 + 5, arterial_y),
@@ -1188,6 +1229,9 @@ pub(super) fn generate_ribbon(
             western.push(p);
         }
     }
+    // Preserve the established raster path when its portal orientation fits;
+    // the exact paint-only route above covers seeds where this legacy attempt
+    // cannot attach to the first arterial endpoint.
     town_plan.add_surveyed_route(RoadClass::Collector, 0, 0, western, None, false);
 
     let arterial_line = town_plan.roads[0].centerline.clone();

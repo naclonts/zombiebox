@@ -92,14 +92,14 @@ const PANEL: [f32; 4] = [0.11, 0.17, 0.20, 1.0];
 const INK: [f32; 4] = [0.86, 0.84, 0.63, 1.0];
 const FACE: f32 = 0.016;
 
-fn panel(width: f32, height: f32) -> MeshBuilder {
+fn panel_color(width: f32, height: f32, color: [f32; 4]) -> MeshBuilder {
     let mut mesh = MeshBuilder::new();
     emit_box_min_max(
         &mut mesh,
         Vec3::new(-width * 0.5, 0.0, -FACE),
         Vec3::new(width * 0.5, height, FACE),
         FaceMask::ALL,
-        PANEL,
+        color,
         VertexMeta::DEFAULT,
     );
     mesh
@@ -147,11 +147,20 @@ fn relief(mesh: &mut MeshBuilder, mut rows: [u8; 8], width: usize, origin: [f32;
 }
 
 pub fn build_sign(text: &str, max_width: f32) -> MeshBuffer {
+    build_sign_color(text, max_width, PANEL)
+}
+
+/// Compact green guide sign using the same glyphs as other readable signs.
+pub fn build_road_sign(text: &str, max_width: f32) -> MeshBuffer {
+    build_sign_color(text, max_width, [0.035, 0.28, 0.13, 1.0])
+}
+
+fn build_sign_color(text: &str, max_width: f32, color: [f32; 4]) -> MeshBuffer {
     let text: Vec<_> = text.chars().take(32).collect();
     let columns = text.len().max(1) * 6 + 1;
     let cell = (max_width / columns as f32).min(0.04);
     let width = columns as f32 * cell;
-    let mut mesh = panel(width, 9.0 * cell);
+    let mut mesh = panel_color(width, 9.0 * cell, color);
     for (i, ch) in text.into_iter().enumerate() {
         let mut rows = [0; 8];
         rows[..7].copy_from_slice(&glyph(ch));
@@ -167,7 +176,7 @@ pub fn build_sign(text: &str, max_width: f32) -> MeshBuffer {
 }
 
 pub fn build_pictogram(icon: Pictogram) -> MeshBuffer {
-    let mut mesh = panel(0.4, 0.4);
+    let mut mesh = panel_color(0.4, 0.4, PANEL);
     relief(&mut mesh, icon.pixels(), 8, [-0.16, 0.36], 0.04);
     mesh.build()
 }

@@ -106,7 +106,7 @@ fn hash_roads(h: &mut Fnv1a64, roads: &Option<RoadSnapshot>) {
     for p in &c.crosswalks {
         h.write_i32(p.tile.x);
         h.write_i32(p.tile.y);
-        for v in p.facing {
+        for v in p.facing.into_iter().chain(p.center) {
             h.write_f32(v);
         }
     }

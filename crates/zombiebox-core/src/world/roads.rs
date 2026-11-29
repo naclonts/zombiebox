@@ -10,6 +10,7 @@ pub use roadside::{RoadArrow, RoadDestination, RoadLamp, RoadSign, SidewalkTile}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crosswalk {
     pub tile: Position,
+    pub center: [f32; 2],
     pub facing: [f32; 2],
 }
 
@@ -231,6 +232,69 @@ impl RoadLayout {
                             route_id: junction.road as u64,
                             bridge: tiles[index].ground == Ground::Bridge,
                             junction: p.distance(start) <= 6,
+                            turnaround: false,
+                        });
+                    }
+                }
+            }
+        }
+        // Geography-stamped regional connectors publish paint geometry while
+        // keeping their already-resolved terrain and town raster untouched.
+        for (paint_index, road) in town.paint_only_roads.iter().enumerate() {
+            let route_id = town.roads.len() as u64 + paint_index as u64;
+            out.routes.push(RoadRoute {
+                id: route_id,
+                profile: RoadProfile {
+                    lanes_forward: 1,
+                    lanes_reverse: 1,
+                    lane_width: 2.0,
+                    shoulder_width: 0.0,
+                },
+            });
+            let mut distance = 0.0;
+            for pair in road.continuous_centerline.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                if length < 0.0001 {
+                    continue;
+                }
+                let segment = RoadSegment {
+                    route_id,
+                    a,
+                    b,
+                    start_distance: distance,
+                    end_distance: distance + length,
+                };
+                distance += length;
+                let minx = ((a[0].min(b[0]) - 3.0).floor() as i32).div_euclid(CHUNK_SIZE);
+                let maxx = ((a[0].max(b[0]) + 3.0).ceil() as i32).div_euclid(CHUNK_SIZE);
+                let miny = ((a[1].min(b[1]) - 3.0).floor() as i32).div_euclid(CHUNK_SIZE);
+                let maxy = ((a[1].max(b[1]) + 3.0).ceil() as i32).div_euclid(CHUNK_SIZE);
+                for cy in miny..=maxy {
+                    for cx in minx..=maxx {
+                        out.chunks
+                            .entry((cx, cy))
+                            .or_default()
+                            .segments
+                            .push(segment);
+                    }
+                }
+            }
+            for center in &road.centerline {
+                for y in center.y - 2..=center.y + 2 {
+                    for x in center.x - 2..=center.x + 2 {
+                        let p = Position::new(x, y);
+                        let Some(index) = p.index() else { continue };
+                        if tiles[index].ground != Ground::Road
+                            && tiles[index].ground != Ground::Bridge
+                        {
+                            continue;
+                        }
+                        out.tiles.entry((x, y)).or_insert(RoadTile {
+                            route_id,
+                            bridge: tiles[index].ground == Ground::Bridge,
+                            junction: false,
                             turnaround: false,
                         });
                     }
