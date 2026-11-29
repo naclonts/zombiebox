@@ -526,7 +526,9 @@ fn footprint_heat(elements: &ElementField, center: Vec2, radius: f32, floor: Flo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionInput, CellAttachment, PropFacing, PropId, PropSpan, Weapon, weapon_spec};
+    use crate::{
+        ActionInput, CHUNK_SIZE, CellAttachment, PropFacing, PropId, PropSpan, Weapon, weapon_spec,
+    };
 
     fn fixture(game: &mut ActionGame, uid: u64, tile: Tile3D, id: PropId, span: PropSpan) {
         assert!(game.add_prop_fixture(PropAnchor {
@@ -604,7 +606,7 @@ mod tests {
         let mut a = ActionGame::county(42);
         let mut b = ActionGame::county(42);
         let spawn = Tile3D::from_vec2(a.player.position, 0);
-        let seam_x = (spawn.x.div_euclid(16) + 1) * 16;
+        let seam_x = (spawn.x.div_euclid(CHUNK_SIZE) + 1) * CHUNK_SIZE;
         let (left, right) = (-12..=12)
             .find_map(|dy| {
                 let left = Tile3D::new(seam_x - 1, spawn.y + dy, 0);

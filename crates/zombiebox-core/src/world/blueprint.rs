@@ -12,7 +12,7 @@ use crate::action::{
     BuildingStyle, CellAttachment, DoorAxis, Material, PropAnchor, PropFacing, PropId, PropSpan,
     ReadableId, Surface, Tile3D, TileKind, Vec3, mix64,
 };
-use crate::{Floor, Position};
+use crate::{CHUNK_SIZE, Floor, Position};
 
 use super::RoomKind;
 
@@ -1246,9 +1246,10 @@ pub fn place_blueprint_in_lot(
             );
             let crosses = structure.props_world().iter().any(|prop| {
                 prop.span.covered_tiles(prop.tile).any(|tile| {
-                    prop.span
-                        .covered_tiles(prop.tile)
-                        .any(|other| other.x >> 4 != tile.x >> 4 || other.y >> 4 != tile.y >> 4)
+                    prop.span.covered_tiles(prop.tile).any(|other| {
+                        other.x.div_euclid(CHUNK_SIZE) != tile.x.div_euclid(CHUNK_SIZE)
+                            || other.y.div_euclid(CHUNK_SIZE) != tile.y.div_euclid(CHUNK_SIZE)
+                    })
                 })
             });
             candidates.push((crosses, structure));
@@ -1549,9 +1550,10 @@ mod tests {
         let prop = structure.props_world()[0];
         let cells = prop.span.covered_tiles(prop.tile).collect::<Vec<_>>();
         assert!(cells.iter().any(|a| {
-            cells
-                .iter()
-                .any(|b| a.x >> 4 != b.x >> 4 || a.y >> 4 != b.y >> 4)
+            cells.iter().any(|b| {
+                a.x.div_euclid(CHUNK_SIZE) != b.x.div_euclid(CHUNK_SIZE)
+                    || a.y.div_euclid(CHUNK_SIZE) != b.y.div_euclid(CHUNK_SIZE)
+            })
         }));
     }
 }

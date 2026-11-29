@@ -1,7 +1,7 @@
 //! The county fixes all frontages and template choices before a chunk is
 //! visited. Neighbors sharing a building resolve the same immutable parcel.
 use super::{
-    District, Lot, ParcelPlan, Position, Sites, Tile, WORLD_SIZE,
+    CHUNK_SIZE, District, Lot, ParcelPlan, Position, Sites, Tile, WORLD_SIZE,
     archetypes::{self, CountyFixture, ParcelContext, plan_fixture},
     blueprint::{BlueprintKind, CompoundPlanner, Frontage, GridRect, ZoneKind},
     dressing, sites,
@@ -329,9 +329,10 @@ impl Parcels {
                 structure.props_world().iter().any(|prop| {
                     let tiles: Vec<_> = prop.span.covered_tiles(prop.tile).collect();
                     tiles.iter().any(|a| {
-                        tiles
-                            .iter()
-                            .any(|b| a.x >> 4 != b.x >> 4 || a.y >> 4 != b.y >> 4)
+                        tiles.iter().any(|b| {
+                            a.x.div_euclid(CHUNK_SIZE) != b.x.div_euclid(CHUNK_SIZE)
+                                || a.y.div_euclid(CHUNK_SIZE) != b.y.div_euclid(CHUNK_SIZE)
+                        })
                     })
                 })
             });

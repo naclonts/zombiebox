@@ -1,6 +1,6 @@
 use zombiebox_core::{
-    ActionGame, ActionInput, CountyFixture, DamageKind, InteractPrompt, Position, PropAnchor,
-    PropFacing, PropId, PropState, ReadableId, Tile3D, TileKind, Vec2, World,
+    ActionGame, ActionInput, CHUNK_SIZE, CountyFixture, DamageKind, InteractPrompt, Position,
+    PropAnchor, PropFacing, PropId, PropState, ReadableId, Tile3D, TileKind, Vec2, World,
 };
 use zombiebox_render3d::mesh::props::build_chunk_props_mesh;
 use zombiebox_render3d::{CacheSyncMode, ChunkCoord, SceneConfig, SceneManager};
@@ -191,7 +191,7 @@ fn event_driven_static_props_dirty_only_their_owner_chunk() {
         .flat_map(|y| (start.x - 24..=start.x + 24).map(move |x| (x, y)))
         .find(|&x_y| {
             let (x, y) = x_y;
-            x.rem_euclid(16) == 15
+            x.rem_euclid(CHUNK_SIZE) == CHUNK_SIZE - 1
                 && [Tile3D::new(x, y, 0), Tile3D::new(x + 1, y, 0)]
                     .into_iter()
                     .all(|tile| {
@@ -275,7 +275,7 @@ fn furnished_chunk(prop_count: usize) -> (ActionGame, Position) {
         for x in start.x - 48..=start.x + 48 {
             let at = Tile3D::new(x, y, 0);
             if ChunkCoord::from_pos(at.pos()) != ChunkCoord::from_pos(start.pos())
-                || x.rem_euclid(16) > 13
+                || x.rem_euclid(CHUNK_SIZE) > CHUNK_SIZE - 3
                 || ![at, Tile3D::new(x + 1, y, 0)].into_iter().all(|tile| {
                     game.tile_render_info(tile.pos(), 0)
                         .is_some_and(|info| info.kind == TileKind::Empty && !info.indoor)

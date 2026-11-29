@@ -115,7 +115,7 @@ fn hash_roads(h: &mut Fnv1a64, roads: &Option<RoadSnapshot>) {
 pub const CHUNK_HALO_SIDE: usize = CHUNK_SIZE as usize + 2; // 18
 pub const CHUNK_HALO_LEN: usize = CHUNK_HALO_SIDE * CHUNK_HALO_SIDE; // 324
 pub const MAX_SNAPSHOT_FLOORS: usize = zombiebox_core::MAX_COUNTY_FLOORS;
-pub const DEFAULT_VISIBILITY_HALF_EXTENT: i32 = 24; // 48x48 grid matching LightGrid
+pub const DEFAULT_VISIBILITY_HALF_EXTENT: i32 = 48; // 96x96 grid; covers the doubled tile-reveal range
 
 /// Per-(tile, floor) static + dynamic metadata sampled from `ActionGame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,7 +314,7 @@ pub struct BuildingSnapshot {
     pub has_pitched_roof: bool,
 }
 
-/// Self-contained static snapshot of a single `16 × 16` chunk + 1-tile perimeter halo.
+/// Self-contained static snapshot of a single `CHUNK_SIZE × CHUNK_SIZE` chunk + 1-tile perimeter halo.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkSnapshot {
     pub coord: ChunkCoord,
@@ -322,7 +322,7 @@ pub struct ChunkSnapshot {
     pub static_fingerprint: u64,
     pub max_floors: u8,
     pub terrain: ChunkTerrainSnapshot,
-    /// Row-major `18 × 18` tile columns covering `lx in -1..=16, ly in -1..=16`.
+    /// Row-major halo tile columns covering `lx in -1..=CHUNK_SIZE, ly in -1..=CHUNK_SIZE`.
     pub tiles: Box<[TileSnapshot; CHUNK_HALO_LEN]>,
     /// Buildings whose horizontal footprint intersects this chunk's `18 × 18` halo, sorted by `info.id`.
     pub buildings: Vec<BuildingSnapshot>,
@@ -330,14 +330,14 @@ pub struct ChunkSnapshot {
     /// stay dynamic and are intentionally excluded from static fingerprints.
     pub static_props: Vec<PropView>,
     pub road: Option<RoadSnapshot>,
-    /// `true` if any core `16 × 16` tile has `floor_count > 0` or `terrain.has_terrain`.
+    /// `true` if any core tile has `floor_count > 0` or `terrain.has_terrain`.
     pub has_renderable_content: bool,
     pub min_sim_z: f32,
     pub max_sim_z: f32,
 }
 
 impl ChunkSnapshot {
-    /// Access tile at chunk-local `(lx, ly)` where `0..=15` is interior and `-1` / `16` is the 1-tile halo.
+    /// Access tile at chunk-local `(lx, ly)` where `0..CHUNK_SIZE - 1` is interior and `-1` / `CHUNK_SIZE` is the 1-tile halo.
     #[must_use]
     pub fn local_tile(&self, lx: i32, ly: i32) -> Option<&TileSnapshot> {
         if !(-1..=CHUNK_SIZE).contains(&lx) || !(-1..=CHUNK_SIZE).contains(&ly) {
@@ -347,7 +347,7 @@ impl ChunkSnapshot {
         Some(&self.tiles[idx])
     }
 
-    /// Access tile by world `Position` if within this chunk's `18 × 18` footprint.
+    /// Access tile by world `Position` if within this chunk's halo footprint.
     #[must_use]
     pub fn world_tile(&self, pos: Position) -> Option<&TileSnapshot> {
         let min = self.coord.min_tile();

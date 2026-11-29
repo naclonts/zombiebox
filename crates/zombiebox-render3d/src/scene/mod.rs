@@ -741,9 +741,13 @@ mod tests {
         let mut edge_target: Option<Tile3D> = None;
         for &chunk in &c_frame0.active_chunks {
             let min = chunk.min_tile();
-            for ly in 0..16 {
-                for lx in 0..16 {
-                    if lx != 0 && lx != 15 && ly != 0 && ly != 15 {
+            for ly in 0..zombiebox_core::CHUNK_SIZE {
+                for lx in 0..zombiebox_core::CHUNK_SIZE {
+                    if lx != 0
+                        && lx != zombiebox_core::CHUNK_SIZE - 1
+                        && ly != 0
+                        && ly != zombiebox_core::CHUNK_SIZE - 1
+                    {
                         continue;
                     }
                     let p = Position::new(min.x + lx, min.y + ly);

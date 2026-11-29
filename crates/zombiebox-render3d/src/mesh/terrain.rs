@@ -10,7 +10,7 @@ use crate::mesh::{GeometryTag, MaterialFlags, MeshBuffer, MeshBuilder, VertexMet
 use crate::scene::{ChunkSnapshot, ChunkTerrainSnapshot, TileSnapshot};
 
 /// Vertical (`+Y`) bias offsets in renderer world units, calibrated above `Depth32Float`
-/// precision (`~500x` ULP margin at `far = 350`) while remaining `< 0.5 px` in 2:1 isometric.
+/// precision (`~250x` ULP margin at `far = 700`) while remaining `< 0.5 px` in 2:1 isometric.
 pub const ROAD_MARKING_Y_BIAS: f32 = 0.008;
 pub const SIDEWALK_Y_BIAS: f32 = 0.012;
 pub const SIDEWALK_DETAIL_Y_BIAS: f32 = 0.018;
@@ -1407,8 +1407,8 @@ pub fn build_chunk_terrain_mesh_with_config(
     let mut builder = MeshBuilder::with_capacity(2048, 4096);
     let terrain = &chunk.terrain;
 
-    for ly in 0..16 {
-        for lx in 0..16 {
+    for ly in 0..CHUNK_SIZE as usize {
+        for lx in 0..CHUNK_SIZE as usize {
             let Some(tile) = chunk.local_tile(lx as i32, ly as i32) else {
                 continue;
             };
@@ -1923,7 +1923,11 @@ mod tests {
         for focus in regions {
             game.teleport(Tile3D::from_pos(focus, 0));
             let snap = mgr.prepare_at_focus(&game, focus, 0.016);
-            let fc = snap.focus_chunk;
+            // Keep both seam neighbours in-world; focus can sit in the last chunk.
+            let fc = ChunkCoord::new(
+                snap.focus_chunk.cx.min(zombiebox_core::CHUNKS_PER_SIDE - 2),
+                snap.focus_chunk.cy.min(zombiebox_core::CHUNKS_PER_SIDE - 2),
+            );
 
             let a = mgr.cache().get(fc).unwrap().snapshot.clone();
             let b_east = mgr

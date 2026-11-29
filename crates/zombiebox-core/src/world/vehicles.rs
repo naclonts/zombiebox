@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use super::{Feature, Ground, LandmarkKind, Position, World};
+use super::{CHUNK_SIZE, Feature, Ground, LandmarkKind, Position, World};
 use crate::spatial::Vec2;
 
 /// Stable motorcycle slots generated for one county run.
@@ -349,10 +349,22 @@ fn candidate_direction(
 
 fn local_blockers(world: &World, min: Position, max: Position) -> LocalBlockers {
     let mut blockers = LocalBlockers::default();
-    let cx0 = (min.x >> 4).clamp(0, super::CHUNKS_PER_SIDE - 1);
-    let cx1 = (max.x >> 4).clamp(0, super::CHUNKS_PER_SIDE - 1);
-    let cy0 = (min.y >> 4).clamp(0, super::CHUNKS_PER_SIDE - 1);
-    let cy1 = (max.y >> 4).clamp(0, super::CHUNKS_PER_SIDE - 1);
+    let cx0 = min
+        .x
+        .div_euclid(CHUNK_SIZE)
+        .clamp(0, super::CHUNKS_PER_SIDE - 1);
+    let cx1 = max
+        .x
+        .div_euclid(CHUNK_SIZE)
+        .clamp(0, super::CHUNKS_PER_SIDE - 1);
+    let cy0 = min
+        .y
+        .div_euclid(CHUNK_SIZE)
+        .clamp(0, super::CHUNKS_PER_SIDE - 1);
+    let cy1 = max
+        .y
+        .div_euclid(CHUNK_SIZE)
+        .clamp(0, super::CHUNKS_PER_SIDE - 1);
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
             let Some(sites) = world.chunk_sites(cx, cy) else {

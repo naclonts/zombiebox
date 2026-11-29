@@ -50,9 +50,11 @@ use super::types::{
     TileVisibility, Vec2, WallOrientation, Weapon, WingRect, mix64, pack_chunk_slot_id,
 };
 
-pub const ACTIVE_CHUNK_RADIUS: i32 = 3;
-pub const CHUNKS_PER_WINDOW: usize = (ACTIVE_CHUNK_RADIUS * 2 + 1) as usize; // 7
-pub const WINDOW_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_WINDOW as i32; // 112
+/// Simulation/streaming window around the player. Kept one chunk wider than
+/// the renderer's doubled active radius so chunk snapshots stay fully populated.
+pub const ACTIVE_CHUNK_RADIUS: i32 = 5;
+pub const CHUNKS_PER_WINDOW: usize = (ACTIVE_CHUNK_RADIUS * 2 + 1) as usize; // 11
+pub const WINDOW_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_WINDOW as i32; // 176
 const NUM_CHUNKS: usize = (CHUNKS_PER_SIDE * CHUNKS_PER_SIDE) as usize; // 1024
 const WINDOW_LAYER_CELLS: usize = (WINDOW_SIZE as usize) * (WINDOW_SIZE as usize);
 const PLAYER_COLLISION_RADIUS: f32 = 0.23;
@@ -360,10 +362,10 @@ impl CountyStage {
         if !Self::in_world(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
             return None;
         }
-        let cx = tile.x >> 4;
-        let cy = tile.y >> 4;
-        let lx = (tile.x & 15) as usize;
-        let ly = (tile.y & 15) as usize;
+        let cx = tile.x.div_euclid(CHUNK_SIZE);
+        let cy = tile.y.div_euclid(CHUNK_SIZE);
+        let lx = tile.x.rem_euclid(CHUNK_SIZE) as usize;
+        let ly = tile.y.rem_euclid(CHUNK_SIZE) as usize;
         let chunk = self.chunks[Self::chunk_idx(cx, cy)].as_ref()?;
         if (tile.floor as usize) < chunk.floors.len() {
             Some(&chunk.floors[tile.floor as usize][ly][lx])
@@ -377,10 +379,10 @@ impl CountyStage {
         if !Self::in_world(tile.pos()) || (tile.floor as usize) >= MAX_COUNTY_FLOORS {
             return None;
         }
-        let cx = tile.x >> 4;
-        let cy = tile.y >> 4;
-        let lx = (tile.x & 15) as usize;
-        let ly = (tile.y & 15) as usize;
+        let cx = tile.x.div_euclid(CHUNK_SIZE);
+        let cy = tile.y.div_euclid(CHUNK_SIZE);
+        let lx = tile.x.rem_euclid(CHUNK_SIZE) as usize;
+        let ly = tile.y.rem_euclid(CHUNK_SIZE) as usize;
         let chunk = self.chunks[Self::chunk_idx(cx, cy)].as_mut()?;
         chunk
             .floors
@@ -458,8 +460,8 @@ impl CountyStage {
                 continue;
             }
             let pos = Tile3D::from_vec2(m.pos, m.floor).pos();
-            let cx = pos.x.clamp(0, WORLD_SIZE - 1) >> 4;
-            let cy = pos.y.clamp(0, WORLD_SIZE - 1) >> 4;
+            let cx = pos.x.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE);
+            let cy = pos.y.clamp(0, WORLD_SIZE - 1).div_euclid(CHUNK_SIZE);
             if self.chunk_in_active_window(cx, cy) {
                 kept.push(m);
             } else {
@@ -1080,7 +1082,7 @@ impl CountyStage {
                     && c.pos.y >= starter_b.min.y
                     && c.pos.y <= starter_b.max.y
             })
-            .min_by_key(|(_, c)| (c.pos.floor, c.pos.y >> 4, c.id))
+            .min_by_key(|(_, c)| (c.pos.floor, c.pos.y.div_euclid(CHUNK_SIZE), c.id))
             .map(|(i, _)| i);
 
         if let Some(idx) = best_idx {
@@ -1204,8 +1206,8 @@ impl CountyStage {
         let clamped = Tile3D::new(tx, ty, tfloor);
 
         // Ensure target chunk and immediate neighbor chunks are materialized without disturbing active_monsters.
-        let tcx = tx >> 4;
-        let tcy = ty >> 4;
+        let tcx = tx.div_euclid(CHUNK_SIZE);
+        let tcy = ty.div_euclid(CHUNK_SIZE);
         for dy in -2..=2 {
             for dx in -2..=2 {
                 self.materialize_chunk(world, tcx + dx, tcy + dy);
@@ -2275,7 +2277,11 @@ impl CountyStage {
                 && (info.y..info.y + info.height).contains(&spec.pos.y)
         }));
         for spec in cells {
-            self.materialize_chunk(world, spec.pos.x >> 4, spec.pos.y >> 4);
+            self.materialize_chunk(
+                world,
+                spec.pos.x.div_euclid(CHUNK_SIZE),
+                spec.pos.y.div_euclid(CHUNK_SIZE),
+            );
         }
 
         let id = self.next_building_id();
@@ -2298,10 +2304,10 @@ impl CountyStage {
         self.all_buildings.push(info);
 
         for spec in cells {
-            let cx = spec.pos.x >> 4;
-            let cy = spec.pos.y >> 4;
-            let lx = (spec.pos.x & 15) as usize;
-            let ly = (spec.pos.y & 15) as usize;
+            let cx = spec.pos.x.div_euclid(CHUNK_SIZE);
+            let cy = spec.pos.y.div_euclid(CHUNK_SIZE);
+            let lx = spec.pos.x.rem_euclid(CHUNK_SIZE) as usize;
+            let ly = spec.pos.y.rem_euclid(CHUNK_SIZE) as usize;
             if let Some(chunk) = self.chunks[Self::chunk_idx(cx, cy)].as_mut() {
                 chunk.ensure_floors(usize::from(spec.floor) + 1);
                 let mut cell = Cell::air();
@@ -2375,7 +2381,7 @@ impl SpatialStageSource for CountyStage {
     }
 
     fn floors_at(&self, pos: Position) -> Floor {
-        self.chunk_allocated_floors(pos.x >> 4, pos.y >> 4)
+        self.chunk_allocated_floors(pos.x.div_euclid(CHUNK_SIZE), pos.y.div_euclid(CHUNK_SIZE))
             .unwrap_or(1) as Floor
     }
 
@@ -2667,8 +2673,8 @@ impl CombatWorld for CountyStage {
         }
 
         if old_kind == TileKind::Streetlight {
-            let cx = tile.x >> 4;
-            let cy = tile.y >> 4;
+            let cx = tile.x.div_euclid(CHUNK_SIZE);
+            let cy = tile.y.div_euclid(CHUNK_SIZE);
             if let Some(chunk) = &mut self.chunks[Self::chunk_idx(cx, cy)] {
                 for light in &mut chunk.lights {
                     if light.kind == LightKind::Streetlight
@@ -3056,8 +3062,12 @@ mod tests {
                             let axis = building
                                 .door_axis_at(pos, floor)
                                 .expect("generated door axis");
-                            for cy in ((y - 2) >> 4)..=((y + 2) >> 4) {
-                                for cx in ((x - 2) >> 4)..=((x + 2) >> 4) {
+                            for cy in
+                                ((y - 2).div_euclid(CHUNK_SIZE))..=((y + 2).div_euclid(CHUNK_SIZE))
+                            {
+                                for cx in ((x - 2).div_euclid(CHUNK_SIZE))
+                                    ..=((x + 2).div_euclid(CHUNK_SIZE))
+                                {
                                     if (0..CHUNKS_PER_SIDE).contains(&cx)
                                         && (0..CHUNKS_PER_SIDE).contains(&cy)
                                     {
@@ -3355,8 +3365,9 @@ mod tests {
     fn fixture_chunks(structure: &PlacedStructure) -> Vec<(i32, i32)> {
         let bounds = structure.bounds;
         let mut chunks = Vec::new();
-        for cy in (bounds.min.y >> 4)..=(bounds.max.y >> 4) {
-            for cx in (bounds.min.x >> 4)..=(bounds.max.x >> 4) {
+        for cy in (bounds.min.y.div_euclid(CHUNK_SIZE))..=(bounds.max.y.div_euclid(CHUNK_SIZE)) {
+            for cx in (bounds.min.x.div_euclid(CHUNK_SIZE))..=(bounds.max.x.div_euclid(CHUNK_SIZE))
+            {
                 if (0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy) {
                     chunks.push((cx, cy));
                 }
@@ -3609,9 +3620,10 @@ mod tests {
         assert_eq!(props.len(), 1);
         let prop_tiles: Vec<_> = props[0].span.covered_tiles(props[0].tile).collect();
         assert!(
-            prop_tiles.iter().any(|a| prop_tiles
-                .iter()
-                .any(|b| { a.x >> 4 != b.x >> 4 || a.y >> 4 != b.y >> 4 })),
+            prop_tiles.iter().any(|a| prop_tiles.iter().any(|b| {
+                a.x.div_euclid(CHUNK_SIZE) != b.x.div_euclid(CHUNK_SIZE)
+                    || a.y.div_euclid(CHUNK_SIZE) != b.y.div_euclid(CHUNK_SIZE)
+            })),
             "fixture prop must straddle a chunk seam"
         );
 
@@ -3654,8 +3666,12 @@ mod tests {
         let door_pos = structure.transform.local_to_world(door);
         let axis = structure.door_axis_at(door).expect("world door axis");
         let (mut stage, _, _) = CountyStage::new(&world, seed);
-        for cy in ((door_pos.y - 2) >> 4)..=((door_pos.y + 2) >> 4) {
-            for cx in ((door_pos.x - 2) >> 4)..=((door_pos.x + 2) >> 4) {
+        for cy in
+            ((door_pos.y - 2).div_euclid(CHUNK_SIZE))..=((door_pos.y + 2).div_euclid(CHUNK_SIZE))
+        {
+            for cx in ((door_pos.x - 2).div_euclid(CHUNK_SIZE))
+                ..=((door_pos.x + 2).div_euclid(CHUNK_SIZE))
+            {
                 if (0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy) {
                     stage.materialize_chunk(&world, cx, cy);
                 }
@@ -3884,9 +3900,10 @@ mod tests {
                 let crossing_prop = structure.props_world().into_iter().find(|prop| {
                     let tiles: Vec<_> = prop.span.covered_tiles(prop.tile).collect();
                     tiles.iter().any(|a| {
-                        tiles
-                            .iter()
-                            .any(|b| a.x >> 4 != b.x >> 4 || a.y >> 4 != b.y >> 4)
+                        tiles.iter().any(|b| {
+                            a.x.div_euclid(CHUNK_SIZE) != b.x.div_euclid(CHUNK_SIZE)
+                                || a.y.div_euclid(CHUNK_SIZE) != b.y.div_euclid(CHUNK_SIZE)
+                        })
                     })
                 });
                 if let Some(prop) = crossing_prop {
@@ -4442,7 +4459,20 @@ mod tests {
         let site = plan.structures[1].bounds.min;
         let structure_uids =
             [plan.structures[0].id, plan.structures[1].id].map(|id| BuildingUid(id.0));
-        let away = world.wake_position();
+        // Pick a corner far enough to leave the expanded streaming window.
+        let away = Position::new(
+            if site.x < WORLD_SIZE / 2 {
+                WORLD_SIZE - 2
+            } else {
+                1
+            },
+            if site.y < WORLD_SIZE / 2 {
+                WORLD_SIZE - 2
+            } else {
+                1
+            },
+        );
+        assert!(away.distance(site) > (ACTIVE_CHUNK_RADIUS * CHUNK_SIZE) as u32);
         let mut game = crate::action::ActionGame::county_with_world(world);
         assert!(game.teleport(Tile3D::from_pos(site, 0)).is_some());
         let ids = |game: &crate::action::ActionGame| {

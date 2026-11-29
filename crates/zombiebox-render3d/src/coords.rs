@@ -385,29 +385,42 @@ mod tests {
     #[test]
     fn tile_and_chunk_bounds_handle_negative_coordinates() {
         assert_eq!(ChunkCoord::from_tile(0, 0), ChunkCoord::new(0, 0));
-        assert_eq!(ChunkCoord::from_tile(15, 15), ChunkCoord::new(0, 0));
-        assert_eq!(ChunkCoord::from_tile(16, 16), ChunkCoord::new(1, 1));
+        assert_eq!(
+            ChunkCoord::from_tile(CHUNK_SIZE - 1, CHUNK_SIZE - 1),
+            ChunkCoord::new(0, 0)
+        );
+        assert_eq!(
+            ChunkCoord::from_tile(CHUNK_SIZE, CHUNK_SIZE),
+            ChunkCoord::new(1, 1)
+        );
 
         assert_eq!(ChunkCoord::from_tile(-1, -1), ChunkCoord::new(-1, -1));
-        assert_eq!(tile_local_in_chunk(-1, -1), (15, 15));
-        assert_eq!(ChunkCoord::from_tile(-16, -16), ChunkCoord::new(-1, -1));
-        assert_eq!(tile_local_in_chunk(-16, -16), (0, 0));
+        assert_eq!(
+            tile_local_in_chunk(-1, -1),
+            ((CHUNK_SIZE - 1) as usize, (CHUNK_SIZE - 1) as usize)
+        );
+        assert_eq!(
+            ChunkCoord::from_tile(-CHUNK_SIZE, -CHUNK_SIZE),
+            ChunkCoord::new(-1, -1)
+        );
+        assert_eq!(tile_local_in_chunk(-CHUNK_SIZE, -CHUNK_SIZE), (0, 0));
 
         let c0 = ChunkCoord::new(0, 0);
+        let max = CHUNK_SIZE as f32 - 0.5;
         assert_eq!(
             c0.sim_bounds_xy(),
-            (SimVec2::new(-0.5, -0.5), SimVec2::new(15.5, 15.5))
+            (SimVec2::new(-0.5, -0.5), SimVec2::new(max, max))
         );
 
         for sample in [
             SimVec2::new(-0.49, -0.49),
             SimVec2::new(0.0, 0.0),
             SimVec2::new(7.4, 12.2),
-            SimVec2::new(15.49, 15.49),
+            SimVec2::new(max - 0.01, max - 0.01),
         ] {
             let p = sample.tile();
-            assert!((0..=15).contains(&p.x));
-            assert!((0..=15).contains(&p.y));
+            assert!((0..CHUNK_SIZE).contains(&p.x));
+            assert!((0..CHUNK_SIZE).contains(&p.y));
             assert_eq!(ChunkCoord::from_sim_xy(sample), c0);
         }
 
@@ -434,7 +447,7 @@ mod tests {
 
         let c_sim = c0.sim_aabb(-1.0, 2.0);
         assert_eq!(c_sim.min, SimVec3::new(-0.5, -0.5, -1.0));
-        assert_eq!(c_sim.max, SimVec3::new(15.5, 15.5, 2.0));
+        assert_eq!(c_sim.max, SimVec3::new(max, max, 2.0));
     }
 
     #[test]

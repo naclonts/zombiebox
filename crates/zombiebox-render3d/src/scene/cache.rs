@@ -260,11 +260,12 @@ mod tests {
         assert_eq!(n_in, 1);
         assert_eq!(c_in[0], ChunkCoord::new(0, 0));
 
+        let edge = CHUNK_SIZE - 1;
         for pos in [
             Position::new(0, 5),
-            Position::new(15, 5),
+            Position::new(edge, 5),
             Position::new(5, 0),
-            Position::new(5, 15),
+            Position::new(5, edge),
         ] {
             let (_, n) = halo_affected_chunks(pos);
             assert_eq!(n, 2, "edge tile {pos:?}");
@@ -277,12 +278,12 @@ mod tests {
         assert!(c00[..4].contains(&ChunkCoord::new(0, -1)));
         assert!(c00[..4].contains(&ChunkCoord::new(-1, -1)));
 
-        let (c15, n15) = halo_affected_chunks(Position::new(15, 15));
-        assert_eq!(n15, 4);
-        assert!(c15[..4].contains(&ChunkCoord::new(0, 0)));
-        assert!(c15[..4].contains(&ChunkCoord::new(1, 0)));
-        assert!(c15[..4].contains(&ChunkCoord::new(0, 1)));
-        assert!(c15[..4].contains(&ChunkCoord::new(1, 1)));
+        let (c_edge, n_edge) = halo_affected_chunks(Position::new(edge, edge));
+        assert_eq!(n_edge, 4);
+        assert!(c_edge[..4].contains(&ChunkCoord::new(0, 0)));
+        assert!(c_edge[..4].contains(&ChunkCoord::new(1, 0)));
+        assert!(c_edge[..4].contains(&ChunkCoord::new(0, 1)));
+        assert!(c_edge[..4].contains(&ChunkCoord::new(1, 1)));
 
         let (neg_corner, n_nc) = halo_affected_chunks(Position::new(-1, -1));
         assert_eq!(n_nc, 4);
@@ -295,7 +296,7 @@ mod tests {
             assert!(neg_corner[..4].contains(&expected));
         }
 
-        let (neg_min, n_nm) = halo_affected_chunks(Position::new(-16, -16));
+        let (neg_min, n_nm) = halo_affected_chunks(Position::new(-CHUNK_SIZE, -CHUNK_SIZE));
         assert_eq!(n_nm, 4);
         for expected in [
             ChunkCoord::new(-1, -1),

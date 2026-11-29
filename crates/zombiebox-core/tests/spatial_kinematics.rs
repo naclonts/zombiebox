@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use zombiebox_core::{
-    Aabb3, ActionGame, BodyShape, BodyState, Collider, ColliderKind, DT, DamageKind, FLOOR_H,
-    Ground, HitSurface, Material, MotionState, MoveParams, Position, QueryFilter, Ray3,
+    Aabb3, ActionGame, BodyShape, BodyState, CHUNK_SIZE, Collider, ColliderKind, DT, DamageKind,
+    FLOOR_H, Ground, HitSurface, Material, MotionState, MoveParams, Position, QueryFilter, Ray3,
     SpatialWorld, StairGeometry, SupportId, SupportSurface, Surface, SurfaceQuad, TerrainSample,
     TerrainTriangle, Tile3D, TileKind, Vec2, Vec3, WALL_HALF_THICKNESS, WATER_SURFACE_Z,
     WORLD_SIZE, floor_elevation, move_kinematic_with_horizontal_vel, select_grounded_support,
@@ -709,15 +709,15 @@ fn county_seed_42_terrain_seam_and_diagonal_raycasts() {
     let spatial = TerrainOnly(&live_spatial);
 
     let wake = world.wake_position();
-    let base_x = (wake.x / 16) * 16;
-    let base_y = (wake.y / 16) * 16;
+    let base_x = (wake.x / CHUNK_SIZE) * CHUNK_SIZE;
+    let base_y = (wake.y / CHUNK_SIZE) * CHUNK_SIZE;
 
-    // Test vertical and oblique rays directly onto tile borders, chunk seams (x = k*16 - 0.5),
+    // Test vertical and oblique rays directly onto tile borders, chunk seams (x = k*CHUNK_SIZE - 0.5),
     // and canonical `00 -> 11` diagonals (`u == v`).
     let mut points = Vec::new();
     for dy in 0..8 {
         let ty = (base_y + dy).clamp(1, WORLD_SIZE - 2);
-        let seam_x = (base_x + 16).clamp(1, WORLD_SIZE - 2) as f32 - 0.5;
+        let seam_x = (base_x + CHUNK_SIZE).clamp(1, WORLD_SIZE - 2) as f32 - 0.5;
         points.push(Vec2::new(seam_x, ty as f32));
         points.push(Vec2::new(seam_x, ty as f32 - 0.5));
         let tx = (base_x + dy).clamp(1, WORLD_SIZE - 2);

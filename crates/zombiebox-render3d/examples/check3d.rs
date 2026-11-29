@@ -2,8 +2,8 @@
 use glam::UVec2;
 use std::{error::Error, path::Path, time::Instant};
 use zombiebox_core::{
-    ActionGame, ActionInput, DamageKind, Ground, LandmarkKind, Position, Tile3D, TileKind, Vec2,
-    WORLD_SIZE, Water,
+    ActionGame, ActionInput, CHUNK_SIZE, DamageKind, Ground, LandmarkKind, Position, Tile3D,
+    TileKind, Vec2, WORLD_SIZE, Water,
 };
 use zombiebox_render3d::{GpuContext, Presentation};
 const OUT: &str = "/tmp/zombiebox-3d-qa";
@@ -225,8 +225,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let mut max = 0.0_f64;
     let start_chunk = (
-        county.player_tile().x.div_euclid(16),
-        county.player_tile().y.div_euclid(16),
+        county.player_tile().x.div_euclid(CHUNK_SIZE),
+        county.player_tile().y.div_euclid(CHUNK_SIZE),
     );
     for _ in 0..180 {
         county.step(ActionInput {
@@ -247,7 +247,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let end = county.player_tile();
     assert_ne!(
         start_chunk,
-        (end.x.div_euclid(16), end.y.div_euclid(16)),
+        (end.x.div_euclid(CHUNK_SIZE), end.y.div_euclid(CHUNK_SIZE)),
         "movement did not cross a chunk edge"
     );
     Ok(())
