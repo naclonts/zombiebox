@@ -408,7 +408,9 @@ impl Parcels {
             let mut cells = ParcelTiles::new(parcel.lot, terrain);
             let sites = if let Some(plan) = &parcel.plan {
                 apply_plan_ground(plan, &mut cells, parcel.planned_outdoors);
-                Sites::default()
+                let mut sites = Sites::default();
+                sites::populate_plan(seed, plan, &mut sites);
+                sites
             } else {
                 sites::generate(
                     seed,
@@ -460,6 +462,7 @@ impl Parcels {
         let mut result = super::ChunkSites::default();
         for parcel in &self.parcels {
             if intersects(parcel.lot.min, parcel.lot.max) {
+                let sites = &self.detail(parcel, seed, terrain).1;
                 if let Some(plan) = &parcel.plan {
                     result.structures.extend(
                         plan.structures
@@ -467,17 +470,16 @@ impl Parcels {
                             .filter(|s| intersects(s.bounds.min, s.bounds.max)),
                     );
                 } else {
-                    let sites = &self.detail(parcel, seed, terrain).1;
                     result
                         .buildings
                         .extend(sites.buildings.iter().filter(|b| intersects(b.min, b.max)));
-                    result
-                        .loot
-                        .extend(sites.loot.iter().filter(|s| inside(s.position)));
-                    result
-                        .infected
-                        .extend(sites.infected.iter().filter(|s| inside(s.position)));
                 }
+                result
+                    .loot
+                    .extend(sites.loot.iter().filter(|s| inside(s.position)));
+                result
+                    .infected
+                    .extend(sites.infected.iter().filter(|s| inside(s.position)));
             }
         }
         result

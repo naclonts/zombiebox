@@ -383,6 +383,7 @@ impl SceneManager {
             seed: game.seed(),
             outcome: game.outcome(),
             dusk_level: game.dusk_level(),
+            clear_day: game.is_county(),
             district: game
                 .world()
                 .district_at(focus_pos)

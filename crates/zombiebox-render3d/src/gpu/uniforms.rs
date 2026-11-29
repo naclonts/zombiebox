@@ -14,6 +14,8 @@ pub mod shading_flags {
     pub const ENABLE_WORLD_VISIBILITY: u32 = 1 << 2;
     /// Keep ceilings and walls intact when the camera is inside the world.
     pub const KEEP_INTERIORS: u32 = 1 << 3;
+    /// Enables the procedural clear daytime sky and sun disc.
+    pub const CLEAR_DAY_SKY: u32 = 1 << 4;
 }
 
 /// 32-byte point light (streetlamp, porch lamp, survivor halo, muzzle/explosion flash).
@@ -110,8 +112,22 @@ impl SceneLightingUniforms {
         use zombiebox_core::LightKind;
 
         let mut result = Self::dusk_default();
+        if scene.clear_day {
+            // Toward a late-morning sun in renderer coordinates. Warm direct light
+            // balances a cooler sky fill while retaining enough bounce for readability.
+            let sun_dir = Vec3::new(-0.621, 0.391, 0.681).normalize();
+            result.sky_ambient = [0.58, 0.70, 0.86, 0.78];
+            result.ground_ambient = [0.34, 0.37, 0.36, 1.0];
+            result.sun_dir_and_intensity = [sun_dir.x, sun_dir.y, sun_dir.z, 0.92];
+            result.sun_color = [1.0, 0.91, 0.76, 0.10];
+            result.fog_color_and_density = [0.57, 0.76, 0.91, 0.0];
+            // Reserve a renderer flag for the clear sky background.
+            result.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY;
+        }
         let daylight = 1.0 - scene.dusk_level.clamp(0.0, 1.0);
-        result.sun_dir_and_intensity[3] += daylight * 0.18;
+        if !scene.clear_day {
+            result.sun_dir_and_intensity[3] += daylight * 0.18;
+        }
         let grid = &scene.local_visibility;
         result.visibility_grid = [
             grid.origin.x,
@@ -133,7 +149,10 @@ impl SceneLightingUniforms {
         result.counts_and_flags[2] = u32::from(scene.active_floor);
         let mut candidates = Vec::with_capacity(scene.lights.len() + scene.dynamic_flashes.len());
         for light in &scene.lights {
-            if !light.view.active {
+            if !light.view.active
+                || (scene.clear_day
+                    && matches!(light.view.kind, LightKind::Streetlight | LightKind::Porch))
+            {
                 continue;
             }
             let color = match light.view.kind {

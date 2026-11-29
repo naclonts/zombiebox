@@ -388,6 +388,8 @@ pub struct DynamicSceneState {
     pub seed: u64,
     pub outcome: ActionOutcome,
     pub dusk_level: f32,
+    /// County runs use a fixed clear daytime presentation; authored encounters retain their lighting.
+    pub clear_day: bool,
     pub district: District,
     pub active_floor: Floor,
     pub player_building_id: BuildingId,

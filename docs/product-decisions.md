@@ -22,6 +22,9 @@ For visual changes, use Birch Street (and, as new regions and vehicles land, rep
 - **Survivor presentation.** The shared 3D renderer uses the supplied low-poly survivor and meshes for the Axe, Pistol, Shotgun, and Rocket Launcher. Review the quiet walk and brisk gait, weapon grips and attack poses, door reach, broken-window vault, and motorcycle posture in Birch Street and seed `42`. Inspect the rider’s contact with the seat, handlebars, and footboards while steering and leaning. [Survivor rig](../crates/zombiebox-render3d/src/player_rig.rs) · [Verification](../apps/mobile/README.md#verification)
 - [x] **Procedural county and field atlas.** Generator v3 builds a 512 × 512 highway-ribbon county from an unsigned 64-bit seed. Streets, bridges, district buildings and their interiors, caches, and infected have stable world positions. The Android and browser atlas share the same survey data and support landmark inspection and walking across chunk boundaries. [Atlas controls](../README.md#explore-a-procedural-county) · [Generator](../crates/zombiebox-core/src/world.rs)
 - [x] **Real-time county play.** The default run streams and renders procedural terrain, roads, bridges, and multi-floor district buildings around the player. Scavenging and combat use the action runtime. The atlas offers direct entry and same-seed teleports, with gear and world edits retained within the run. [County runtime](../crates/zombiebox-core/src/action/county.rs) · [County controls](../README.md#run-the-browser-playtest)
+- [ ] **Clear daytime in the default county.** County play uses fixed daylight with a blue sky, a visible sun, and directional sunlight. Terrain, buildings, and trees cast local shadows. Birch Street remains selectable at dusk.
+  - **Completion checks.** Review seed `42` in residential, downtown, and countryside scenes. In First Person and Chase, look toward the sun and confirm that shadows fall away from it. Check readability during movement and combat, including indoors and through cutaways. Review Birch Street at dusk and record browser and Android results separately, including frame pacing on a physical handset.
+  - **Verification (2026-11-28).** Host GPU captures covered seed `42` in the residential district, downtown, countryside, and at a river crossing, plus Birch Street at dusk. The GPU regression verifies that a caster shadows the ground away from the sun across the renderer's chunk-relative coordinate transform. The renderer and browser host test suites passed. Android native libraries linked for `arm64-v8a` and `x86_64`. Physical Android play and frame pacing remain open.
 
 
 ## Camera completion checks
@@ -79,6 +82,13 @@ For visual changes, use Birch Street (and, as new regions and vehicles land, rep
   - **Motorboats:** Board along a river or lake shoreline/dock, navigate waterways smoothly, disembark on another shore/cabin dock, and verify water collision/buoyancy and chunk persistence.
   - **Tanks & Planes (with Army Base):** Reintroduce the outer-edge army base compound with heavy ordnance, armored vehicles/tanks, and an airstrip; take off from an army base airstrip or flat rural clearing, fly across mountains and districts with adequate long-range streaming and camera sightline, and land (or crash with physical consequences) cleanly. [Vehicle goals](goals.md#vehicles-and-motorcycle-riding)
 - [ ] **Port to iOS.** iOS is the next native platform target. Run the encounter on a physical iOS device with equivalent movement, aiming, riding, and action controls before treating it as supported. [Platform plan](architecture.md#platform-and-persistence) · [iOS notes](../apps/mobile/README.md#ios)
+
+### Feature improvements
+
+#### Environment
+
+- [ ] improve road realism (lanes and signs on highways, streetlights, sidewalks, better textures)
+- [ ] Add lights in buildings (warm overheads in houses, cool flourescents in stores and other public spaces)
 
 
 ### Bugs to fix

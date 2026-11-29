@@ -5,6 +5,7 @@ pub mod context;
 pub mod instance_buffer;
 pub mod offscreen;
 pub mod pipeline;
+mod sun_shadow;
 pub mod uniforms;
 mod visibility;
 

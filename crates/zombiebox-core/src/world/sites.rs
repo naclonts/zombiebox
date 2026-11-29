@@ -1,6 +1,8 @@
 //! Seeded buildings, interior detail and district-specific encounters.
+use super::blueprint::{BlueprintKind, ParcelPlan, PlacedStructure};
 use super::{District, Ground, Lot, ParcelTiles, Position, WORLD_SIZE, noise};
 use crate::action::{Material, MonsterKind};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Feature {
@@ -1023,6 +1025,139 @@ fn populate(
     }
 }
 
+/// Fill authored parcel plans with a small seeded infected presence. Houses
+/// get up to five and the open-span grocery up to twenty; other fixtures stay
+/// clear until they receive their own ecology pass.
+pub(super) fn populate_plan(seed: u64, plan: &ParcelPlan, sites: &mut Sites) {
+    let mut occupied: HashSet<(Position, u8)> = sites
+        .infected
+        .iter()
+        .map(|site| (site.position, site.floor))
+        .collect();
+    for structure in &plan.structures {
+        if !is_house(structure) && !is_grocery(structure) {
+            continue;
+        }
+        let roll = noise(
+            seed,
+            0x5a4f4d42,
+            structure.bounds.min.x,
+            structure.bounds.min.y,
+        );
+        let count = if is_grocery(structure) {
+            (roll % 21) as usize
+        } else {
+            (roll % 6) as usize
+        };
+        if count == 0 {
+            continue;
+        }
+        let blocked: HashSet<(Position, u8)> = structure
+            .props_world()
+            .into_iter()
+            .flat_map(|prop| {
+                prop.span
+                    .covered_tiles(prop.tile)
+                    .map(|tile| (Position::new(tile.x, tile.y), tile.floor))
+            })
+            .collect();
+        let accessible = accessible_cells(structure);
+        let mut candidates: Vec<(Position, u8)> = accessible
+            .into_iter()
+            .filter(|(position, floor)| {
+                let Some((cell, _)) = structure.cell_at_world(*position, *floor) else {
+                    return false;
+                };
+                cell.kind == BlueprintKind::Floor
+                    && !blocked.contains(&(*position, *floor))
+                    && !occupied.contains(&(*position, *floor))
+                    && (*floor != 0 || position.distance(structure.front_door) > 3)
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(position, floor)| {
+            (
+                noise(seed, 0x5a5a5f504f53, position.x, position.y),
+                floor,
+                position.y,
+                position.x,
+            )
+        });
+        for (index, (position, floor)) in candidates.into_iter().take(count).enumerate() {
+            let kind = if is_grocery(structure) {
+                [
+                    MonsterKind::Shambler,
+                    MonsterKind::Brisk,
+                    MonsterKind::Bloater,
+                    MonsterKind::Shooter,
+                ][(index + (roll % 4) as usize) % 4]
+            } else if (roll.wrapping_add(index as u64) & 1) == 0 {
+                MonsterKind::Shambler
+            } else {
+                MonsterKind::Brisk
+            };
+            occupied.insert((position, floor));
+            sites.infected.push(InfectedSite {
+                position,
+                floor,
+                kind,
+            });
+        }
+    }
+}
+
+fn is_house(structure: &PlacedStructure) -> bool {
+    [
+        "craftsman_",
+        "ranch_",
+        "colonial_",
+        "split_level_",
+        "duplex_",
+    ]
+    .iter()
+    .any(|prefix| structure.archetype.starts_with(prefix))
+}
+
+fn is_grocery(structure: &PlacedStructure) -> bool {
+    structure.archetype == "grocery_open_span"
+}
+
+fn accessible_cells(structure: &PlacedStructure) -> HashSet<(Position, u8)> {
+    let cells: HashMap<(Position, u8), BlueprintKind> = structure
+        .world_cells()
+        .map(|(local, position, cell)| ((position, local.floor), cell.kind))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([(structure.front_door, 0)]);
+    while let Some((position, floor)) = queue.pop_front() {
+        let Some(kind) = cells.get(&(position, floor)).copied() else {
+            continue;
+        };
+        if !kind.walkable() || !seen.insert((position, floor)) {
+            continue;
+        }
+        if matches!(kind, BlueprintKind::Stairs { .. }) {
+            for next_floor in 0..structure.floors() {
+                if cells
+                    .get(&(position, next_floor))
+                    .is_some_and(|kind| matches!(kind, BlueprintKind::Stairs { .. }))
+                {
+                    queue.push_back((position, next_floor));
+                }
+            }
+        }
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let next = Position::new(position.x + dx, position.y + dy);
+            if cells
+                .get(&(next, floor))
+                .is_some_and(|kind| kind.walkable())
+            {
+                queue.push_back((next, floor));
+            }
+        }
+    }
+    seen
+}
+
 pub(super) fn generate(
     seed: u64,
     lot: &Lot,
@@ -1250,10 +1385,9 @@ mod tests {
                 .chain(sites.infected.iter().map(|s| (s.position, s.floor)))
             {
                 assert!(occupied.insert(p), "seed {seed}: overlapping entities");
-                let f = sites.feature_at(p.0, p.1).unwrap();
                 assert!(
-                    matches!(f, Feature::Floor | Feature::Door),
-                    "seed {seed}: entity on {f:?}"
+                    world.walkable_at(p.0, p.1),
+                    "seed {seed}: entity on a blocked tile"
                 );
             }
             let residential_area: usize = sites
@@ -1261,7 +1395,14 @@ mod tests {
                 .iter()
                 .filter(|b| b.district == District::Residential)
                 .map(|b| ((b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)) as usize)
-                .sum();
+                .sum::<usize>()
+                + world
+                    .fixture_plans()
+                    .iter()
+                    .filter(|plan| plan.zone == crate::ZoneKind::Residential)
+                    .flat_map(|plan| &plan.structures)
+                    .map(|s| s.bounds.width() as usize * s.bounds.height() as usize)
+                    .sum::<usize>();
             let residential_infected = sites
                 .infected
                 .iter()
@@ -1335,6 +1476,53 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn authored_houses_and_grocery_get_bounded_seeded_infected() {
+        for seed in [0, 1, 7, 42, 63] {
+            let world = super::super::World::new(seed);
+            let sites = world.sites().unwrap();
+            let mut authored = 0;
+            for plan in world.fixture_plans() {
+                for structure in &plan.structures {
+                    let grocery = is_grocery(structure);
+                    if !grocery && !is_house(structure) {
+                        continue;
+                    }
+                    let blocked: HashSet<_> = structure
+                        .props_world()
+                        .into_iter()
+                        .flat_map(|prop| {
+                            prop.span
+                                .covered_tiles(prop.tile)
+                                .map(|tile| (Position::new(tile.x, tile.y), tile.floor))
+                        })
+                        .collect();
+                    let inside: Vec<_> = sites
+                        .infected
+                        .iter()
+                        .filter(|site| structure.cell_at_world(site.position, site.floor).is_some())
+                        .collect();
+                    let maximum = if grocery { 20 } else { 5 };
+                    assert!(
+                        inside.len() <= maximum,
+                        "seed {seed}: {} has {} infected",
+                        structure.name,
+                        inside.len()
+                    );
+                    for site in inside {
+                        assert!(world.walkable_at(site.position, site.floor));
+                        assert!(!blocked.contains(&(site.position, site.floor)));
+                        assert!(
+                            site.floor != 0 || site.position.distance(structure.front_door) > 3
+                        );
+                        authored += 1;
+                    }
+                }
+            }
+            assert!(authored > 0, "seed {seed}: no authored infected");
+        }
+    }
+
     #[test]
     fn ecology_matches_district_and_room_roles() {
         let mut rural_guns_total = 0;

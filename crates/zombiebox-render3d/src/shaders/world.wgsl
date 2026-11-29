@@ -33,6 +33,9 @@ struct SceneLighting {
 @group(0) @binding(0) var<uniform> camera: CameraUniforms;
 @group(0) @binding(1) var<uniform> lighting: SceneLighting;
 @group(0) @binding(2) var visibility: texture_2d<u32>;
+@group(0) @binding(3) var<uniform> sun_shadow_view_proj: mat4x4<f32>;
+@group(0) @binding(4) var sun_shadow_depth: texture_depth_2d;
+@group(0) @binding(5) var sun_shadow_sampler: sampler_comparison;
 // Dynamic uniform offset selects one actor's 128-joint palette; this is supported by
 // downlevel GLES/WebGL adapters without requiring vertex-stage storage buffers.
 @group(1) @binding(0) var<uniform> joint_palette: array<mat4x4<f32>, 128>;
@@ -153,6 +156,18 @@ fn bayer4x4(x: u32, y: u32) -> u32 {
     return (d0 << 2u) | d1;
 }
 
+fn sun_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    // Offset the receiver slightly to keep grazing surfaces from shadowing themselves.
+    let clip = (sun_shadow_view_proj * vec4<f32>(position + normal * 0.04, 1.0)).xyz;
+    let edge = max(abs(clip.x), abs(clip.y));
+    if edge >= 1.0 || clip.z < 0.0 || clip.z >= 1.0 {
+        return 1.0;
+    }
+    let uv = vec2<f32>(clip.x, -clip.y) * 0.5 + vec2<f32>(0.5);
+    let visible = textureSampleCompareLevel(sun_shadow_depth, sun_shadow_sampler, uv, clip.z - 0.0003);
+    return mix(visible, 1.0, smoothstep(0.84, 1.0, edge));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let flags = (in.v_meta.x >> 16u) & 0xFFu;
@@ -224,7 +239,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         let wrap = lighting.sun_color.w;
         let ndotl = clamp((dot(N, lighting.sun_dir_and_intensity.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
-        let direct = lighting.sun_color.rgb * (lighting.sun_dir_and_intensity.w * ndotl);
+        var sunlit = 1.0;
+        if (lighting.counts_and_flags.y & 16u) != 0u && ndotl > 0.0 {
+            sunlit = sun_visibility(in.world_pos, N);
+        }
+        let direct = lighting.sun_color.rgb * (lighting.sun_dir_and_intensity.w * ndotl * sunlit);
 
         var point_sum = vec3<f32>(0.0);
         let point_count = min(lighting.counts_and_flags.x, 32u);

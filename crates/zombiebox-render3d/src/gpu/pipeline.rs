@@ -8,7 +8,8 @@ use super::buffers::{
     world_vertex_layout,
 };
 use super::instance_buffer::DynamicInstanceBuffer;
-use super::uniforms::{SceneLightingUniforms, UpscaleUniforms};
+use super::sun_shadow::SunShadow;
+use super::uniforms::{SceneLightingUniforms, UpscaleUniforms, shading_flags};
 use super::{GpuContext, GpuError, OffscreenTarget};
 use crate::RgbaImage;
 use crate::camera::CameraFrame;
@@ -81,10 +82,12 @@ const SKIN_PALETTE_BYTES: u64 = (SKIN_PALETTE_JOINTS * 64) as u64;
 pub struct GpuRenderer {
     config: RenderPipelineConfig,
     world_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     skinned_pipeline: wgpu::RenderPipeline,
     skinned_palette_layout: wgpu::BindGroupLayout,
     upscale_pipeline_cache: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     world_bind_group: wgpu::BindGroup,
+    sun_shadow: SunShadow,
     visibility: super::visibility::VisibilityTexture,
     upscale_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -221,6 +224,7 @@ impl UpscaleReadbackTarget {
 impl GpuRenderer {
     #[must_use]
     pub fn new(ctx: &GpuContext, config: RenderPipelineConfig) -> Self {
+        let [shadow_matrices, shadow_texture, shadow_sampler] = SunShadow::WORLD_LAYOUT_ENTRIES;
         let bind_group_layout =
             ctx.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -267,6 +271,9 @@ impl GpuRenderer {
                             },
                             count: None,
                         },
+                        shadow_matrices,
+                        shadow_texture,
+                        shadow_sampler,
                     ],
                 });
 
@@ -370,6 +377,49 @@ impl GpuRenderer {
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let sky_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("county_sky_shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/sky.wgsl").into()),
+            });
+        let sky_pipeline = ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("county_sky_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &sky_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sky_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             });
@@ -479,6 +529,8 @@ impl GpuRenderer {
                 });
 
         let visibility = super::visibility::VisibilityTexture::new(&ctx.device);
+        let sun_shadow = SunShadow::new(&ctx.device);
+        let [shadow_matrices, shadow_texture, shadow_sampler] = sun_shadow.world_bindings();
         let world_bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world_bind_group"),
             layout: &bind_group_layout,
@@ -495,16 +547,21 @@ impl GpuRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&visibility.view),
                 },
+                shadow_matrices,
+                shadow_texture,
+                shadow_sampler,
             ],
         });
 
         Self {
             config,
             world_pipeline,
+            sky_pipeline,
             skinned_pipeline,
             skinned_palette_layout,
             upscale_pipeline_cache: std::collections::HashMap::new(),
             world_bind_group,
+            sun_shadow,
             visibility,
             upscale_bind_group_layout,
             sampler,
@@ -885,11 +942,14 @@ impl GpuRenderer {
 
         self.prepare_skinned_buffers(ctx, skinned_draws);
         let target = self.internal_target.as_ref().unwrap();
+        let clear_color = self.config.clear_color_rgba;
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("render_encoder"),
             });
+        self.sun_shadow
+            .draw(ctx, &mut encoder, camera, lighting, &self.chunk_pool);
 
         // Pack every instanced batch into one upload up front. Each draw call
         // below gets its own stable range, because command encoding does not
@@ -917,10 +977,10 @@ impl GpuRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.config.clear_color_rgba[0] as f64,
-                            g: self.config.clear_color_rgba[1] as f64,
-                            b: self.config.clear_color_rgba[2] as f64,
-                            a: self.config.clear_color_rgba[3] as f64,
+                            r: clear_color[0] as f64,
+                            g: clear_color[1] as f64,
+                            b: clear_color[2] as f64,
+                            a: clear_color[3] as f64,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -938,6 +998,11 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
+            if lighting.counts_and_flags[1] & shading_flags::CLEAR_DAY_SKY != 0 {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.world_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
@@ -1161,11 +1226,14 @@ impl GpuRenderer {
 
         self.prepare_skinned_buffers(ctx, skinned_draws);
         let target = self.internal_target.as_ref().unwrap();
+        let clear_color = self.config.clear_color_rgba;
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("surface_render_encoder"),
             });
+        self.sun_shadow
+            .draw(ctx, &mut encoder, camera, lighting, &self.chunk_pool);
 
         // Same single-upload scheme as the offscreen path: every batch draws from
         // its own range of the shared instance buffer.
@@ -1192,10 +1260,10 @@ impl GpuRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.config.clear_color_rgba[0] as f64,
-                            g: self.config.clear_color_rgba[1] as f64,
-                            b: self.config.clear_color_rgba[2] as f64,
-                            a: self.config.clear_color_rgba[3] as f64,
+                            r: clear_color[0] as f64,
+                            g: clear_color[1] as f64,
+                            b: clear_color[2] as f64,
+                            a: clear_color[3] as f64,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -1213,6 +1281,11 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
+            if lighting.counts_and_flags[1] & shading_flags::CLEAR_DAY_SKY != 0 {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.world_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
@@ -1367,8 +1440,66 @@ impl GpuRenderer {
 mod tests {
     use super::*;
     use crate::camera::CameraRig;
-    use crate::gpu::uniforms::SceneLightingUniforms;
     use crate::mesh::{MeshBuilder, VertexMeta};
+
+    #[test]
+    fn county_sun_shadow_falls_away_from_the_light_with_a_shifted_render_origin() {
+        let ctx = GpuContext::new_headless().expect("GpuContext init failed");
+        let mut renderer = GpuRenderer::new(&ctx, RenderPipelineConfig::default());
+        let center = Vec3::new(36.0, 0.0, 52.0);
+        let mut rig = CameraRig::new(128, 128);
+        rig.set_mode(crate::CameraMode::Overhead);
+        let camera = rig.update(
+            crate::camera::CameraTarget {
+                position: crate::coords::render_to_sim_point(center),
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert_ne!(camera.render_origin(), Vec3::ZERO);
+
+        let mut mesh = MeshBuilder::new();
+        let mut push_horizontal_quad = |half_width: f32, height: f32| {
+            mesh.push_quad(
+                center + Vec3::new(-half_width, height, -half_width),
+                center + Vec3::new(-half_width, height, half_width),
+                center + Vec3::new(half_width, height, half_width),
+                center + Vec3::new(half_width, height, -half_width),
+                [0.8, 0.8, 0.8, 1.0],
+                VertexMeta::DEFAULT,
+            );
+        };
+        push_horizontal_quad(5.0, 0.0);
+        push_horizontal_quad(0.65, 2.0);
+        renderer.upload_chunk(
+            &ctx,
+            ChunkCoord::new(2, 3),
+            1,
+            mesh.as_mesh().compute_aabb().unwrap(),
+            mesh.as_mesh(),
+        );
+
+        let mut lighting = SceneLightingUniforms::dusk_default();
+        let sun = Vec3::new(-1.0, 1.0, 0.0).normalize();
+        lighting.sun_dir_and_intensity = sun.extend(0.85).to_array();
+        lighting.player_position = center.extend(1.0).to_array();
+        let direct = renderer
+            .render_offscreen_rgba8(&ctx, &camera, &lighting, &[], None)
+            .unwrap();
+        lighting.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY;
+        let shaded = renderer
+            .render_offscreen_rgba8(&ctx, &camera, &lighting, &[], None)
+            .unwrap();
+        let at = |image: &RgbaImage, dx| {
+            let px = camera
+                .project_to_screen(center + Vec3::new(dx, 0.0, 0.0))
+                .unwrap()
+                .px;
+            image.pixel(px.x as u32, px.y as u32)[0]
+        };
+        assert!(at(&direct, 2.0).saturating_sub(at(&shaded, 2.0)) > 45);
+        assert_eq!(at(&direct, -2.0), at(&shaded, -2.0));
+    }
 
     #[test]
     fn depth_occlusion_front_wins_regardless_of_draw_order() {
