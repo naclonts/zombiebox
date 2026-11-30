@@ -1,9 +1,8 @@
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
-    CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor,
-    Ground, LightSourceView, Material, MonsterView, Position, ProjectileView, PropKind, PropView,
-    SurvivorView,
-    Surface, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
+    CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor, Ground,
+    LightSourceView, Material, MonsterView, Position, ProjectileView, PropKind, PropView, Surface,
+    SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
     VehicleView, WallOrientation, World,
 };
 
@@ -495,6 +494,7 @@ pub struct DynamicSceneState {
     pub dusk_level: f32,
     /// County runs use a fixed clear daytime presentation; authored encounters retain their lighting.
     pub clear_day: bool,
+    pub environment: zombiebox_core::EnvironmentView,
     pub district: District,
     pub active_floor: Floor,
     pub player_building_id: BuildingId,
@@ -1189,9 +1189,11 @@ mod tests {
             let snapshot = build_chunk_snapshot(&county, coord, 1);
             assert!(snapshot.terrain.has_terrain, "{coord:?}");
             assert!(snapshot.has_renderable_content, "{coord:?}");
-            assert!(snapshot
-                .local_tile(0, 0)
-                .is_some_and(|tile| tile.floor_count > 0));
+            assert!(
+                snapshot
+                    .local_tile(0, 0)
+                    .is_some_and(|tile| tile.floor_count > 0)
+            );
             assert_eq!(
                 snapshot.static_fingerprint,
                 compute_chunk_fingerprint_from_game(&county, coord),

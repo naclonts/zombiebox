@@ -29,7 +29,18 @@ impl ActionGame {
 
     /// Local rainfall is enabled in the Birch encounter; county seed gameplay stays clear.
     pub fn rain_active(&self) -> bool {
-        self.mode() == super::ActionMode::BirchStreet || self.rain_trial
+        self.rain_parameters().is_some()
+    }
+
+    pub(super) fn rain_parameters(&self) -> Option<(u16, u16)> {
+        if self.is_rain_trial() || !self.is_county() {
+            return Some((5, 150));
+        }
+        match self.environment().weather {
+            super::WeatherKind::LightRain => Some((4, 90)),
+            super::WeatherKind::HeavyRain => Some((9, 240)),
+            _ => None,
+        }
     }
 
     pub fn is_rain_trial(&self) -> bool {
@@ -173,5 +184,55 @@ impl ActionGame {
                 support,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ActionInput, WeatherKind, sample_county_environment};
+
+    #[test]
+    fn county_rain_wets_exposed_tiles_and_snow_does_not() {
+        let (mut game, trial) = ActionGame::rain_trial(42).unwrap();
+        game.rain_trial = false;
+        let mut results = Vec::new();
+        for kind in [
+            WeatherKind::LightRain,
+            WeatherKind::HeavyRain,
+            WeatherKind::Sunny,
+        ] {
+            game.seed = (0..10000)
+                .find(|&s| sample_county_environment(s, 0).weather == kind)
+                .unwrap();
+            game.tick = 0;
+            game.elements = Default::default();
+            for _ in 0..90 {
+                game.step(ActionInput::default());
+            }
+            results.push((
+                game.element_sample(trial.exposed).wetness,
+                game.element_sample(trial.sheltered).wetness,
+            ));
+        }
+        assert!(results[0].0 > 0 && results[0].1 == 0, "{results:?}");
+        assert!(
+            results[1].0 > results[0].0 && results[1].1 == 0,
+            "{results:?}"
+        );
+        assert_eq!(results[2], (0, 0));
+        let snow_tick = 28 * 36_000; // October can be crossed deterministically; find a winter snow slot.
+        let (seed, tick) = (0..100)
+            .flat_map(|seed| {
+                (snow_tick..84 * 36_000)
+                    .step_by(9_000)
+                    .map(move |tick| (seed, tick))
+            })
+            .find(|&(s, t)| sample_county_environment(s, t).weather == WeatherKind::Snow)
+            .unwrap();
+        game.seed = seed;
+        game.tick = tick;
+        assert_eq!(game.precipitation_kind(), Some(WeatherKind::Snow));
+        assert!(!game.rain_active());
     }
 }

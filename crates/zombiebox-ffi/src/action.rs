@@ -1,9 +1,9 @@
 use std::mem;
 
 use zombiebox_core::{
-    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode, LookInput,
-    FloorTransition, InteractPrompt, Material, MotorcycleInput, ProjectileKind, RideInput,
-    RobotCommand, Tile3D, Vec2, Weapon,
+    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode,
+    FloorTransition, InteractPrompt, LookInput, Material, MotorcycleInput, ProjectileKind,
+    RideInput, RobotCommand, Tile3D, Vec2, Weapon,
 };
 
 const TICK_UNIT: u64 = 1_000_000_000;
@@ -548,15 +548,25 @@ pub extern "C" fn zb_action_v2_create_rain_trial(seed: u64) -> *mut ZbAction {
 #[unsafe(no_mangle)]
 pub extern "C" fn zb_scenario_catalog_json() -> *const std::ffi::c_char {
     static JSON: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
-    JSON.get_or_init(|| std::ffi::CString::new(zombiebox_core::scenario::SCENARIO_CATALOG_JSON).unwrap()).as_ptr()
+    JSON.get_or_init(|| {
+        std::ffi::CString::new(zombiebox_core::scenario::SCENARIO_CATALOG_JSON).unwrap()
+    })
+    .as_ptr()
 }
 
 /// # Safety
 /// `id` must be a valid NUL-terminated UTF-8 string for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zb_action_v2_create_scenario(seed: u64, id: *const std::ffi::c_char) -> *mut ZbAction {
-    if id.is_null() { return std::ptr::null_mut(); }
-    let Ok(id) = (unsafe { std::ffi::CStr::from_ptr(id) }).to_str() else { return std::ptr::null_mut(); };
+pub unsafe extern "C" fn zb_action_v2_create_scenario(
+    seed: u64,
+    id: *const std::ffi::c_char,
+) -> *mut ZbAction {
+    if id.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(id) = (unsafe { std::ffi::CStr::from_ptr(id) }).to_str() else {
+        return std::ptr::null_mut();
+    };
     use zombiebox_core::scenario::ScenarioBackend;
     match zombiebox_core::scenario::scenario(id).map(|s| s.backend) {
         Some(ScenarioBackend::County) => zb_action_v2_create_county(seed),
@@ -616,6 +626,32 @@ pub unsafe extern "C" fn zb_action_robot_status(run: *const ZbAction, out: *mut 
     }
     unsafe {
         std::ptr::copy_nonoverlapping(run.game.robot_status().as_ptr(), out, 4);
+    }
+    true
+}
+
+/// Read the eight-byte county environment display payload; authored scenes return zeroes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_environment(run: *const ZbAction, out: *mut u8) -> bool {
+    let Some(run) = (unsafe { run.as_ref() }) else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    let env = run.game.environment();
+    let mut bytes = [0u8; 8];
+    if let Some(date) = env.date {
+        bytes[0] = env.weather as u8;
+        bytes[1] = date.month;
+        bytes[2] = date.day;
+        bytes[3] = env.wind.from_octant;
+        bytes[4..6].copy_from_slice(&date.minute_of_day.to_le_bytes());
+        bytes[6] = ((env.temperature_tenths_c as f32 / 10.0).round() as i8) as u8;
+        bytes[7] = env.wind.speed_kmh;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 8);
     }
     true
 }

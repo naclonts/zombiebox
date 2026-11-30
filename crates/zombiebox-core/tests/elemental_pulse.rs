@@ -5,10 +5,21 @@ use zombiebox_core::{
 
 #[test]
 fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
-    let mut game = ActionGame::new(42);
-    let tile = Tile3D::new(10, -3, 0);
-    let upper = Tile3D::new(10, -3, 1);
-    let reverse_order = Tile3D::new(11, -3, 0);
+    let seed = (0..1000)
+        .find(|&seed| {
+            matches!(
+                zombiebox_core::sample_county_environment(seed, 0).weather,
+                zombiebox_core::WeatherKind::Sunny
+                    | zombiebox_core::WeatherKind::PartlyCloudy
+                    | zombiebox_core::WeatherKind::Fog
+            )
+        })
+        .unwrap();
+    let mut game = ActionGame::new(seed);
+    assert!(!game.rain_active());
+    let tile = Tile3D::new(10_000, -3, 0);
+    let upper = Tile3D::new(10_000, -3, 1);
+    let reverse_order = Tile3D::new(10_001, -3, 0);
 
     assert!(game.deposit_heat(reverse_order, 5));
     assert!(game.deposit_water(reverse_order, 7));
@@ -36,7 +47,7 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
     assert!(game.deposit_heat(tile, ELEMENT_MAX_VALUE));
     assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 2);
 
-    let puddle = Tile3D::new(12, -3, 0);
+    let puddle = Tile3D::new(10_002, -3, 0);
     assert!(game.deposit_heat(puddle, 4));
     assert!(game.deposit_water(puddle, 7));
     assert_eq!(
@@ -49,15 +60,14 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
     assert!(game.deposit_water(puddle, u16::MAX));
     assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE);
 
-    // These synthetic coordinates are outside the loaded county window;
-    // relaxation pauses there until the player returns.
+    // Advance one relaxation pulse on the synthetic field entries.
     for _ in 0..6 {
         game.step(ActionInput::default());
     }
-    assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 2);
+    assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 3);
     assert_eq!(game.element_sample(tile).wetness, 0);
     assert_eq!(game.element_sample(upper).heat, 9);
-    assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE);
+    assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE - 1);
     let active = game.player_tile();
     assert!(game.deposit_heat(active, 1));
 

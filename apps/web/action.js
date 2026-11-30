@@ -575,6 +575,17 @@
     }
     syncEngineLoop(hud);
     state.hud = hud;
+    const weatherLine = $("hud-weather");
+    weatherLine.hidden = !hud.weatherCode;
+    if (hud.weatherCode) {
+      const months = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const kinds = ["", "Sunny", "Partly cloudy", "Light rain", "Heavy rain", "Fog", "Snow"];
+      const compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+      const time = `${String(Math.floor(hud.weatherMinute / 60)).padStart(2, "0")}:${String(hud.weatherMinute % 60).padStart(2, "0")}`;
+      const wind = hud.windSpeed ? `${compass[hud.windFrom]} ${hud.windSpeed} km/h` : "Calm";
+      const line = `${months[hud.weatherMonth]} ${hud.weatherDay} · ${time} · ${kinds[hud.weatherCode]} · ${hud.temperature} °C · ${wind}`;
+      if (weatherLine.textContent !== line) weatherLine.textContent = line;
+    }
     const robotMode = ROBOT_MODES[hud.robotMode] || "DEFENSE";
     const robotActivity = hud.robotHealth === 0
       ? "DISABLED"
@@ -880,17 +891,18 @@
       view.getUint8(0) !== 0x5a ||
       view.getUint8(1) !== 0x42 ||
       view.getUint8(2) !== 0x46 ||
-      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35)
+      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35 && view.getUint8(3) !== 0x36)
     ) {
       throw new Error("Invalid ZBF frame header");
     }
 
     const fw = view.getUint16(4, true);
     const fh = view.getUint16(6, true);
-    const isV5 = view.getUint8(3) === 0x35;
+    const isV6 = view.getUint8(3) === 0x36;
+    const isV5 = view.getUint8(3) === 0x35 || isV6;
     const isV4 = view.getUint8(3) === 0x34 || isV5;
     const isV3 = view.getUint8(3) === 0x33 || isV4;
-    const headerSize = isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
+    const headerSize = isV6 ? 86 : isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
     const needed = headerSize + fw * fh * 4;
     if (buf.byteLength < needed) {
       throw new Error("Truncated ZBF2 pixel buffer");
@@ -924,6 +936,13 @@
     const audioLo = view.getUint32(8, true);
     const hud = {
       audioLo,
+      weatherCode: isV6 ? view.getUint8(78) : 0,
+      weatherMonth: isV6 ? view.getUint8(79) : 0,
+      weatherDay: isV6 ? view.getUint8(80) : 0,
+      windFrom: isV6 ? view.getUint8(81) : 0,
+      weatherMinute: isV6 ? view.getUint16(82, true) : 0,
+      temperature: isV6 ? view.getInt8(84) : 0,
+      windSpeed: isV6 ? view.getUint8(85) : 0,
       playerX: view.getInt32(24, true),
       playerY: view.getInt32(28, true),
       activeReserve: view.getUint16(32, true),
@@ -1048,7 +1067,7 @@
       `&ax=${ax.toFixed(4)}&ay=${ay.toFixed(4)}` +
       `&lyaw=${lookYaw.toFixed(5)}&lpitch=${lookPitch.toFixed(5)}` +
       `&flags=${flags}&weapon=${selectWeapon}&advance=${advance ? 1 : 0}` +
-      `&camera=${state.cameraMode}&frame_version=5` +
+      `&camera=${state.cameraMode}&frame_version=6` +
       (advance && input.robotCommands.length ? `&robot_command=${input.robotCommands.shift()}` : "") +
       `&control_kind=${state.controlMode}` +
       `&steer=${state.controlMode ? mx.toFixed(4) : "0"}` +

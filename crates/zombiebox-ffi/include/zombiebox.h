@@ -296,6 +296,7 @@ bool zb_action_v2_deploy(ZbAction *run, int32_t x, int32_t y, uint8_t floor,
  * Status bytes: health, mode, behavior, flags. Exclusive run access required. */
 bool zb_action_robot_command(ZbAction *run, uint32_t command);
 bool zb_action_robot_status(const ZbAction *run, uint8_t out[4]);
+bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
 
 #ifdef __cplusplus
 }

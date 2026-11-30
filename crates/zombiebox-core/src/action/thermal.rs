@@ -327,6 +327,12 @@ impl ActionGame {
     fn step_fire(&mut self) {
         // Snapshot geometry and temperatures before committing any transfer. Only
         // loaded supported surfaces advance; off-window fuel and heat persist.
+        let wind = self.environment().wind;
+        let legacy_order = [(0i32, -1i32), (-1, 0), (1, 0), (0, 1)];
+        let mut wind_order = legacy_order;
+        wind_order.sort_by_key(|&(dx, dy)| {
+            -(wind.direction[0] as i32 * dx + wind.direction[1] as i32 * dy)
+        });
         let heated = self.elements.heated_tiles(100);
         let mut transfers = Vec::new();
         let mut debits = Vec::new();
@@ -398,7 +404,8 @@ impl ActionGame {
             }
             let z = resolve_tile_support(&self.stage, tile).0;
             let mut remaining = heat / 8;
-            for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+            let exposed = wind.speed_kmh > 0 && self.rain_exposed(tile);
+            for (dx, dy) in if exposed { wind_order } else { legacy_order } {
                 let next = Tile3D::new(tile.x + dx, tile.y + dy, tile.floor);
                 let Some(_) = self.spatial_cell(next) else {
                     continue;
@@ -424,7 +431,16 @@ impl ActionGame {
                     }
                 }
                 let difference = heat.saturating_sub(self.elements.sample(next).heat);
-                let amount = (difference / 16).min(remaining).min(12);
+                let projection = if exposed {
+                    wind.direction[0] as i32 * dx + wind.direction[1] as i32 * dy
+                } else {
+                    0
+                };
+                let bias = projection * i32::from(wind.speed_kmh.min(30)) / 600;
+                let scale = (100 + bias) as u32;
+                let base = (u32::from(difference / 16) * scale / 100) as u16;
+                let cap = (12 * scale / 100) as u16;
+                let amount = base.min(remaining).min(cap);
                 if amount > 0 {
                     remaining -= amount;
                     transfers.push((next, amount));
@@ -540,6 +556,40 @@ mod tests {
             facing: PropFacing::North,
             offset: Vec3::ZERO,
         }));
+    }
+
+    #[test]
+    fn county_wind_biases_exposed_fire_in_both_directions() {
+        let (mut game, trial) = ActionGame::rain_trial(42).unwrap();
+        game.rain_trial = false;
+        let source = trial.exposed;
+        let east = Tile3D::new(source.x + 1, source.y, source.floor);
+        let west = Tile3D::new(source.x - 1, source.y, source.floor);
+        assert!(game.rain_exposed(source));
+        for toward_east in [true, false] {
+            game.seed = (0..10000)
+                .find(|&seed| {
+                    let w = super::super::sample_county_environment(seed, 0).wind;
+                    w.direction[0] == if toward_east { 1000 } else { -1000 } && w.speed_kmh >= 10
+                })
+                .unwrap();
+            game.elements = Default::default();
+            game.deposit_heat(source, 200);
+            game.step_fire();
+            let e = game.element_sample(east).heat;
+            let w = game.element_sample(west).heat;
+            assert!(if toward_east { e > w } else { w > e }, "east={e} west={w}");
+            assert!(
+                e + w
+                    + game
+                        .element_sample(Tile3D::new(source.x, source.y - 1, source.floor))
+                        .heat
+                    + game
+                        .element_sample(Tile3D::new(source.x, source.y + 1, source.floor))
+                        .heat
+                    <= 25
+            );
+        }
     }
 
     #[test]

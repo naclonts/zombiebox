@@ -1486,7 +1486,7 @@ mod tests {
         let direct = renderer
             .render_offscreen_rgba8(&ctx, &camera, &lighting, &[], None)
             .unwrap();
-        lighting.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY;
+        lighting.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY | shading_flags::SUN_SHADOW;
         let shaded = renderer
             .render_offscreen_rgba8(&ctx, &camera, &lighting, &[], None)
             .unwrap();
