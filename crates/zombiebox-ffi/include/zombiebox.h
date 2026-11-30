@@ -172,6 +172,10 @@ enum ZbActionV2Status {
 #define ZB_SFX_VEHICLE_CRASH     (UINT64_C(1) << 29)
 #define ZB_SFX_VEHICLE_SKID      (UINT64_C(1) << 30)
 #define ZB_SFX_VEHICLE_IMPACT    (UINT64_C(1) << 31)
+/* Bit 32 is reserved for the Android UI click. Audio IDs are append-only. */
+#define ZB_SFX_ASSAULT_RIFLE_FIRE (UINT64_C(1) << 33)
+#define ZB_SFX_FUEL_PUMP_BLAST   (UINT64_C(1) << 34)
+#define ZB_SFX_FLAME_STREAM      (UINT64_C(1) << 35)
 
 typedef struct {
     float move_x;

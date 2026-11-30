@@ -19,6 +19,7 @@ def debugLoadout = providers.environmentVariable('ZOMBIEBOX_DEBUG_LOADOUT').orEl
 // The offline atlas and browser use the same renderer and controls.
 def surveyAssets = tasks.register('copyCountyAssets', Sync) {
     from(rustSources.dir('apps/web')) { include 'county.html', 'county.css', 'county.js', 'county-map.js' }
+    from(rustSources.dir('assets/audio')) { into 'audio' }
     into(layout.buildDirectory.dir('generated/zombiebox/surveyAssets'))
 }
 

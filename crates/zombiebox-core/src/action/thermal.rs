@@ -181,7 +181,7 @@ impl ActionGame {
             let pos = tile
                 .center()
                 .extend(resolve_tile_support(&self.stage, tile).0 + 0.7);
-            self.events.push(ActionEvent::RocketBlast {
+            self.events.push(ActionEvent::FuelPumpBlast {
                 at: pos,
                 floor: tile.floor,
                 radius: 2.5,
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(
             game.events
                 .iter()
-                .filter(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+                .filter(|e| matches!(e, ActionEvent::FuelPumpBlast { .. }))
                 .count(),
             1
         );
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(
             game.events
                 .iter()
-                .filter(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+                .filter(|e| matches!(e, ActionEvent::FuelPumpBlast { .. }))
                 .count(),
             1
         );
@@ -806,7 +806,7 @@ mod tests {
             !game
                 .events
                 .iter()
-                .any(|e| matches!(e, ActionEvent::RocketBlast { .. }))
+                .any(|e| matches!(e, ActionEvent::FuelPumpBlast { .. }))
         );
     }
 

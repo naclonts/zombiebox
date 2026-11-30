@@ -36,7 +36,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         HEAVY(48L, 255),
     }
 
-    private val bank: Array<ShortArray> = RetroSynth.buildBank()
+    private val assets = appContext.assets
     private val engineCycle = RetroSynth.motorcycleEngineCycle()
     private val ridingLevels = AtomicInteger(0)
     private val vibrator: Vibrator? = resolveVibrator(appContext)
@@ -134,7 +134,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         while (remaining != 0L) {
             val sfxId = remaining.countTrailingZeroBits()
             remaining = remaining and (remaining - 1L)
-            if (sfxId >= RetroSynth.SFX_UI_CLICK) continue
+            if (sfxId == RetroSynth.SFX_UI_CLICK || sfxId >= RetroSynth.SFX_COUNT) continue
 
             val gain = sfxBaseGain(sfxId)
             val pitch = if (sfxAllowsPitchJitter(sfxId)) nextPitchJitter() else 1.0f
@@ -213,6 +213,8 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     }
 
     private fun mixerLoop() {
+        // Decode the bundled samples off the UI thread before accepting voices.
+        val bank = SampleBank.load(assets)
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         } catch (_: SecurityException) {
@@ -511,8 +513,10 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         private fun sfxCooldownMs(sfxId: Int): Long = when (sfxId) {
             RetroSynth.SFX_UI_CLICK -> 28L
             RetroSynth.SFX_PISTOL_FIRE, RetroSynth.SFX_AXE_SWING -> 55L
+            RetroSynth.SFX_RIFLE_FIRE -> 45L
+            RetroSynth.SFX_FLAME_STREAM -> 90L
             RetroSynth.SFX_SHOTGUN_FIRE, RetroSynth.SFX_ROCKET_LAUNCH -> 90L
-            RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_STRUCTURAL_BREACH -> 85L
+            RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_FUEL_PUMP_EXPLOSION, RetroSynth.SFX_STRUCTURAL_BREACH -> 85L
             RetroSynth.SFX_MONSTER_ALERT -> 220L
             RetroSynth.SFX_MONSTER_HIT, RetroSynth.SFX_AXE_HIT_FLESH -> 45L
             RetroSynth.SFX_WOOD_SPLINTER, RetroSynth.SFX_STONE_THUD, RetroSynth.SFX_AXE_HIT_WOOD -> 50L
@@ -523,11 +527,11 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         }
 
         private fun sfxBaseGain(sfxId: Int): Float = when (sfxId) {
-            RetroSynth.SFX_EXPLOSION -> 1.15f
+            RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_FUEL_PUMP_EXPLOSION -> 1.15f
             RetroSynth.SFX_SHOTGUN_FIRE -> 1.05f
             RetroSynth.SFX_STRUCTURAL_BREACH -> 1.0f
             RetroSynth.SFX_ROCKET_LAUNCH, RetroSynth.SFX_BLOATER_BURST -> 0.95f
-            RetroSynth.SFX_PISTOL_FIRE, RetroSynth.SFX_PLAYER_HURT -> 0.90f
+            RetroSynth.SFX_PISTOL_FIRE, RetroSynth.SFX_RIFLE_FIRE, RetroSynth.SFX_PLAYER_HURT -> 0.90f
             RetroSynth.SFX_AXE_HIT_FLESH, RetroSynth.SFX_GLASS_SHATTER -> 0.85f
             RetroSynth.SFX_MONSTER_ALERT -> 0.65f
             RetroSynth.SFX_STAIRS_STEP, RetroSynth.SFX_WINDOW_CLIMB -> 0.65f
@@ -546,6 +550,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
 
         private fun hapticTierForSfx(sfxId: Int): HapticTier = when (sfxId) {
             RetroSynth.SFX_EXPLOSION,
+            RetroSynth.SFX_FUEL_PUMP_EXPLOSION,
             RetroSynth.SFX_STRUCTURAL_BREACH,
             RetroSynth.SFX_DEATH,
             RetroSynth.SFX_VEHICLE_CRASH,
@@ -559,6 +564,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
             -> HapticTier.MEDIUM
 
             RetroSynth.SFX_PISTOL_FIRE,
+            RetroSynth.SFX_RIFLE_FIRE,
             RetroSynth.SFX_AXE_SWING,
             RetroSynth.SFX_AXE_HIT_FLESH,
             RetroSynth.SFX_AXE_HIT_WOOD,

@@ -6,6 +6,13 @@ Thank you to the artists and maintainers who make these assets available for reu
 
 The following assets are released under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) (`CC0-1.0`). Attribution is voluntary and is provided here to thank creators and preserve provenance.
 
+### Ogrebane — Monster sound effects pack
+
+- Creator: Ogrebane
+- Source: [Monster sound effects pack](https://opengameart.org/content/monster-sound-effects-pack)
+- License: [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) (`CC0-1.0`)
+- Local files: `assets/audio/zombie-alert.wav`, `zombie-hurt.wav`, and `zombie-death.wav`, converted from `monster-1.wav`, `monster-3.wav`, and `monster-6.wav` respectively to mono, 22,050 Hz, 16-bit PCM WAV.
+
 ### Kenney — Furniture Kit 2.0
 
 - Creator: [Kenney](https://kenney.nl/)
@@ -77,6 +84,15 @@ Example attribution: "Zombie Walker" by vinish.dev (https://vinish.dev/free-3d-m
 When importing these assets, move the relevant entries to the included-assets section, record actual paths and modifications, verify the exact source license, and retain supplied copyright and attribution notices (including embedded GLB credits). Include the creator, source, license link, change notice and other required notices with source and compiled distributions. CC BY 4.0 does not require the game code to use that license; its conditions continue to apply to the covered assets and adaptations. Do not impose additional restrictions on recipients' exercise of their licensed rights.
 
 Other candidate assets mentioned in the prop asset catalog are not credited as included unless actually imported.
+
+## Sound effects — CC BY 3.0
+
+Michel Baradari created [Chaingun, pistol, rifle & shotgun shots](https://opengameart.org/content/chaingun-pistol-rifle-shotgun-shots) and [2 high quality explosions](https://opengameart.org/content/2-high-quality-explosions), licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) (`CC-BY-3.0`). Zombiebox converts these recordings to mono, 22,050 Hz, 16-bit PCM WAV. The weapon reports and rocket launch are also trimmed and faded.
+
+- Weapon recordings: `assets/audio/pistol.wav`, `shotgun.wav`, and `rifle.wav`.
+- Explosion recordings: `assets/audio/rocket-launch.wav`, `rocket.wav`, and `fuel-pump.wav`.
+
+The first-party `assets/audio/flame.wav` is synthesized filtered noise. See the [sound bank notes](assets/audio/README.md) for detailed attribution.
 
 ## Spot robot dog
 

@@ -270,9 +270,9 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ground;
     use crate::action::ai::damage_monster;
     use crate::action::{ActionGame, ActionInput, Stage};
-    use crate::Ground;
 
     fn pack(game: &ActionGame) -> &RoadPack {
         let Stage::County(county) = &game.stage else {

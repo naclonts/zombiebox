@@ -1,9 +1,11 @@
 use std::mem;
 
+#[cfg(test)]
+use zombiebox_core::{FloorTransition, Material, ProjectileKind};
+
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode,
-    FloorTransition, InteractPrompt, LookInput, Material, MotorcycleInput, ProjectileKind,
-    RideInput, RobotCommand, Tile3D, Vec2, Weapon,
+    InteractPrompt, LookInput, MotorcycleInput, RideInput, RobotCommand, Tile3D, Vec2, Weapon,
 };
 
 const TICK_UNIT: u64 = 1_000_000_000;
@@ -31,38 +33,37 @@ const ZB_V2_INDOORS: u16 = 1 << 6;
 const ZB_V2_DANGER_CLOSE: u16 = 1 << 7;
 const ZB_V2_READ_OPEN: u16 = 1 << 8;
 
+#[cfg(test)]
 const ZB_SFX_AXE_SWING: u64 = 1 << 0;
+#[cfg(test)]
 const ZB_SFX_AXE_HIT_FLESH: u64 = 1 << 1;
+#[cfg(test)]
 const ZB_SFX_AXE_HIT_WOOD: u64 = 1 << 2;
 const ZB_SFX_PISTOL_FIRE: u64 = 1 << 3;
+#[cfg(test)]
 const ZB_SFX_SHOTGUN_FIRE: u64 = 1 << 4;
-const ZB_SFX_ROCKET_LAUNCH: u64 = 1 << 5;
 const ZB_SFX_EXPLOSION: u64 = 1 << 6;
-const ZB_SFX_DRY_FIRE: u64 = 1 << 7;
-const ZB_SFX_RELOAD_START: u64 = 1 << 8;
-const ZB_SFX_RELOAD_FINISH: u64 = 1 << 9;
+#[cfg(test)]
 const ZB_SFX_GLASS_SHATTER: u64 = 1 << 10;
-const ZB_SFX_WOOD_SPLINTER: u64 = 1 << 11;
+#[cfg(test)]
 const ZB_SFX_STONE_THUD: u64 = 1 << 12;
+#[cfg(test)]
 const ZB_SFX_STREETLIGHT_BREAK: u64 = 1 << 13;
-const ZB_SFX_DOOR_TOGGLE: u64 = 1 << 14;
-const ZB_SFX_WINDOW_CLIMB: u64 = 1 << 15;
+#[cfg(test)]
 const ZB_SFX_STAIRS_STEP: u64 = 1 << 16;
+#[cfg(test)]
 const ZB_SFX_PICKUP: u64 = 1 << 17;
+#[cfg(test)]
 const ZB_SFX_MEDKIT_HEAL: u64 = 1 << 18;
-const ZB_SFX_WEAPON_SWITCH: u64 = 1 << 19;
-const ZB_SFX_MONSTER_ALERT: u64 = 1 << 20;
-const ZB_SFX_MONSTER_HIT: u64 = 1 << 21;
+#[cfg(test)]
 const ZB_SFX_MONSTER_DOWN: u64 = 1 << 22;
-const ZB_SFX_BLOATER_BURST: u64 = 1 << 23;
+#[cfg(test)]
 const ZB_SFX_SHOOTER_FIRE: u64 = 1 << 24;
-const ZB_SFX_PLAYER_HURT: u64 = 1 << 25;
+#[cfg(test)]
 const ZB_SFX_WIN: u64 = 1 << 26;
-const ZB_SFX_DEATH: u64 = 1 << 27;
+#[cfg(test)]
 const ZB_SFX_STRUCTURAL_BREACH: u64 = 1 << 28;
 const ZB_SFX_VEHICLE_CRASH: u64 = 1 << 29;
-const ZB_SFX_VEHICLE_SKID: u64 = 1 << 30;
-const ZB_SFX_VEHICLE_IMPACT: u64 = 1 << 31;
 
 const ZB_CONTROL_ON_FOOT: u8 = 0;
 const ZB_CONTROL_MOTORCYCLE: u8 = 1;
@@ -403,6 +404,14 @@ impl ZbAction {
         if out.interact_kind >= InteractPrompt::Mount as u8 {
             out.interact_kind = InteractPrompt::None as u8;
         }
+        // v2 exposes only the original 32 bits. Preserve their familiar
+        // weapon/explosion cues for events that gained dedicated v3 IDs.
+        if out.audio_events & zombiebox_core::SFX_ASSAULT_RIFLE_FIRE != 0 {
+            out.audio_events |= ZB_SFX_PISTOL_FIRE;
+        }
+        if out.audio_events & zombiebox_core::SFX_FUEL_PUMP_BLAST != 0 {
+            out.audio_events |= ZB_SFX_EXPLOSION;
+        }
         out.audio_events &= ZB_SFX_VEHICLE_CRASH - 1;
         out
     }
@@ -435,101 +444,7 @@ fn parse_select_weapon(value: i32) -> Result<Option<Weapon>, ()> {
 }
 
 fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
-    let mut mask = 0u64;
-    for event in events {
-        match *event {
-            ActionEvent::UnarmedShove { .. } => mask |= ZB_SFX_AXE_SWING,
-            ActionEvent::AxeSwing {
-                hit_flesh,
-                hit_solid,
-                ..
-            } => {
-                mask |= ZB_SFX_AXE_SWING;
-                if hit_flesh {
-                    mask |= ZB_SFX_AXE_HIT_FLESH;
-                }
-                if hit_solid {
-                    mask |= ZB_SFX_AXE_HIT_WOOD;
-                }
-            }
-            ActionEvent::ShotFired { weapon, .. } => {
-                mask |= match weapon {
-                    Weapon::Axe => ZB_SFX_AXE_SWING,
-                    Weapon::Pistol | Weapon::AssaultRifle => ZB_SFX_PISTOL_FIRE,
-                    Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
-                    Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
-                    Weapon::Flamethrower => 0,
-                };
-            }
-            ActionEvent::BulletTrace { .. }
-            | ActionEvent::Flame { .. }
-            | ActionEvent::ElectricShock { .. }
-            | ActionEvent::ThermalReaction { .. } => {}
-            ActionEvent::ProjectileLaunched { kind, .. } => {
-                mask |= match kind {
-                    ProjectileKind::Rocket => ZB_SFX_ROCKET_LAUNCH,
-                    ProjectileKind::ShooterBolt => ZB_SFX_SHOOTER_FIRE,
-                };
-            }
-            ActionEvent::RocketBlast { .. } => mask |= ZB_SFX_EXPLOSION,
-            ActionEvent::DryFire { .. } => mask |= ZB_SFX_DRY_FIRE,
-            ActionEvent::MaterialHit {
-                material,
-                destroyed,
-                light_changed,
-                ..
-            } => match material {
-                Material::Glass => mask |= ZB_SFX_GLASS_SHATTER,
-                Material::WoodLight | Material::WoodDoor | Material::TreeWood => {
-                    mask |= ZB_SFX_WOOD_SPLINTER;
-                }
-                Material::Drywall | Material::WoodSiding | Material::BrickMasonry => {
-                    mask |= ZB_SFX_STONE_THUD;
-                    if destroyed {
-                        mask |= ZB_SFX_STRUCTURAL_BREACH;
-                    }
-                }
-                Material::MetalPole => {
-                    if destroyed || light_changed {
-                        mask |= ZB_SFX_STREETLIGHT_BREAK;
-                    } else {
-                        mask |= ZB_SFX_STONE_THUD;
-                    }
-                }
-                Material::Flesh => mask |= ZB_SFX_MONSTER_HIT,
-                Material::None | Material::Caustic => {}
-            },
-            ActionEvent::StructuralCollapse { .. } => mask |= ZB_SFX_STRUCTURAL_BREACH,
-            ActionEvent::DoorToggled { .. } => mask |= ZB_SFX_DOOR_TOGGLE,
-            ActionEvent::WindowClimbed { .. } => mask |= ZB_SFX_WINDOW_CLIMB,
-            ActionEvent::Footstep { .. } | ActionEvent::ActorLanded { .. } => {}
-            ActionEvent::WeaponSwitched { .. } => mask |= ZB_SFX_WEAPON_SWITCH,
-            ActionEvent::ReloadStarted { .. } => mask |= ZB_SFX_RELOAD_START,
-            ActionEvent::ReloadCompleted { .. } => mask |= ZB_SFX_RELOAD_FINISH,
-            ActionEvent::Looted { .. } => mask |= ZB_SFX_PICKUP,
-            ActionEvent::Healed { .. } => mask |= ZB_SFX_MEDKIT_HEAL,
-            ActionEvent::MonsterAlerted { .. } => mask |= ZB_SFX_MONSTER_ALERT,
-            ActionEvent::MonsterTelegraph { .. } => {}
-            ActionEvent::MonsterHit { .. } => mask |= ZB_SFX_MONSTER_HIT,
-            ActionEvent::MonsterDown { .. } => mask |= ZB_SFX_MONSTER_DOWN,
-            ActionEvent::BloaterSwell { .. } => {}
-            ActionEvent::BloaterBurst { .. } => mask |= ZB_SFX_BLOATER_BURST,
-            ActionEvent::PlayerHurt { .. } => mask |= ZB_SFX_PLAYER_HURT,
-            ActionEvent::FloorChanged { via, .. } => {
-                mask |= match via {
-                    FloorTransition::Stairs => ZB_SFX_STAIRS_STEP,
-                    FloorTransition::WindowDrop => ZB_SFX_WINDOW_CLIMB,
-                    FloorTransition::Collapse => ZB_SFX_STRUCTURAL_BREACH,
-                };
-            }
-            ActionEvent::Died => mask |= ZB_SFX_DEATH,
-            ActionEvent::Won => mask |= ZB_SFX_WIN,
-            ActionEvent::VehicleCrash { .. } => mask |= ZB_SFX_VEHICLE_CRASH,
-            ActionEvent::VehicleSkidStarted { .. } => mask |= ZB_SFX_VEHICLE_SKID,
-            ActionEvent::VehicleImpact { .. } => mask |= ZB_SFX_VEHICLE_IMPACT,
-        }
-    }
-    mask
+    zombiebox_core::events_to_sfx_mask(events)
 }
 
 #[unsafe(no_mangle)]

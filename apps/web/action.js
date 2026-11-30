@@ -176,6 +176,59 @@
   let noiseBuffer = null;
   let engineOsc = null;
   let engineGain = null;
+  const sampleNames = {
+    3: "pistol", 4: "shotgun", 5: "rocket-launch", 6: "rocket",
+    20: "zombie-alert", 21: "zombie-hurt", 22: "zombie-death",
+    33: "rifle", 34: "fuel-pump", 35: "flame",
+  };
+  const sampleBuffers = new Map();
+  const activeSamples = new Set();
+  const sampleLoads = new Map();
+  let audioGeneration = 0;
+  // Fetch before the first gesture; decoding starts as soon as the context exists.
+  const sampleBytes = new Map(Object.values(sampleNames).map((name) => [name,
+    fetch(`/audio/${name}.wav`).then((response) => {
+      if (!response.ok) throw new Error(`Audio ${name}: ${response.status}`);
+      return response.arrayBuffer();
+    }).catch((error) => { console.warn("Could not load sound", name, error); return null; }),
+  ]));
+
+  function stopSamples() {
+    audioGeneration++;
+    for (const source of activeSamples) {
+      try { source.stop(); } catch {}
+    }
+    activeSamples.clear();
+  }
+
+  function loadSamples(ac) {
+    for (const [name, bytes] of sampleBytes) {
+      const load = bytes.then((data) => data ? ac.decodeAudioData(data) : null)
+        .then((buffer) => { if (buffer) sampleBuffers.set(name, buffer); return buffer; })
+        .catch((error) => { console.warn("Could not decode sound", name, error); return null; });
+      sampleLoads.set(name, load);
+    }
+  }
+
+  function playSample(ac, name) {
+    const generation = audioGeneration;
+    const requestedAt = performance.now();
+    const start = (buffer) => {
+      if (!buffer || generation !== audioGeneration || performance.now() - requestedAt > 150 ||
+          state.muted || !state.playing || document.hidden || ac.state !== "running") return;
+      const source = ac.createBufferSource();
+      const gain = ac.createGain();
+      source.buffer = buffer;
+      gain.gain.value = 0.55;
+      source.connect(gain).connect(ac.destination);
+      activeSamples.add(source);
+      source.onended = () => { activeSamples.delete(source); source.disconnect(); gain.disconnect(); };
+      source.start();
+    };
+    const buffer = sampleBuffers.get(name);
+    if (buffer) start(buffer);
+    else sampleLoads.get(name)?.then(start);
+  }
 
   function ensureAudio() {
     if (state.muted) return null;
@@ -183,6 +236,7 @@
     if (!Ctor) return null;
     if (!audioCtx) {
       audioCtx = new Ctor();
+      loadSamples(audioCtx);
       const length = Math.floor(audioCtx.sampleRate * 0.5);
       noiseBuffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
       const data = noiseBuffer.getChannelData(0);
@@ -227,11 +281,14 @@
     src.stop(t0 + dur + 0.01);
   }
 
-  function playSfxMask(lo) {
-    if (!lo || state.muted) return;
+  function playSfxMask(lo, hi) {
+    if ((!lo && !hi) || state.muted || !state.playing) return;
     const ac = audioCtx;
     if (!ac || ac.state !== "running") return;
-    const has = (bit) => ((lo >>> bit) & 1) !== 0;
+    const has = (bit) => bit < 32 ? ((lo >>> bit) & 1) !== 0 : ((hi >>> (bit - 32)) & 1) !== 0;
+    for (const [bit, name] of Object.entries(sampleNames)) {
+      if (has(Number(bit))) playSample(ac, name);
+    }
 
     if (has(0)) {
       playTone(ac, { type: "triangle", f0: 290, f1: 95, dur: 0.08, gain: 0.09 });
@@ -240,22 +297,6 @@
     if (has(1)) {
       playTone(ac, { type: "sawtooth", f0: 150, f1: 52, dur: 0.09, gain: 0.12 });
       playNoise(ac, { filterType: "lowpass", freq: 700, dur: 0.07, gain: 0.1 });
-    }
-    if (has(3)) {
-      playNoise(ac, { filterType: "bandpass", freq: 1650, q: 0.8, dur: 0.09, gain: 0.16 });
-      playTone(ac, { type: "triangle", f0: 340, f1: 68, dur: 0.1, gain: 0.14 });
-    }
-    if (has(4)) {
-      playNoise(ac, { filterType: "lowpass", freq: 1200, dur: 0.21, gain: 0.22 });
-      playTone(ac, { type: "sawtooth", f0: 195, f1: 40, dur: 0.18, gain: 0.16 });
-    }
-    if (has(5)) {
-      playNoise(ac, { filterType: "bandpass", freq: 620, q: 0.7, dur: 0.26, gain: 0.18 });
-      playTone(ac, { type: "sawtooth", f0: 170, f1: 75, dur: 0.24, gain: 0.13 });
-    }
-    if (has(6)) {
-      playNoise(ac, { filterType: "lowpass", freq: 520, dur: 0.38, gain: 0.28 });
-      playTone(ac, { type: "sawtooth", f0: 105, f1: 24, dur: 0.36, gain: 0.22 });
     }
     if (has(7)) {
       playTone(ac, { type: "square", f0: 880, f1: 420, dur: 0.03, gain: 0.07 });
@@ -285,12 +326,6 @@
       playTone(ac, { type: "sine", f0: 392, f1: 392, dur: 0.07, gain: 0.09 });
       playTone(ac, { type: "sine", f0: 523, f1: 523, dur: 0.07, gain: 0.09, delay: 0.06 });
       playTone(ac, { type: "sine", f0: 659, f1: 659, dur: 0.11, gain: 0.1, delay: 0.12 });
-    }
-    if (has(20)) {
-      playTone(ac, { type: "sawtooth", f0: 115, f1: 168, dur: 0.12, gain: 0.07 });
-    }
-    if (has(22)) {
-      playTone(ac, { type: "triangle", f0: 160, f1: 48, dur: 0.13, gain: 0.11 });
     }
     if (has(25)) {
       playTone(ac, { type: "sawtooth", f0: 165, f1: 58, dur: 0.16, gain: 0.15 });
@@ -736,6 +771,7 @@
     state.modalKind = kind;
     state.playing = false;
     releaseMouseLock();
+    if (kind !== "won" && kind !== "dead") stopSamples();
     syncEngineLoop({ controlKind: 0 });
     clearHeldInput();
     overlayEl.hidden = false;
@@ -938,6 +974,7 @@
     const audioLo = view.getUint32(8, true);
     const hud = {
       audioLo,
+      audioHi: view.getUint32(12, true),
       weatherCode: isV6 ? view.getUint8(78) : 0,
       weatherMonth: isV6 ? view.getUint8(79) : 0,
       weatherDay: isV6 ? view.getUint8(80) : 0,
@@ -1106,7 +1143,7 @@
         const prevFlags = state.hud ? state.hud.statusFlags : 0;
         updateHud(hud);
         if (advance) {
-          playSfxMask(hud.audioLo);
+          playSfxMask(hud.audioLo, hud.audioHi);
           const newlyWon = (hud.statusFlags & STATUS_WON) !== 0 && (prevFlags & STATUS_WON) === 0;
           const newlyDead = (hud.statusFlags & STATUS_DEAD) !== 0 && (prevFlags & STATUS_DEAD) === 0;
           if (newlyDead) {
@@ -1190,6 +1227,8 @@
   async function pauseGame() {
     if (!state.playing) return;
     state.playing = false;
+    stopSamples();
+    syncEngineLoop({ controlKind: 0 });
     clearHeldInput();
     await resetClock(state.runId);
     openModal("paused");
@@ -1200,6 +1239,8 @@
     const wasPlaying = state.playing;
     if (wasPlaying) {
       state.playing = false;
+      stopSamples();
+      syncEngineLoop({ controlKind: 0 });
       releaseMouseLock();
       clearHeldInput();
     }
@@ -1632,6 +1673,8 @@
   });
 
   window.addEventListener("blur", () => {
+    stopSamples();
+    syncEngineLoop({ controlKind: 0 });
     if (state.playing) {
       pauseGame();
     } else {
@@ -1641,6 +1684,8 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      stopSamples();
+      syncEngineLoop({ controlKind: 0 });
       if (state.playing) {
         pauseGame();
       } else {
@@ -1700,7 +1745,7 @@
 
   btnSound.addEventListener("click", () => {
     state.muted = !state.muted;
-    if (state.muted) syncEngineLoop({ controlKind: 0 });
+    if (state.muted) { stopSamples(); syncEngineLoop({ controlKind: 0 }); }
     btnSound.setAttribute("aria-pressed", String(state.muted));
     btnSound.setAttribute("aria-label", state.muted ? "Unmute sound" : "Mute sound");
     if (!state.muted) ensureAudio();

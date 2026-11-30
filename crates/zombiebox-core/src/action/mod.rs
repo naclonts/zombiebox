@@ -3,6 +3,7 @@
 
 mod actors;
 pub mod ai;
+pub mod audio;
 pub mod block;
 pub mod county;
 mod elements;
@@ -1604,7 +1605,8 @@ impl ActionGame {
         // Record any newly detonated blasts for 3D renderers.
         for ev in &self.events[ev_combat_start..] {
             match *ev {
-                ActionEvent::RocketBlast { at, floor, radius } => {
+                ActionEvent::RocketBlast { at, floor, radius }
+                | ActionEvent::FuelPumpBlast { at, floor, radius } => {
                     self.elements.deposit(
                         Tile3D::from_vec2(at.xy(), floor),
                         ROCKET_HEAT_PULSE,

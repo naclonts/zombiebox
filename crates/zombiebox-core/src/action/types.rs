@@ -949,6 +949,12 @@ pub enum ActionEvent {
         floor: Floor,
         radius: f32,
     },
+    /// Destruction of a fuel pump, kept distinct from a launched rocket impact.
+    FuelPumpBlast {
+        at: Vec3,
+        floor: Floor,
+        radius: f32,
+    },
     DryFire {
         weapon: Weapon,
     },

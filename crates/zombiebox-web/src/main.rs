@@ -12,10 +12,9 @@ use std::{
     time::Duration,
 };
 use zombiebox_core::{
-    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome,
-    Command, Direction, Event, FloorTransition, Game, Ground, LookInput, Material, MotorcycleInput,
-    Position, ProjectileKind, RideInput, RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon,
-    county_survey_json,
+    ACTION_TICKS_PER_SECOND, ActionGame, ActionInput, ActionMode, ActionOutcome, Command,
+    Direction, Event, Game, Ground, LookInput, MotorcycleInput, Position, RideInput, RobotCommand,
+    Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
 };
 use zombiebox_render3d::{CameraFrame, CameraMode, GpuContext, Presentation};
 
@@ -51,39 +50,6 @@ const ZB_V2_CAN_HEAL: u16 = 1 << 4;
 const ZB_V2_LOW_AMMO: u16 = 1 << 5;
 const ZB_V2_INDOORS: u16 = 1 << 6;
 const ZB_V2_DANGER_CLOSE: u16 = 1 << 7;
-
-const ZB_SFX_AXE_SWING: u64 = 1 << 0;
-const ZB_SFX_AXE_HIT_FLESH: u64 = 1 << 1;
-const ZB_SFX_AXE_HIT_WOOD: u64 = 1 << 2;
-const ZB_SFX_PISTOL_FIRE: u64 = 1 << 3;
-const ZB_SFX_SHOTGUN_FIRE: u64 = 1 << 4;
-const ZB_SFX_ROCKET_LAUNCH: u64 = 1 << 5;
-const ZB_SFX_EXPLOSION: u64 = 1 << 6;
-const ZB_SFX_DRY_FIRE: u64 = 1 << 7;
-const ZB_SFX_RELOAD_START: u64 = 1 << 8;
-const ZB_SFX_RELOAD_FINISH: u64 = 1 << 9;
-const ZB_SFX_GLASS_SHATTER: u64 = 1 << 10;
-const ZB_SFX_WOOD_SPLINTER: u64 = 1 << 11;
-const ZB_SFX_STONE_THUD: u64 = 1 << 12;
-const ZB_SFX_STREETLIGHT_BREAK: u64 = 1 << 13;
-const ZB_SFX_DOOR_TOGGLE: u64 = 1 << 14;
-const ZB_SFX_WINDOW_CLIMB: u64 = 1 << 15;
-const ZB_SFX_STAIRS_STEP: u64 = 1 << 16;
-const ZB_SFX_PICKUP: u64 = 1 << 17;
-const ZB_SFX_MEDKIT_HEAL: u64 = 1 << 18;
-const ZB_SFX_WEAPON_SWITCH: u64 = 1 << 19;
-const ZB_SFX_MONSTER_ALERT: u64 = 1 << 20;
-const ZB_SFX_MONSTER_HIT: u64 = 1 << 21;
-const ZB_SFX_MONSTER_DOWN: u64 = 1 << 22;
-const ZB_SFX_BLOATER_BURST: u64 = 1 << 23;
-const ZB_SFX_SHOOTER_FIRE: u64 = 1 << 24;
-const ZB_SFX_PLAYER_HURT: u64 = 1 << 25;
-const ZB_SFX_WIN: u64 = 1 << 26;
-const ZB_SFX_DEATH: u64 = 1 << 27;
-const ZB_SFX_STRUCTURAL_BREACH: u64 = 1 << 28;
-const ZB_SFX_VEHICLE_CRASH: u64 = 1 << 29;
-const ZB_SFX_VEHICLE_IMPACT: u64 = 1 << 30;
-const ZB_SFX_VEHICLE_SKID: u64 = 1 << 31;
 
 const INDEX: &str = include_str!("../../../apps/web/index.html");
 const ACTION_JS: &str = include_str!("../../../apps/web/action.js");
@@ -242,7 +208,7 @@ impl ActionSession {
                 fire_hold = false;
                 ride = None;
             }
-            frame_audio |= events_to_sfx_mask(self.game.events());
+            frame_audio |= zombiebox_core::events_to_sfx_mask(self.game.events());
             if let Some(renderer) = &mut self.renderer {
                 renderer.observe_tick(&self.game);
             }
@@ -534,6 +500,24 @@ fn static_route(path: &str) -> Vec<u8> {
 
 fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
     let (path, query) = path.split_once('?').map_or((path, ""), |(p, q)| (p, q));
+    let audio: Option<&'static [u8]> = match path {
+        "/audio/pistol.wav" => Some(include_bytes!("../../../assets/audio/pistol.wav")),
+        "/audio/shotgun.wav" => Some(include_bytes!("../../../assets/audio/shotgun.wav")),
+        "/audio/rocket-launch.wav" => {
+            Some(include_bytes!("../../../assets/audio/rocket-launch.wav"))
+        }
+        "/audio/rocket.wav" => Some(include_bytes!("../../../assets/audio/rocket.wav")),
+        "/audio/rifle.wav" => Some(include_bytes!("../../../assets/audio/rifle.wav")),
+        "/audio/flame.wav" => Some(include_bytes!("../../../assets/audio/flame.wav")),
+        "/audio/fuel-pump.wav" => Some(include_bytes!("../../../assets/audio/fuel-pump.wav")),
+        "/audio/zombie-alert.wav" => Some(include_bytes!("../../../assets/audio/zombie-alert.wav")),
+        "/audio/zombie-hurt.wav" => Some(include_bytes!("../../../assets/audio/zombie-hurt.wav")),
+        "/audio/zombie-death.wav" => Some(include_bytes!("../../../assets/audio/zombie-death.wav")),
+        _ => None,
+    };
+    if let Some(bytes) = audio {
+        return response_conn(200, "audio/wav", bytes, keep_alive);
+    }
     if path == "/api/scenarios" {
         return response_conn(
             200,
@@ -1506,104 +1490,6 @@ fn stick(x: f32, y: f32, camera: &CameraFrame) -> Vec2 {
     camera.map_stick_to_world(Vec2::new(x, y))
 }
 
-fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
-    let mut mask = 0u64;
-    for event in events {
-        match *event {
-            ActionEvent::UnarmedShove { .. } => mask |= ZB_SFX_AXE_SWING,
-            ActionEvent::AxeSwing {
-                hit_flesh,
-                hit_solid,
-                ..
-            } => {
-                mask |= ZB_SFX_AXE_SWING;
-                if hit_flesh {
-                    mask |= ZB_SFX_AXE_HIT_FLESH;
-                }
-                if hit_solid {
-                    mask |= ZB_SFX_AXE_HIT_WOOD;
-                }
-            }
-            ActionEvent::ShotFired { weapon, .. } => {
-                mask |= match weapon {
-                    Weapon::Axe => ZB_SFX_AXE_SWING,
-                    Weapon::Pistol | Weapon::AssaultRifle => ZB_SFX_PISTOL_FIRE,
-                    Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
-                    Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
-                    Weapon::Flamethrower => 0,
-                };
-            }
-            ActionEvent::BulletTrace { .. }
-            | ActionEvent::Flame { .. }
-            | ActionEvent::ElectricShock { .. }
-            | ActionEvent::ThermalReaction { .. } => {}
-            ActionEvent::ProjectileLaunched { kind, .. } => {
-                mask |= match kind {
-                    ProjectileKind::Rocket => ZB_SFX_ROCKET_LAUNCH,
-                    ProjectileKind::ShooterBolt => ZB_SFX_SHOOTER_FIRE,
-                };
-            }
-            ActionEvent::RocketBlast { .. } => mask |= ZB_SFX_EXPLOSION,
-            ActionEvent::DryFire { .. } => mask |= ZB_SFX_DRY_FIRE,
-            ActionEvent::MaterialHit {
-                material,
-                destroyed,
-                light_changed,
-                ..
-            } => match material {
-                Material::Glass => mask |= ZB_SFX_GLASS_SHATTER,
-                Material::WoodLight | Material::WoodDoor | Material::TreeWood => {
-                    mask |= ZB_SFX_WOOD_SPLINTER;
-                }
-                Material::Drywall | Material::WoodSiding | Material::BrickMasonry => {
-                    mask |= ZB_SFX_STONE_THUD;
-                    if destroyed {
-                        mask |= ZB_SFX_STRUCTURAL_BREACH;
-                    }
-                }
-                Material::MetalPole => {
-                    if destroyed || light_changed {
-                        mask |= ZB_SFX_STREETLIGHT_BREAK;
-                    } else {
-                        mask |= ZB_SFX_STONE_THUD;
-                    }
-                }
-                Material::Flesh => mask |= ZB_SFX_MONSTER_HIT,
-                Material::None | Material::Caustic => {}
-            },
-            ActionEvent::StructuralCollapse { .. } => mask |= ZB_SFX_STRUCTURAL_BREACH,
-            ActionEvent::DoorToggled { .. } => mask |= ZB_SFX_DOOR_TOGGLE,
-            ActionEvent::WindowClimbed { .. } => mask |= ZB_SFX_WINDOW_CLIMB,
-            ActionEvent::Footstep { .. } | ActionEvent::ActorLanded { .. } => {}
-            ActionEvent::WeaponSwitched { .. } => mask |= ZB_SFX_WEAPON_SWITCH,
-            ActionEvent::ReloadStarted { .. } => mask |= ZB_SFX_RELOAD_START,
-            ActionEvent::ReloadCompleted { .. } => mask |= ZB_SFX_RELOAD_FINISH,
-            ActionEvent::Looted { .. } => mask |= ZB_SFX_PICKUP,
-            ActionEvent::Healed { .. } => mask |= ZB_SFX_MEDKIT_HEAL,
-            ActionEvent::MonsterAlerted { .. } => mask |= ZB_SFX_MONSTER_ALERT,
-            ActionEvent::MonsterTelegraph { .. } => {}
-            ActionEvent::MonsterHit { .. } => mask |= ZB_SFX_MONSTER_HIT,
-            ActionEvent::MonsterDown { .. } => mask |= ZB_SFX_MONSTER_DOWN,
-            ActionEvent::BloaterSwell { .. } => {}
-            ActionEvent::BloaterBurst { .. } => mask |= ZB_SFX_BLOATER_BURST,
-            ActionEvent::PlayerHurt { .. } => mask |= ZB_SFX_PLAYER_HURT,
-            ActionEvent::FloorChanged { via, .. } => {
-                mask |= match via {
-                    FloorTransition::Stairs => ZB_SFX_STAIRS_STEP,
-                    FloorTransition::WindowDrop => ZB_SFX_WINDOW_CLIMB,
-                    FloorTransition::Collapse => ZB_SFX_STRUCTURAL_BREACH,
-                };
-            }
-            ActionEvent::Died => mask |= ZB_SFX_DEATH,
-            ActionEvent::Won => mask |= ZB_SFX_WIN,
-            ActionEvent::VehicleCrash { .. } => mask |= ZB_SFX_VEHICLE_CRASH,
-            ActionEvent::VehicleSkidStarted { .. } => mask |= ZB_SFX_VEHICLE_SKID,
-            ActionEvent::VehicleImpact { .. } => mask |= ZB_SFX_VEHICLE_IMPACT,
-        }
-    }
-    mask
-}
-
 fn command(b: u8) -> Option<Command> {
     Some(match b {
         b'.' => Command::Wait,
@@ -1756,7 +1642,10 @@ mod tests {
         assert_eq!(&v7[..4], b"ZBF7");
         assert_eq!(&v7[4..86], &v6[4..86]);
         let hud = game.hud();
-        assert_eq!(u16::from_le_bytes([v7[86], v7[87]]), hud.rifle_reserve + u16::from(hud.rifle_mag));
+        assert_eq!(
+            u16::from_le_bytes([v7[86], v7[87]]),
+            hud.rifle_reserve + u16::from(hud.rifle_mag)
+        );
         assert_eq!(&v7[88..], &pixels);
     }
 
@@ -2280,6 +2169,7 @@ mod tests {
             ("/legacy", "text/html"),
             ("/legacy.html", "text/html"),
             ("/county.html", "text/html"),
+            ("/audio/fuel-pump.wav", "audio/wav"),
         ] {
             let resp = static_route(path);
             let (head, body) = split_http_response(&resp);
@@ -2288,6 +2178,9 @@ mod tests {
             assert!(head.contains("Connection: keep-alive"), "{path}");
             assert!(!body.is_empty(), "{path}");
         }
+        let audio_response = static_route("/audio/fuel-pump.wav");
+        let (_, wav) = split_http_response(&audio_response);
+        assert!(wav.starts_with(b"RIFF"));
     }
 
     #[test]

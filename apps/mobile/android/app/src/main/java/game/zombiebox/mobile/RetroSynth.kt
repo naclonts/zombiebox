@@ -47,7 +47,10 @@ internal object RetroSynth {
     const val SFX_VEHICLE_SKID = 30
     const val SFX_VEHICLE_IMPACT = 31
     const val SFX_UI_CLICK = 32
-    const val SFX_COUNT = 33
+    const val SFX_RIFLE_FIRE = 33
+    const val SFX_FUEL_PUMP_EXPLOSION = 34
+    const val SFX_FLAME_STREAM = 35
+    const val SFX_COUNT = 36
 
     private const val TWO_PI = (2.0 * PI).toFloat()
 
@@ -86,6 +89,9 @@ internal object RetroSynth {
             SFX_VEHICLE_SKID -> synthVehicleSkid()
             SFX_VEHICLE_IMPACT -> synthStoneThud()
             SFX_UI_CLICK -> synthUiClick()
+            SFX_RIFLE_FIRE -> synthPistolFire()
+            SFX_FUEL_PUMP_EXPLOSION -> synthExplosion()
+            SFX_FLAME_STREAM -> synthRocketLaunch()
             else -> ShortArray(1)
         }
     }

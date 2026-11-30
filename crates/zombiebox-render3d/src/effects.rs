@@ -152,7 +152,8 @@ impl Effects {
                 ActionEvent::MonsterDown { at, floor, .. } => {
                     self.add(at, floor, [0.50, 0.07, 0.06, 1.0], 0.35, 0.17)
                 }
-                ActionEvent::RocketBlast { at, floor, radius } => {
+                ActionEvent::RocketBlast { at, floor, radius }
+                | ActionEvent::FuelPumpBlast { at, floor, radius } => {
                     self.add(
                         at,
                         floor,
