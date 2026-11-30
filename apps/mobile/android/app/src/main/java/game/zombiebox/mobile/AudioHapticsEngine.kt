@@ -27,7 +27,7 @@ import kotlin.math.sin
  *
  * - Lock-free 64-slot SPSC ring buffer (zero UI-thread blocking, zero allocs in triggerSimEvents)
  * - 12-voice 16.16 fixed-point pitch-varied mixer with smooth master gain ramp & soft-clipper
- * - Single low-latency MODE_STREAM AudioTrack that auto-pauses & parks after ~1.5s of silence
+ * - Single low-latency MODE_STREAM AudioTrack kept warm; the mixer parks after ~1.5s of silence
  * - 4-tier Android haptics (TICK, LIGHT, MEDIUM, HEAVY) with API 24-36 compatibility
  */
 internal class AudioHapticsEngine private constructor(appContext: Context) {
@@ -71,6 +71,18 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     private var lastHapticTier = HapticTier.NONE
     private var rngState = 0x5EED_CAFE
 
+    // Decode recordings while the synthesized bank keeps the first shots
+    // responsive. The mixer swaps to the recorded bank when loading finishes.
+    private val fallbackBank: Array<ShortArray> = RetroSynth.buildBank()
+    @Volatile
+    private var bank: Array<ShortArray> = fallbackBank
+    private val sampleLoader: Thread = Thread({
+        bank = SampleBank.load(assets, fallbackBank.copyOf())
+    }, "zombiebox-audio-samples").apply {
+        isDaemon = true
+        start()
+    }
+
     // Mixer thread & AudioTrack (owned by mixer thread; trackLock guards state transitions).
     private var audioTrack: AudioTrack? = null
     private var trackPlaying = false
@@ -87,6 +99,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
 
     fun resume() {
         suspended.set(false)
+        LockSupport.unpark(mixerThread)
     }
 
     fun suspend() {
@@ -233,8 +246,6 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     }
 
     private fun mixerLoop() {
-        // Decode the bundled samples off the UI thread before accepting voices.
-        val bank = SampleBank.load(assets)
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         } catch (_: SecurityException) {
@@ -331,7 +342,8 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
             if (mounted) activeCount++
 
             if (activeCount == 0 && silentSamples >= IDLE_SILENCE_SAMPLES) {
-                pauseTrackIfIdle()
+                // Keep the track playing while the game is active. Pausing and
+                // flushing here makes the next shot wait for a track restart.
                 // Double-check ring before parking to prevent missed wakeups.
                 if (ringHead.get() == ringTail.get() && ridingLevels.get() == 0) {
                     LockSupport.park()
@@ -347,6 +359,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
             }
 
             val targetGain = if (sfxMuted) 0f else (sfxVolumePct / 100f)
+            val activeBank = bank
             for (i in 0 until CHUNK_SAMPLES) {
                 currentMasterGain += (targetGain - currentMasterGain) * GAIN_SLEW_ALPHA
                 var acc = 0f
@@ -368,7 +381,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                 for (v in 0 until MAX_VOICES) {
                     val sfxId = voiceSfx[v]
                     if (sfxId < 0) continue
-                    val buf = bank[sfxId]
+                    val buf = activeBank[sfxId]
                     val posFP = voicePosFP[v]
                     val idx = posFP ushr 16
                     if (idx >= buf.size) {
@@ -443,21 +456,6 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                 }
             }
             return track
-        }
-    }
-
-    private fun pauseTrackIfIdle() {
-        synchronized(trackLock) {
-            val track = audioTrack
-            if (track != null && trackPlaying) {
-                try {
-                    track.pause()
-                    track.flush()
-                } catch (_: IllegalStateException) {
-                    resetBrokenTrackLocked()
-                }
-                trackPlaying = false
-            }
         }
     }
 

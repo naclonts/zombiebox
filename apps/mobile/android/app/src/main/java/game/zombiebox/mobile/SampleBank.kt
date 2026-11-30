@@ -20,8 +20,11 @@ internal object SampleBank {
         RetroSynth.SFX_FLAME_STREAM to "flame.wav",
     )
 
-    fun load(assets: AssetManager): Array<ShortArray> {
-        val bank = RetroSynth.buildBank()
+    /**
+     * Decode every recorded sample into [bank]. The caller owns the array, so
+     * the mixer can keep using the synthesized fallback until this completes.
+     */
+    fun load(assets: AssetManager, bank: Array<ShortArray>): Array<ShortArray> {
         for ((id, file) in files) {
             try {
                 bank[id] = decode(assets.open("audio/$file").use { it.readBytes() })

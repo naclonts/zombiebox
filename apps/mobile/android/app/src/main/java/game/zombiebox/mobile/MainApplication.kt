@@ -17,6 +17,9 @@ class MainApplication : Application(), ReactApplication {
 
     override fun onCreate() {
         super.onCreate()
+        // Start decoding the recorded SFX at process launch instead of on the
+        // first shot after the county surface mounts.
+        AudioHapticsEngine.getInstance(this)
         loadReactNative(this)
     }
 }

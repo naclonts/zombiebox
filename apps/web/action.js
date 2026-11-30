@@ -249,25 +249,45 @@
     else sampleLoads.get(name)?.then(start);
   }
 
-  function ensureAudio() {
-    if (state.muted) return null;
+  function createAudioContext() {
+    if (audioCtx) return audioCtx;
     const Ctor = window.AudioContext || window.webkitAudioContext;
     if (!Ctor) return null;
-    if (!audioCtx) {
-      audioCtx = new Ctor();
-      loadSamples(audioCtx);
-      const length = Math.floor(audioCtx.sampleRate * 0.5);
-      noiseBuffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
-      const data = noiseBuffer.getChannelData(0);
-      for (let i = 0; i < length; i++) {
-        data[i] = Math.random() * 2 - 1;
+    try {
+      // Keep the output path interactive so recorded reports are not delayed by
+      // a playback-sized latency hint.
+      audioCtx = new Ctor({ latencyHint: "interactive" });
+    } catch {
+      try {
+        audioCtx = new Ctor();
+      } catch {
+        audioCtx = null;
+        return null;
       }
     }
-    if (audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
+    loadSamples(audioCtx);
+    const length = Math.floor(audioCtx.sampleRate * 0.5);
+    noiseBuffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
     }
     return audioCtx;
   }
+
+  function ensureAudio() {
+    if (state.muted) return null;
+    const ac = createAudioContext();
+    if (!ac) return null;
+    if (ac.state === "suspended") {
+      ac.resume().catch(() => {});
+    }
+    return ac;
+  }
+
+  // Decode the recorded samples while the opening screen is up. The context can
+  // be created suspended before a gesture; ensureAudio resumes it on input.
+  if (!state.muted) createAudioContext();
 
   function playTone(ac, { type = "triangle", f0, f1, dur, gain = 0.12, delay = 0, pan = null, cutoff = 0 }) {
     const t0 = ac.currentTime + delay;
