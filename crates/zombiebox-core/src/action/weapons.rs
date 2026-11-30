@@ -165,6 +165,21 @@ pub const WEAPON_SPECS: [WeaponSpec; Weapon::COUNT] = [
         move_speed_mult: 0.9,
         fire_noise_radius: 6.0,
     },
+    WeaponSpec {
+        weapon: Weapon::AssaultRifle,
+        fire_cooldown: 8,
+        mag_capacity: 24,
+        max_reserve: 120,
+        reload_mode: ReloadMode::Magazine,
+        reload_ticks: 65,
+        range: 10.5,
+        pellets: 1,
+        monster_damage: 2,
+        knockback: 0.08,
+        hitstun_ticks: 5,
+        move_speed_mult: 0.96,
+        fire_noise_radius: 12.0,
+    },
 ];
 
 #[inline]
@@ -226,6 +241,8 @@ impl Inventory {
                 if spec.mag_capacity > 0 {
                     let starting_ammo = if spec.weapon == Weapon::Flamethrower {
                         100
+                    } else if spec.weapon == Weapon::AssaultRifle {
+                        48
                     } else {
                         STARTING_AMMO
                     };
@@ -281,6 +298,14 @@ impl Inventory {
             newly_unlocked == Some(Weapon::Flamethrower)
                 || (loot.weapon == Some(Weapon::Flamethrower)
                     && self.mag[Weapon::Flamethrower.slot()] == 0),
+        );
+
+        self.add_ammo(
+            Weapon::AssaultRifle,
+            loot.rifle_ammo,
+            newly_unlocked == Some(Weapon::AssaultRifle)
+                || (loot.weapon == Some(Weapon::AssaultRifle)
+                    && self.mag[Weapon::AssaultRifle.slot()] == 0),
         );
 
         if loot.medkits > 0 {
@@ -704,7 +729,7 @@ pub(crate) fn try_fire_or_swing_3d(
     });
 
     match weapon {
-        Weapon::Pistol => {
+        Weapon::Pistol | Weapon::AssaultRifle => {
             world.register_dynamic_flash(muzzle_pos + aim_dir3 * 0.35, player.floor, 3.2, 130, 3);
             noises.push(NoiseEvent {
                 origin: player_body.position.xy(),
@@ -726,7 +751,7 @@ pub(crate) fn try_fire_or_swing_3d(
                 noises,
             );
             events.push(ActionEvent::BulletTrace {
-                weapon: Weapon::Pistol,
+                weapon,
                 from: muzzle_pos,
                 to: hit.end_pos,
                 hit_normal: hit.hit_normal,

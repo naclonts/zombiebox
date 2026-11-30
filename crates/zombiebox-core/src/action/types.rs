@@ -632,16 +632,18 @@ pub enum Weapon {
     Shotgun = 2,
     RocketLauncher = 3,
     Flamethrower = 4,
+    AssaultRifle = 5,
 }
 
 impl Weapon {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Axe,
         Self::Pistol,
         Self::Shotgun,
         Self::RocketLauncher,
         Self::Flamethrower,
+        Self::AssaultRifle,
     ];
 
     pub const fn slot(self) -> usize {
@@ -659,6 +661,7 @@ impl Weapon {
             2 => Some(Self::Shotgun),
             3 => Some(Self::RocketLauncher),
             4 => Some(Self::Flamethrower),
+            5 => Some(Self::AssaultRifle),
             _ => None,
         }
     }
@@ -679,6 +682,7 @@ pub struct CacheLoot {
     pub shotgun_ammo: u16,
     pub rockets: u16,
     pub flame_fuel: u16,
+    pub rifle_ammo: u16,
     pub medkits: u8,
 }
 
@@ -1108,6 +1112,8 @@ pub struct ActionHud {
     pub rocket_reserve: u16,
     pub flamethrower_mag: u8,
     pub flamethrower_reserve: u16,
+    pub rifle_mag: u8,
+    pub rifle_reserve: u16,
     pub reloading: bool,
     pub can_reload: bool,
     pub reload_progress: u8, // 0..=100

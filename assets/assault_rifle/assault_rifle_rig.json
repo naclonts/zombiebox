@@ -1,0 +1,176 @@
+{
+  "name": "assault_rifle",
+  "coordinate_system": {
+    "up": "+Y",
+    "forward": "+Z",
+    "character_left": "+X",
+    "units": "survivor-relative",
+    "origin": "right hand grip"
+  },
+  "root": "root",
+  "triangle_count": 1412,
+  "nodes": {
+    "receiver": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "handguard": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "stock": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "pistol_grip": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "trigger_guard": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "magazine": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.053,
+        0.177
+      ],
+      "role": "reload"
+    },
+    "action": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.128,
+        0.082
+      ],
+      "role": "action"
+    },
+    "barrel_shroud": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "top_rail": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "optic": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "front_sight": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.015,
+        0.06
+      ],
+      "role": "body"
+    },
+    "socket_grip_R": {
+      "parent": "root",
+      "translation": [
+        0,
+        0,
+        0
+      ],
+      "role": "socket"
+    },
+    "socket_grip_L": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.06,
+        0.343
+      ],
+      "role": "socket"
+    },
+    "socket_muzzle": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.12,
+        0.564
+      ],
+      "role": "socket"
+    },
+    "socket_shoulder": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.084,
+        -0.308
+      ],
+      "role": "socket"
+    },
+    "socket_eject": {
+      "parent": "root",
+      "translation": [
+        -0.049,
+        0.128,
+        0.124
+      ],
+      "role": "socket"
+    },
+    "socket_optic": {
+      "parent": "root",
+      "translation": [
+        0.0,
+        0.196,
+        0.119
+      ],
+      "role": "socket"
+    },
+    "socket_sling": {
+      "parent": "root",
+      "translation": [
+        0.043,
+        0.137,
+        -0.034
+      ],
+      "role": "socket"
+    }
+  }
+}

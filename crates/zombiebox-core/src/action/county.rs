@@ -297,7 +297,7 @@ impl CountyStage {
 
         // Starter supplies follow the furnished starter house when it replaces
         // the legacy parcel, whose cache sites are no longer generated.
-        if world.fixture() == crate::CountyFixture::ResidentialStreet
+        let starter_entry = if world.fixture() == crate::CountyFixture::ResidentialStreet
             && let Some(plan) = world.fixture_plan()
             && let Some(starter) = plan.structures.first()
         {
@@ -325,10 +325,27 @@ impl CountyStage {
                     },
                 );
             }
+            Some(entry)
         } else if let Some((_, ref starter_b)) = nearest_res {
             stage.setup_starter_gear(starter_b, wake);
-        }
+            Some(starter_b.entry)
+        } else {
+            None
+        };
 
+        if let Some(entry) = starter_entry {
+            if let Some(position) = stage.find_starter_supply_tile(entry, wake) {
+                stage.add_starter_cache(
+                    (1 << 63) | 3,
+                    position,
+                    CacheLoot {
+                        weapon: Some(Weapon::AssaultRifle),
+                        rifle_ammo: 72,
+                        ..CacheLoot::default()
+                    },
+                );
+            }
+        }
         stage.rebuild_window_buildings();
 
         let mut active_monsters = Vec::new();
@@ -3709,6 +3726,60 @@ mod tests {
             .collect();
         props.sort_by_key(|anchor| anchor.anchor_uid);
         (info, cells, props)
+    }
+
+    #[test]
+    fn starter_rifle_is_reachable_reproducible_and_persists_in_both_county_paths() {
+        use std::collections::{HashSet, VecDeque};
+
+        for fixture in [CountyFixture::ResidentialStreet, CountyFixture::None] {
+            let world = World::with_fixture(42, fixture);
+            let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+            let (replay, _, _) = CountyStage::new(&world, 42);
+            let rifle = stage
+                .caches()
+                .iter()
+                .find(|cache| cache.loot.weapon == Some(Weapon::AssaultRifle))
+                .expect("starter rifle");
+            let (id, target) = (rifle.id, rifle.pos);
+            assert_eq!(rifle.loot.rifle_ammo, 72);
+            assert_eq!(
+                replay
+                    .caches()
+                    .iter()
+                    .find(|cache| cache.id == id)
+                    .unwrap()
+                    .pos,
+                target
+            );
+            assert!(stage.circle_walkable_world_pos(target.center(), 0, PLAYER_COLLISION_RADIUS));
+            let mut visited = HashSet::from([spawn]);
+            let mut queue = VecDeque::from([spawn]);
+            while let Some(tile) = queue.pop_front() {
+                if tile == target {
+                    break;
+                }
+                for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let next = Tile3D::new(tile.x + dx, tile.y + dy, 0);
+                    if !visited.contains(&next) && stage.is_walkable_world(next, false) {
+                        visited.insert(next);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            assert!(
+                visited.contains(&target),
+                "{fixture:?}: rifle unreachable from spawn"
+            );
+            assert_eq!(
+                stage.take_cache(id).unwrap().weapon,
+                Some(Weapon::AssaultRifle)
+            );
+            let far = Position::new(target.x + CHUNK_SIZE * 12, target.y + CHUNK_SIZE * 12);
+            stage.sync_active_window(&world, far, &mut monsters);
+            stage.sync_active_window(&world, target.pos(), &mut monsters);
+            assert!(stage.take_cache(id).is_none());
+        }
     }
 
     #[test]

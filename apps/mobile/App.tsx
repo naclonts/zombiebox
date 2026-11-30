@@ -137,6 +137,7 @@ const WEAPON_SLOTS: ReadonlyArray<{
   {slot: 2, short: 'SHT', title: 'SHOTGUN'},
   {slot: 3, short: 'RKT', title: 'ROCKET'},
   {slot: 4, short: 'FLM', title: 'FLAMETHROWER'},
+  {slot: 5, short: 'RFL', title: 'ASSAULT RIFLE'},
 ];
 
 const menuContentByScenario: Record<
@@ -487,7 +488,8 @@ function Game() {
     if (slot === 1) return String(hud.pistolMag + hud.pistolReserve);
     if (slot === 2) return String(hud.shotgunMag + hud.shotgunReserve);
     if (slot === 3) return String(hud.rocketMag + hud.rocketReserve);
-    return String(hud.flameFuel);
+    if (slot === 4) return String(hud.flameFuel);
+    return String(hud.rifleAmmo);
   };
 
   const content = activeMenu ? (activeMenu === 'start' && selectedScenario

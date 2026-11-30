@@ -23,6 +23,7 @@ pub(crate) fn draw_first_person(
         ActorPart::Pistol => (0.382, 0.153),
         ActorPart::Shotgun | ActorPart::Flamethrower => (0.342, 0.183),
         ActorPart::RocketLauncher => (0.317, 0.204),
+        ActorPart::AssaultRifle => (0.342, 0.183),
         _ => return,
     };
     // In the authored rig, -X is the survivor's right and +Z points forward.

@@ -63,7 +63,8 @@ enum ZbWeapon {
     ZB_WEAPON_PISTOL = 1,
     ZB_WEAPON_SHOTGUN = 2,
     ZB_WEAPON_ROCKET = 3,
-    ZB_WEAPON_FLAMETHROWER = 4
+    ZB_WEAPON_FLAMETHROWER = 4,
+    ZB_WEAPON_ASSAULT_RIFLE = 5
 };
 
 #define ZB_WEAPON_NONE UINT8_C(255)
@@ -296,6 +297,7 @@ bool zb_action_v2_deploy(ZbAction *run, int32_t x, int32_t y, uint8_t floor,
  * Status bytes: health, mode, behavior, flags. Exclusive run access required. */
 bool zb_action_robot_command(ZbAction *run, uint32_t command);
 bool zb_action_robot_status(const ZbAction *run, uint8_t out[4]);
+uint16_t zb_action_rifle_ammo(const ZbAction *run);
 bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
 
 #ifdef __cplusplus

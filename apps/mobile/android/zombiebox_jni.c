@@ -74,7 +74,7 @@ JNIEXPORT void JNICALL Java_game_zombiebox_mobile_NativeGame_resetClockV2(
 
 static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction *run, const ZbActionFrameOutputV3 *frame) {
     const ZbActionFrameOutput *out = &frame->base;
-    jint packed[13];
+    jint packed[14];
     packed[0] = pack_u8x4(out->health, out->max_health, out->floor, out->equipped_weapon);
     packed[1] = pack_u8x4(out->owned_weapons_mask, out->active_mag, out->active_mag_cap,
                           out->reload_progress);
@@ -101,7 +101,8 @@ static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction 
     packed[12] = pack_u16x2(frame->speed_mph_x10, frame->condition_pct)
                | ((jint)frame->reserved << 24);
 
-    (*env)->SetIntArrayRegion(env, out_state, 0, 13, packed);
+    packed[13] = zb_action_rifle_ammo(run);
+    (*env)->SetIntArrayRegion(env, out_state, 0, (*env)->GetArrayLength(env, out_state) >= 14 ? 14 : 13, packed);
 }
 
 JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_locationV2(

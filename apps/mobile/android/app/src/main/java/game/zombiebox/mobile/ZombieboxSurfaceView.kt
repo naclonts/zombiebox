@@ -128,8 +128,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     private var lastEmittedFps = -1
 
     // Zero-allocation frame output and HUD diff state.
-    private val frameOut = IntArray(13)
-    private val lastHudOut = IntArray(14)
+    private val frameOut = IntArray(14)
+    private val lastHudOut = IntArray(15)
     private var hasLastHud = false
     private var currentRobotStatus = 0
     private var currentEnvironment = 0L
@@ -355,7 +355,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     }
 
     fun selectWeapon(slot: Int) {
-        if (canPlay() && !riding && !recovering && slot in 0..4) {
+        if (canPlay() && !riding && !recovering && slot in 0..5) {
             pendingSelectWeapon = slot
         }
     }
@@ -578,7 +578,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             pendingSelectWeapon = WEAPON_UNCHANGED
         }
         Runs.post {
-            val output = IntArray(13)
+            val output = IntArray(14)
             val handle = Runs.handle(this)
             if (!advance && handle != 0L) NativeGame.resetClockV2(handle)
             val ok = handle != 0L && NativeGame.frameSurface(
@@ -624,6 +624,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     private fun emitHudIfChanged() {
         if (id == NO_ID) return
         var changed = !hasLastHud ||
+            frameOut[13] != lastHudOut[14] ||
             currentRobotStatus != lastHudOut[11] ||
             currentEnvironment.toInt() != lastHudOut[12] ||
             (currentEnvironment ushr 32).toInt() != lastHudOut[13] ||
@@ -646,6 +647,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         lastHudOut[11] = currentRobotStatus
         lastHudOut[12] = currentEnvironment.toInt()
         lastHudOut[13] = (currentEnvironment ushr 32).toInt()
+        lastHudOut[14] = frameOut[13]
         hasLastHud = true
         lastEmittedFps = fpsValue
         dispatcher.dispatchEvent(
@@ -1369,6 +1371,7 @@ internal class HudChangedEvent(surfaceId: Int, viewId: Int, private val words: I
         putInt("pistolReserve", (w2 ushr 16) and 0xffff)
         putInt("shotgunReserve", w3 and 0xffff)
         putInt("flameFuel", words[7] ushr 16)
+        putInt("rifleAmmo", words[14])
         putInt("rocketReserve", (w3 ushr 16) and 0xffff)
         putInt("pistolMag", w4 and 0xff)
         putInt("shotgunMag", (w4 ushr 8) and 0xff)
