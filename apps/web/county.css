@@ -415,6 +415,9 @@ body {
   color: #78877b;
 }
 .floor-card,
+.key-scavenger {
+  background: #78bfff;
+}
 .ecology-card {
   border-top: 1px solid #39473d;
   margin-top: 11px;

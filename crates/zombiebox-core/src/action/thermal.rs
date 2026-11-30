@@ -17,7 +17,24 @@ const MIN_REACTIVE_HEAT: u16 = 140;
 impl ActionGame {
     pub(super) fn apply_elemental_flame(&mut self, from: Vec3, to: Vec3, floor: Floor) {
         self.elements.last_player_flame = Some(self.tick);
-        let player_center = self.player_body.position.xy();
+        self.apply_flame_from_caster(
+            from,
+            to,
+            floor,
+            self.player_body.position,
+            self.player.floor,
+        );
+    }
+
+    pub(super) fn apply_flame_from_caster(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        floor: Floor,
+        caster: Vec3,
+        caster_floor: Floor,
+    ) {
+        let player_center = caster.xy();
         let start = Tile3D::from_vec2(from.xy(), floor);
         let segment = to - from;
         let horizontal_length_squared = segment.xy().length_squared();
@@ -37,9 +54,7 @@ impl ActionGame {
             let offset = contact.center() - player_center;
             let dx = (offset.x.abs() - 0.5).max(0.0);
             let dy = (offset.y.abs() - 0.5).max(0.0);
-            if contact.floor != self.player.floor
-                || dx * dx + dy * dy > PLAYER_RADIUS * PLAYER_RADIUS
-            {
+            if contact.floor != caster_floor || dx * dx + dy * dy > PLAYER_RADIUS * PLAYER_RADIUS {
                 self.deposit_heat(contact, FLAME_HEAT_PULSE);
             }
         };
@@ -128,6 +143,27 @@ impl ActionGame {
                 pos: player.chest(),
                 melted: false,
             });
+        }
+
+        if let super::Stage::County(county) = &self.stage {
+            for person in county.local_scavengers(self.player.position) {
+                let target = CombatTarget::scavenger(
+                    person.id,
+                    person.pose,
+                    person.pose.position.extend(person.base_z),
+                );
+                if flesh.reacts(contact_heat(&self.elements, target)) {
+                    self.events.push(ActionEvent::ScavengerHurt {
+                        id: person.id,
+                        damage: 1,
+                    });
+                    self.events.push(ActionEvent::ThermalReaction {
+                        at: Tile3D::from_vec2(target.foot.xy(), target.pose.floor),
+                        pos: target.chest(),
+                        melted: false,
+                    });
+                }
+            }
         }
 
         if let Some(target) = CombatTarget::robot(&self.robot)
@@ -325,6 +361,10 @@ impl ActionGame {
     }
 
     fn step_fire(&mut self) {
+        let recent_humans = match &self.stage {
+            super::Stage::County(county) => county.local_scavengers(self.player.position),
+            _ => Vec::new(),
+        };
         // Snapshot geometry and temperatures before committing any transfer. Only
         // loaded supported surfaces advance; off-window fuel and heat persist.
         let wind = self.environment().wind;
@@ -429,6 +469,20 @@ impl ActionGame {
                     if dx * dx + dy * dy <= PLAYER_RADIUS * PLAYER_RADIUS {
                         continue;
                     }
+                }
+                if recent_humans.iter().any(|person| {
+                    person.pose.floor == next.floor
+                        && person
+                            .last_flame
+                            .is_some_and(|tick| self.tick.saturating_sub(tick) <= 5)
+                        && {
+                            let offset = next.center() - person.pose.position;
+                            let dx = (offset.x.abs() - 0.5).max(0.0);
+                            let dy = (offset.y.abs() - 0.5).max(0.0);
+                            dx * dx + dy * dy <= PLAYER_RADIUS * PLAYER_RADIUS
+                        }
+                }) {
+                    continue;
                 }
                 let difference = heat.saturating_sub(self.elements.sample(next).heat);
                 let projection = if exposed {

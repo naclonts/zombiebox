@@ -50,13 +50,14 @@ impl Effects {
         Self::default()
     }
     pub fn prepare(&mut self, frame: &FrameSnapshot, dt: f32) -> MeshBuffer {
-        self.prepare_with_muzzle(frame, dt, None)
+        self.prepare_with_muzzles(frame, dt, None, &[])
     }
-    pub(crate) fn prepare_with_muzzle(
+    pub(crate) fn prepare_with_muzzles(
         &mut self,
         frame: &FrameSnapshot,
         dt: f32,
         muzzle: Option<SimVec3>,
+        scavenger_muzzles: &[(u64, SimVec3)],
     ) -> MeshBuffer {
         let dt = if dt.is_finite() {
             dt.clamp(0.0, 0.1)
@@ -78,12 +79,26 @@ impl Effects {
         for event in &frame.events {
             match *event {
                 ActionEvent::ShotFired { muzzle, floor, .. }
-                | ActionEvent::SurvivorShot { muzzle, floor } => {
+                | ActionEvent::SurvivorShot { muzzle, floor }
+                | ActionEvent::ScavengerShot { muzzle, floor, .. } => {
                     self.add(muzzle, floor, [1.0, 0.73, 0.25, 1.0], 0.08, 0.13)
                 }
-                ActionEvent::Flame { from, to, floor } => {
-                    // Use the posed visual socket while retaining the authoritative hit endpoint.
-                    let from = muzzle
+                ActionEvent::Flame { from, to, floor }
+                | ActionEvent::ScavengerFlame {
+                    from, to, floor, ..
+                } => {
+                    // Each emitter uses its own posed socket, never the player socket.
+                    let socket = match *event {
+                        ActionEvent::Flame { .. } => muzzle,
+                        ActionEvent::ScavengerFlame { id, .. } => id.view_id().and_then(|id| {
+                            scavenger_muzzles
+                                .iter()
+                                .find(|(key, _)| *key == id)
+                                .map(|(_, p)| *p)
+                        }),
+                        _ => None,
+                    };
+                    let from = socket
                         .filter(|p| (*p - from).length() < 1.5 && (*p - to).length() > 0.01)
                         .unwrap_or(from);
                     // Segment at tile-scale so discovery gating cannot reveal a hidden room.
@@ -539,7 +554,7 @@ mod tests {
         assert_eq!(effects.flames.last().unwrap().to, to);
         let visual_muzzle = from + SimVec3::new(0.1, 0.1, 0.0);
         let mut aligned = Effects::new();
-        aligned.prepare_with_muzzle(&frame, 0.0, Some(visual_muzzle));
+        aligned.prepare_with_muzzles(&frame, 0.0, Some(visual_muzzle), &[]);
         assert_eq!(aligned.flames.first().unwrap().from, visual_muzzle);
         assert_eq!(aligned.flames.last().unwrap().to, to);
         assert!(

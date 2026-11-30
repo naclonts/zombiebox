@@ -116,6 +116,18 @@ static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction 
     (*env)->SetIntArrayRegion(env, out_state, 0, length >= 15 ? 15 + (jsize)cue_count : length, packed);
 }
 
+JNIEXPORT jbyteArray JNICALL Java_game_zombiebox_mobile_NativeGame_scavengerAtlas(
+    JNIEnv *env, jclass type, jlong handle) {
+    (void)type;
+    char *json = zb_action_scavenger_atlas((const ZbAction *)(intptr_t)handle);
+    if (!json) return NULL;
+    jsize length = (jsize)strlen(json);
+    jbyteArray bytes = (*env)->NewByteArray(env, length);
+    if (bytes) (*env)->SetByteArrayRegion(env, bytes, 0, length, (const jbyte *)json);
+    zb_survey_v1_free(json);
+    return bytes;
+}
+
 JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_locationV2(
     JNIEnv *env, jclass type, jlong handle, jintArray out_loc) {
     (void)type;

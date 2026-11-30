@@ -7,6 +7,7 @@ pub mod audio;
 pub mod block;
 pub mod county;
 mod elements;
+pub mod groups;
 mod objectives;
 mod precipitation;
 pub mod prop_catalog;
@@ -59,8 +60,7 @@ use objectives::ObjectiveDef;
 use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
-    compute_player_aim_3d, direct_player_aim_3d, is_rocket_danger_close_3d, step_projectiles_3d,
-    try_fire_or_swing_3d,
+    compute_player_aim_3d, direct_player_aim_3d, is_rocket_danger_close_3d,
 };
 
 pub const PLAYER_MAX_SPEED: f32 = 5.2;
@@ -835,7 +835,7 @@ impl ActionGame {
         if population {
             let reserved: Vec<_> = vehicle_spawns.iter().map(|vehicle| vehicle.tile).collect();
             county.install_road_packs(&world, spawn.pos(), &reserved, &mut monsters);
-            county.install_survivor_pack(&world, spawn.pos(), &reserved);
+            county.install_scavengers(&world, spawn.pos());
         }
         let zombies_total = county.total_monsters_spawned();
 
@@ -1310,6 +1310,7 @@ impl ActionGame {
         };
 
         county.sync_active_window(&self.world, dest.pos(), &mut self.monsters);
+        county.activate_scavengers(&self.world, dest.pos(), self.tick);
         let (dz, dsup, _) = resolve_tile_support(county.as_ref(), dest);
         self.player.position = dest.center();
         self.player.floor = dest.floor;
@@ -1441,10 +1442,6 @@ impl ActionGame {
                 self.sync_county_blueprint_readables();
             }
         }
-        let listener = self.player_eye_position();
-        if let Stage::County(county) = &mut self.stage {
-            county.step_survivor_pack(self.tick, listener, &mut self.monsters, &mut self.events);
-        }
 
         self.sync_robot_region();
 
@@ -1478,8 +1475,19 @@ impl ActionGame {
             self.resolve_interact(vehicle_interactions);
         }
 
-        let ev_combat_start = self.events.len();
+        if let Stage::County(county) = &mut self.stage {
+            county.step_scavengers(&self.world, focus, self.tick);
+        }
 
+        let ev_combat_start = self.events.len();
+        self.step_scavenger_combat();
+
+        let projectile_humans: Vec<_> = match &self.stage {
+            Stage::County(county) => county.local_scavengers(self.player.position).into_iter().map(|person| {
+                actors::CombatTarget::scavenger(person.id, person.pose, person.pose.position.extend(person.base_z))
+            }).collect(),
+            _ => Vec::new(),
+        };
         // 6. Firing / melee swing. A mode change in this tick suppresses carried fire.
         if start_mode == ControlMode::OnFoot
             && self.control_mode() == ControlMode::OnFoot
@@ -1492,7 +1500,7 @@ impl ActionGame {
                 hp: &mut self.prop_hp,
                 terrain_version: &mut self.prop_revision,
             };
-            try_fire_or_swing_3d(
+            weapons::player_fire_with_humans(
                 &mut combat,
                 &mut self.inventory,
                 self.player,
@@ -1505,6 +1513,7 @@ impl ActionGame {
                 self.tick,
                 &mut self.events,
                 &mut self.noises,
+                &projectile_humans,
             );
         }
 
@@ -1517,7 +1526,7 @@ impl ActionGame {
             terrain_version: &mut self.prop_revision,
         };
         let mut blast_impulse = Vec3::ZERO;
-        step_projectiles_3d(
+        weapons::step_projectiles_with_humans(
             &mut combat,
             &mut self.projectiles,
             self.player,
@@ -1531,6 +1540,7 @@ impl ActionGame {
             &mut self.events,
             &mut self.noises,
             Some(&mut self.robot),
+            &projectile_humans,
         );
         self.player_body.velocity += blast_impulse;
         if blast_impulse.z > 0.0 && self.player_body.motion.is_grounded() {
@@ -1550,6 +1560,13 @@ impl ActionGame {
         };
         propagate_noise(&combat, &mut self.monsters, &self.noises, &mut self.events);
 
+        self.ai.human_targets = match &self.stage {
+            Stage::County(county) => county.local_scavengers(self.player.position).into_iter().map(|person| {
+                actors::CombatTarget::scavenger(person.id, person.pose, person.pose.position.extend(person.base_z))
+            }).collect(),
+            _ => Vec::new(),
+        };
+        let npc_damage_start = ev_combat_start;
         // 10. Advance sight/sound-reactive AI, 3D pathfinding, and monster attacks.
         let mut combat = StageWithProps {
             stage: &mut self.stage,
@@ -1647,19 +1664,49 @@ impl ActionGame {
         let flame_pulses: Vec<_> = self.events[ev_combat_start..]
             .iter()
             .filter_map(|event| {
-                if let ActionEvent::Flame { from, to, floor } = *event {
-                    Some((from, to, floor))
-                } else {
-                    None
+                match *event {
+                    ActionEvent::Flame { from, to, floor } => Some((from, to, floor, None)),
+                    ActionEvent::ScavengerFlame { from, to, floor, emitter, .. } => Some((from, to, floor, Some(emitter))),
+                    _ => None,
                 }
             })
             .collect();
-        for (from, to, floor) in flame_pulses {
-            self.apply_elemental_flame(from, to, floor);
+        for (from, to, floor, emitter) in flame_pulses {
+            if let Some(emitter) = emitter {
+                self.apply_flame_from_caster(from, to, floor, emitter, floor);
+            } else {
+                self.apply_elemental_flame(from, to, floor);
+            }
         }
         self.step_elemental_targets();
         self.step_elemental_releases();
         self.process_collapses();
+
+        // Apply each committed hit and area blast once to stable human identities.
+        let mut human_damage = Vec::new();
+        for event in &self.events[npc_damage_start..] {
+            match *event {
+                ActionEvent::ScavengerHurt { id, damage } => human_damage.push((id, damage)),
+                ActionEvent::RocketBlast { at, radius, .. } | ActionEvent::FuelPumpBlast { at, radius, .. }
+                | ActionEvent::BloaterBurst { at, radius, .. } => {
+                    let core = if matches!(event, ActionEvent::BloaterBurst { .. }) { ai::BLOATER_BURST_CORE_RADIUS } else { weapons::ROCKET_SELF_CORE_RADIUS };
+                    for person in &projectile_humans {
+                        let z = at.z.clamp(person.foot.z + 0.15, person.foot.z + PLAYER_SHAPE.height - 0.15);
+                        let point = person.foot.with_z(z);
+                        let distance = at.distance(point);
+                        if distance <= radius && !weapons::is_blast_occluded_3d(&self.stage, at, point) {
+                            if let ActorId::Scavenger(id) = person.id {
+                                human_damage.push((id, if distance <= core { 2 } else { 1 }));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Stage::County(county) = &mut self.stage {
+            for (id, damage) in human_damage { county.damage_scavenger(id, damage); }
+        }
 
         // 11. Compact dead (non-swelling) monsters and check outcome.
         if let Stage::County(county) = &mut self.stage {
@@ -1684,6 +1731,97 @@ impl ActionGame {
         // 12. Update room-based LOS visibility.
         self.stage
             .update_visibility(self.player.position, self.player.floor);
+    }
+
+    fn step_scavenger_combat(&mut self) {
+        let people = match &self.stage {
+            Stage::County(county) => county.local_scavengers(self.player.position),
+            _ => return,
+        };
+        for person in &people {
+            let mut inventory = person.inventory.clone();
+            let mut hp = person.hp;
+            let mut local_events = Vec::new();
+            inventory.tick_timers(&mut local_events);
+            inventory.try_use_medkit_3d(&mut hp, 6, person.pose.position.extend(person.base_z), person.pose.floor, &mut local_events, &mut self.noises);
+            weapons::append_scavenger_events(person.id, person.pose.position.extend(person.base_z), local_events, &mut self.events);
+            let target = self.monsters.iter().filter(|m| m.is_targetable() && m.floor == person.pose.floor)
+                .min_by(|a,b| a.pos.distance(person.pose.position).total_cmp(&b.pos.distance(person.pose.position)))
+                .map(|m| (m.pos, m.body.position.z + m.spec().height * 0.5));
+            if let Some((target, target_z)) = target {
+                let delta = target - person.pose.position;
+                let distance = delta.length();
+                let weapon = [Weapon::AssaultRifle, Weapon::Pistol, Weapon::Shotgun, Weapon::Flamethrower, Weapon::RocketLauncher, Weapon::Axe]
+                    .into_iter().find(|w| inventory.has_weapon(*w) && distance <= weapon_spec(*w).range
+                        && (*w == Weapon::Axe || inventory.mag[w.slot()] > 0 || inventory.reserve[w.slot()] > 0));
+                if let Some(w) = weapon {
+                    inventory.select_weapon(w, &mut Vec::new());
+                } else if inventory.equipped.is_some_and(|w| w != Weapon::Axe
+                    && inventory.mag[w.slot()] == 0 && inventory.reserve[w.slot()] == 0) {
+                    if inventory.has_weapon(Weapon::Axe) { inventory.select_weapon(Weapon::Axe, &mut Vec::new()); }
+                    else { inventory.equipped = None; inventory.reload = None; }
+                }
+                let reach = inventory.equipped.map_or(weapons::UNARMED_SHOVE_RANGE, |w| weapon_spec(w).range);
+                let direction = delta.normalized();
+                let muzzle = person.pose.position.extend(person.base_z + WEAPON_MUZZLE_HEIGHT);
+                let target_point = target.extend(target_z);
+                let mut neutrals = Vec::with_capacity(people.len() + 2);
+                neutrals.push(actors::CombatTarget::player(self.player, self.player_body.position, PLAYER_SHAPE.radius));
+                neutrals.extend(people.iter().filter(|other| other.id != person.id).map(|other| {
+                    actors::CombatTarget::scavenger(other.id, other.pose, other.pose.position.extend(other.base_z))
+                }));
+                if let Some(robot) = actors::CombatTarget::robot(&self.robot) { neutrals.push(robot); }
+                // Predict against the same supported 3D bodies used by shot resolution.
+                let mut neutral = weapons::human_segment_hit(&neutrals, muzzle, target_point, 0.0).is_some();
+                if inventory.equipped == Some(Weapon::Flamethrower) {
+                    // The stream heats an area beyond the chosen infected, so also
+                    // check its full reach and width before committing fuel.
+                    let direction_3d = (target_point - muzzle).normalized();
+                    let end = muzzle + direction_3d * reach;
+                    neutral |= weapons::human_segment_hit(&neutrals, muzzle, end, 0.8).is_some();
+                }
+                if inventory.equipped == Some(Weapon::RocketLauncher) {
+                    let blast = weapons::ROCKET_BLAST_RADIUS + 1.0;
+                    neutral |= person.pose.position.extend(person.base_z).distance(target_point) < blast
+                        || neutrals.iter().any(|other| {
+                            let closest_z = target_point.z.clamp(other.foot.z, other.foot.z + other.shape.height);
+                            let closest = other.foot.xy().extend(closest_z);
+                            closest.distance(target_point) < blast + other.shape.radius
+                        });
+                }
+                let aim = target.extend(target_z) - muzzle;
+                let blocked = self.stage.raycast(Ray3::new(muzzle, aim.normalized()), aim.length())
+                    .is_some_and(|hit| hit.distance < aim.length() - 0.1);
+                if distance <= reach && distance > 0.01 && !neutral && !blocked {
+                    let pose = Pose { facing: direction, ..person.pose };
+                    let (_, support, _) = resolve_actor_support(&self.stage, pose.position, pose.floor);
+                    let body = BodyState::from_pose_2d(pose.position, direction, person.base_z, support);
+                    let pitch = (target_z - muzzle.z).atan2(distance);
+                    let mut combat = StageWithProps { stage: &mut self.stage, anchors: &self.prop_anchors,
+                        tile_index: &self.prop_tile_index, hp: &mut self.prop_hp, terrain_version: &mut self.prop_revision };
+                    let cooldown_before = inventory.fire_cooldown;
+                    weapons::scavenger_fire_3d(person.id, &mut combat, &mut inventory, pose, body, pitch, &neutrals,
+                        &mut self.monsters, &mut self.projectiles, &mut self.next_proj_id, self.seed, self.tick,
+                        &mut self.events, &mut self.noises);
+                    if cooldown_before == 0 && inventory.fire_cooldown > 0 {
+                        if let Stage::County(county) = &mut self.stage {
+                            county.mark_scavenger_firing(person.id, self.tick, direction);
+                            if inventory.equipped == Some(Weapon::Flamethrower) { county.mark_scavenger_flame(person.id, self.tick); }
+                        }
+                    }
+                }
+            } else if inventory.equipped.is_some_and(|weapon| {
+                weapon != Weapon::Axe && inventory.mag[weapon.slot()] == 0
+            }) {
+                // Reload between threats, using the same timer and cues.
+                let mut reload_events = Vec::new();
+                inventory.try_start_reload(&mut reload_events);
+                weapons::append_scavenger_events(person.id, person.pose.position.extend(person.base_z), reload_events, &mut self.events);
+            }
+            if let Stage::County(county) = &mut self.stage {
+                county.with_scavenger_state(person.id, |health, held| { *health = hp; *held = inventory; });
+            }
+        }
     }
 
     fn vehicle_contact_bodies(&self) -> Vec<VehicleContactBody> {
@@ -2995,6 +3133,16 @@ impl ActionGame {
                 }
             }
 
+            if let Stage::County(county) = &self.stage {
+                for person in county.local_scavengers(self.player.position) {
+                    if person.pose.position.distance(center) <= 0.72
+                        && (person.pose.floor == c.floor || (person.pose.floor > c.floor
+                            && !self.stage.has_floor(Tile3D::from_vec2(person.pose.position, person.pose.floor)))) {
+                        self.events.push(ActionEvent::ScavengerHurt { id: person.id, damage: 1 });
+                    }
+                }
+            }
+
             // Monsters caught above or under collapse.
             for m in &mut self.monsters {
                 if !m.is_alive() {
@@ -3490,9 +3638,17 @@ impl ActionGame {
             .collect()
     }
 
+    /// Debug atlas snapshot of retained, living scavengers and their bases.
+    pub fn scavenger_atlas_json(&self) -> String {
+        match &self.stage {
+            Stage::County(county) => county.scavenger_atlas_json(),
+            _ => String::from("{\"members\":[],\"homes\":[]}"),
+        }
+    }
+
     pub fn survivor_views(&self) -> Vec<SurvivorView> {
         match &self.stage {
-            Stage::County(county) => county.survivor_views(),
+            Stage::County(county) => county.scavenger_views(),
             Stage::Residential(_) => Vec::new(),
         }
     }
@@ -4710,7 +4866,7 @@ mod tests {
 
     #[test]
     fn craftsman_fridge_searches_without_chunk_rebuild_and_persists() {
-        let mut game = ActionGame::county(42);
+        let mut game = ActionGame::county_with_population(World::new(42), false);
         let structure = game
             .world
             .fixture_plan()
@@ -5021,7 +5177,8 @@ mod tests {
                         if delta.length() < 0.22 {
                             break;
                         }
-                        let interact = pos == door && !opened && delta.length() < 0.9;
+                        let interact = pos == door && !opened && delta.length() < 0.9
+                            && game.hud().interact_prompt == InteractPrompt::OpenDoor;
                         opened |= interact;
                         game.step(ActionInput {
                             interact,
@@ -5208,7 +5365,7 @@ mod tests {
             let tile = |u, v| {
                 Tile3D::from_pos(transform.local_to_world(crate::LocalCell::new(u, v, 0)), 0)
             };
-            let mut game = ActionGame::county_with_world(world);
+            let mut game = ActionGame::county_with_population(world, false);
 
             let walk = |game: &mut ActionGame, u, v| {
                 let target = tile(u, v).center();

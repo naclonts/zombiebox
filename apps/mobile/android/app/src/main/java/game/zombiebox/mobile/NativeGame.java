@@ -22,6 +22,7 @@ final class NativeGame {
     static native long createRainTrialV2(long seed);
     static native void destroyV2(long handle);
     static native void resetClockV2(long handle);
+    static native byte[] scavengerAtlas(long handle);
     static native boolean locationV2(long handle, int[] outLoc);
     static native boolean deployV2(long handle, int x, int y, int floor, int[] outResolved);
     static native boolean teleportV2(long handle, int x, int y, int floor, int[] outResolved);

@@ -2,6 +2,7 @@
 
 use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
+use crate::action::groups::{GroupId, GroupRoster};
 use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
 use crate::world::encounters::road_pack_route;
 use crate::{Position, World};
@@ -24,13 +25,11 @@ pub(super) fn is_any_road_pack(id: MonsterId) -> bool {
     matches!(id.0 & PACK_ID_MASK, PACK_ID_PREFIX | EXTRA_PACK_ID_PREFIX)
 }
 
-#[derive(Clone)]
 pub(super) struct RoadPack {
     pub(super) route: Vec<Tile3D>,
-    members: Vec<Member>,
+    members: GroupRoster<Member>,
 }
 
-#[derive(Clone)]
 struct Member {
     id: MonsterId,
     waypoint: usize,
@@ -38,12 +37,10 @@ struct Member {
     location: MemberLocation,
 }
 
-#[derive(Clone)]
 enum MemberLocation {
     Waiting,
     Active,
     Sleeping(Monster),
-    Killed,
 }
 
 impl CountyStage {
@@ -61,7 +58,7 @@ impl CountyStage {
         let mut blocked = reserved.to_vec();
         for ordinal in 0..COUNTY_PACK_COUNT {
             let before = self.road_packs.len();
-            self.install_road_pack_number(world, start, &blocked, active, ordinal as u64);
+            self.install_road_pack_number(world, start, &blocked, active, ordinal as u8);
             if self.road_packs.len() == before {
                 break;
             }
@@ -69,7 +66,6 @@ impl CountyStage {
                 blocked.extend(pack.route.iter().map(|tile| tile.pos()));
             }
         }
-        self.road_pack = self.road_packs.first().cloned();
     }
 
     fn install_road_pack_number(
@@ -78,64 +74,50 @@ impl CountyStage {
         start: Position,
         reserved: &[Position],
         active: &mut Vec<Monster>,
-        ordinal: u64,
+        ordinal: u8,
     ) {
         let Some(route) = road_pack_route(world, start, reserved) else {
             return;
         };
         // Named encounter and slot identities stay independent of chunk slots.
-        let group_key =
-            mix64(world.seed() ^ 0x726f_6164_7061_636b ^ ordinal.wrapping_mul(0x9e37_79b9))
-                & ((1 << 60) - 4);
+        let group_key = mix64(
+            world.seed() ^ 0x726f_6164_7061_636b ^ u64::from(ordinal).wrapping_mul(0x9e37_79b9),
+        ) & ((1 << 60) - 4);
         let prefix = if ordinal == 0 {
             PACK_ID_PREFIX
         } else {
             EXTRA_PACK_ID_PREFIX
         };
         let route: Vec<_> = route.into_iter().map(|p| Tile3D::from_pos(p, 0)).collect();
-        let pack_size = seeded_pack_size(world.seed(), ordinal);
-        let pack = RoadPack {
-            route: route.clone(),
-            members: (0..pack_size)
-                .map(|slot| Member {
-                    id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
-                    waypoint: slot * route.len() / pack_size,
-                    interrupted: false,
-                    location: MemberLocation::Waiting,
-                })
-                .collect(),
-        };
+        let pack_size = seeded_pack_size(world.seed(), u64::from(ordinal));
+        let members = GroupRoster::new(GroupId::RoadPack(ordinal), pack_size, |member| Member {
+            id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | u64::from(member.slot)),
+            waypoint: usize::from(member.slot) * route.len() / pack_size,
+            interrupted: false,
+            location: MemberLocation::Waiting,
+        });
+        let pack = RoadPack { route, members };
         self.total_monsters_spawned += pack_size;
         self.road_packs.push(pack);
         self.sync_road_packs(start, active);
     }
 
-    pub(super) fn sync_road_pack(&mut self, focus: Position, active: &mut Vec<Monster>) {
-        self.sync_road_packs(focus, active);
-    }
-
     pub(super) fn sync_road_packs(&mut self, focus: Position, active: &mut Vec<Monster>) {
         let mut packs = std::mem::take(&mut self.road_packs);
         for pack in &mut packs {
-            for member in &mut pack.members {
-                member.sync(self, &pack.route, focus, active);
-            }
+            pack.members
+                .retain_mut(|_, member| member.sync(self, &pack.route, focus, active));
         }
-        self.road_pack = packs.first().cloned();
         self.road_packs = packs;
     }
 
     pub(in crate::action) fn record_road_pack_losses(&mut self, active: &[Monster]) {
         for pack in &mut self.road_packs {
-            for member in &mut pack.members {
-                if matches!(member.location, MemberLocation::Active)
-                    && active.iter().any(|m| m.id == member.id && !m.is_alive())
-                {
-                    member.location = MemberLocation::Killed;
-                }
-            }
+            pack.members.retain_mut(|_, member| {
+                !matches!(member.location, MemberLocation::Active)
+                    || !active.iter().any(|m| m.id == member.id && !m.is_alive())
+            });
         }
-        self.road_pack = self.road_packs.first().cloned();
     }
 }
 
@@ -154,13 +136,11 @@ impl Member {
         route: &[Tile3D],
         focus: Position,
         active: &mut Vec<Monster>,
-    ) {
+    ) -> bool {
         let tile = match &self.location {
-            MemberLocation::Killed => return,
             MemberLocation::Active => {
                 let Some(index) = active.iter().position(|m| m.id == self.id) else {
-                    self.location = MemberLocation::Killed;
-                    return;
+                    return false;
                 };
                 let monster = &mut active[index];
                 let at = Tile3D::from_vec2(monster.pos, monster.floor);
@@ -169,14 +149,14 @@ impl Member {
                 } else {
                     self.location = MemberLocation::Sleeping(active.remove(index));
                 }
-                return;
+                return true;
             }
             MemberLocation::Waiting => route[self.waypoint],
             MemberLocation::Sleeping(monster) => Tile3D::from_vec2(monster.pos, monster.floor),
         };
 
         if !stage.contains_world_tile(tile.pos()) {
-            return;
+            return true;
         }
         let pos = match &self.location {
             MemberLocation::Sleeping(monster) => monster.pos,
@@ -201,7 +181,7 @@ impl Member {
             )
             .find(|&p| clear(p))
         else {
-            return;
+            return true;
         };
         let mut monster = match std::mem::replace(&mut self.location, MemberLocation::Active) {
             MemberLocation::Sleeping(monster) => monster,
@@ -228,6 +208,7 @@ impl Member {
         }
         self.set_route_goal(&mut monster, route);
         active.push(monster);
+        true
     }
 
     fn set_route_goal(&mut self, monster: &mut Monster, route: &[Tile3D]) {
@@ -278,7 +259,7 @@ mod tests {
         let Stage::County(county) = &game.stage else {
             panic!("expected county");
         };
-        county.road_pack.as_ref().expect("planned road pack")
+        county.road_packs.first().expect("planned road pack")
     }
 
     fn live_members(game: &ActionGame) -> Vec<(MonsterId, Vec2, u8)> {
@@ -314,7 +295,7 @@ mod tests {
         let route = pack(&game).route.clone();
         eprintln!("road pack start {start:?}, road pack waypoints {route:?}");
         let initial = live_members(&game);
-        assert_eq!(initial.len(), pack(&game).members.len());
+        assert_eq!(initial.len(), pack(&game).members.slots().len());
         game.monsters.retain(|m| is_road_pack(m.id));
         for _ in 0..240 {
             game.step(ActionInput::default());
@@ -355,7 +336,7 @@ mod tests {
         }
         game.step(ActionInput::default());
         let survivors = live_members(&game);
-        assert_eq!(survivors.len(), pack(&game).members.len() - 1);
+        assert_eq!(survivors.len(), pack(&game).members.slots().len() - 1);
         assert_eq!(survivors.iter().find(|m| m.0 == wounded_id).unwrap().2, 1);
         let away = distant_dest(&game);
         assert!(game.teleport(away).is_some());
@@ -378,10 +359,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             revisited.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>()
         );
-        assert!(matches!(
-            pack(&game).members[0].location,
-            MemberLocation::Killed
-        ));
+        assert!(pack(&game).members.slots()[0].is_none());
     }
 
     #[test]
@@ -401,7 +379,13 @@ mod tests {
         let ids: Vec<_> = a
             .road_packs
             .iter()
-            .flat_map(|pack| pack.members.iter().map(|member| member.id))
+            .flat_map(|pack| {
+                pack.members
+                    .slots()
+                    .iter()
+                    .flatten()
+                    .map(|member| member.id)
+            })
             .collect();
         let mut unique = ids.clone();
         unique.sort_unstable();

@@ -23,6 +23,7 @@ class CountyActivity : Activity() {
     private var playerX: Int = 0
     private var playerY: Int = 0
     private var playerFloor: Int = 0
+    private var scavengers: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(state: Bundle?) {
@@ -32,6 +33,7 @@ class CountyActivity : Activity() {
         playerX = state?.getInt("px", 0) ?: intent.getIntExtra("px", 0)
         playerY = state?.getInt("py", 0) ?: intent.getIntExtra("py", 0)
         playerFloor = state?.getInt("pf", 0) ?: intent.getIntExtra("pf", 0)
+        scavengers = state?.getString("scavengers") ?: intent.getStringExtra("scavengers")
 
         atlas = WebView(this)
         atlas.settings.apply {
@@ -83,7 +85,7 @@ class CountyActivity : Activity() {
         }
         setContentView(atlas)
         atlas.loadUrl(
-            "$origin/county.html?seed=$currentSeed&active=${if (activeRun) 1 else 0}&px=$playerX&py=$playerY&pf=$playerFloor"
+            "$origin/county.html?seed=$currentSeed&active=${if (activeRun) 1 else 0}&px=$playerX&py=$playerY&pf=$playerFloor&scavengers=${Uri.encode(scavengers ?: "")}"
         )
     }
 
@@ -105,6 +107,7 @@ class CountyActivity : Activity() {
         state.putInt("px", playerX)
         state.putInt("py", playerY)
         state.putInt("pf", playerFloor)
+        state.putString("scavengers", scavengers)
     }
 
     override fun onDestroy() {

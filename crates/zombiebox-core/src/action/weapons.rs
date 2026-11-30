@@ -316,6 +316,38 @@ impl Inventory {
         }
     }
 
+    /// Transfer loot into this inventory and return everything that did not fit.
+    /// No player-facing pickup or equipment events are emitted.
+    pub fn accept_loot(&mut self, loot: CacheLoot) -> CacheLoot {
+        let before_ammo = self.ammo_totals();
+        let before_medkits = self.medkits;
+        let duplicate = loot.weapon.filter(|weapon| self.has_weapon(*weapon));
+        self.collect_loot(loot, &mut Vec::new());
+        let after_ammo = self.ammo_totals();
+        let remaining = |amount: u16, slot: usize| {
+            amount.saturating_sub(
+                after_ammo[slot]
+                    .saturating_sub(before_ammo[slot])
+                    .min(u32::from(u16::MAX)) as u16,
+            )
+        };
+        CacheLoot {
+            weapon: duplicate,
+            pistol_ammo: remaining(loot.pistol_ammo, Weapon::Pistol.slot()),
+            shotgun_ammo: remaining(loot.shotgun_ammo, Weapon::Shotgun.slot()),
+            rockets: remaining(loot.rockets, Weapon::RocketLauncher.slot()),
+            flame_fuel: remaining(loot.flame_fuel, Weapon::Flamethrower.slot()),
+            rifle_ammo: remaining(loot.rifle_ammo, Weapon::AssaultRifle.slot()),
+            medkits: loot
+                .medkits
+                .saturating_sub(self.medkits.saturating_sub(before_medkits)),
+        }
+    }
+
+    fn ammo_totals(&self) -> [u32; Weapon::COUNT] {
+        std::array::from_fn(|slot| u32::from(self.mag[slot]) + u32::from(self.reserve[slot]))
+    }
+
     fn add_ammo(&mut self, weapon: Weapon, amount: u16, fill_mag_first: bool) {
         let spec = weapon_spec(weapon);
         let slot = weapon.slot();
@@ -630,6 +662,164 @@ pub(crate) fn try_fire_or_swing_3d(
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
 ) {
+    player_fire_with_humans(
+        world,
+        inventory,
+        player,
+        player_body,
+        direct_pitch,
+        monsters,
+        projectiles,
+        next_proj_id,
+        seed,
+        tick,
+        events,
+        noises,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn player_fire_with_humans(
+    world: &mut dyn CombatWorld,
+    inventory: &mut Inventory,
+    player: Pose,
+    player_body: BodyState,
+    direct_pitch: Option<f32>,
+    monsters: &mut [Monster],
+    projectiles: &mut Vec<Projectile>,
+    next_proj_id: &mut u32,
+    seed: u64,
+    tick: u64,
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
+    humans: &[CombatTarget],
+) {
+    fire_or_swing_owned_3d(
+        ActorId::Player,
+        world,
+        inventory,
+        player,
+        player_body,
+        direct_pitch,
+        monsters,
+        projectiles,
+        next_proj_id,
+        seed,
+        tick,
+        events,
+        noises,
+        humans,
+    );
+}
+
+/// Fire from a scavenger body using the same weapon resolution and finite inventory.
+/// The caller must check neutral-body clearance and danger-close area hazards.
+pub(super) fn scavenger_fire_3d(
+    id: super::groups::GroupMemberId,
+    world: &mut dyn CombatWorld,
+    inventory: &mut Inventory,
+    pose: Pose,
+    body: BodyState,
+    pitch: f32,
+    humans: &[CombatTarget],
+    monsters: &mut [Monster],
+    projectiles: &mut Vec<Projectile>,
+    next_proj_id: &mut u32,
+    seed: u64,
+    tick: u64,
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
+) {
+    let mut emitted = Vec::new();
+    fire_or_swing_owned_3d(
+        ActorId::Scavenger(id),
+        world,
+        inventory,
+        pose,
+        body,
+        Some(pitch),
+        monsters,
+        projectiles,
+        next_proj_id,
+        seed,
+        tick,
+        &mut emitted,
+        noises,
+        humans,
+    );
+    append_scavenger_events(id, body.position, emitted, events);
+}
+
+pub(super) fn append_scavenger_events(
+    id: super::groups::GroupMemberId,
+    at: Vec3,
+    emitted: Vec<ActionEvent>,
+    events: &mut Vec<ActionEvent>,
+) {
+    use super::types::ScavengerCueKind;
+    for event in emitted {
+        let kind = match event {
+            ActionEvent::AxeSwing { .. } | ActionEvent::UnarmedShove { .. } => {
+                Some(ScavengerCueKind::Swing)
+            }
+            ActionEvent::ReloadStarted { .. } => Some(ScavengerCueKind::ReloadStart),
+            ActionEvent::ReloadCompleted { .. } => Some(ScavengerCueKind::ReloadFinish),
+            ActionEvent::Healed { .. } => Some(ScavengerCueKind::Heal),
+            ActionEvent::Flame { from, to, floor } => {
+                events.push(ActionEvent::ScavengerFlame {
+                    id,
+                    from,
+                    to,
+                    floor,
+                    emitter: at,
+                });
+                None
+            }
+            ActionEvent::ShotFired {
+                weapon,
+                muzzle,
+                floor,
+                ..
+            } => {
+                events.push(ActionEvent::ScavengerShot {
+                    id,
+                    weapon,
+                    muzzle,
+                    floor,
+                });
+                None
+            }
+            ActionEvent::DryFire { .. }
+            | ActionEvent::ProjectileLaunched { .. }
+            | ActionEvent::WeaponSwitched { .. } => None,
+            other => {
+                events.push(other);
+                None
+            }
+        };
+        if let Some(kind) = kind {
+            events.push(ActionEvent::ScavengerCue { id, at, kind });
+        }
+    }
+}
+
+fn fire_or_swing_owned_3d(
+    owner: ActorId,
+    world: &mut dyn CombatWorld,
+    inventory: &mut Inventory,
+    player: Pose,
+    player_body: BodyState,
+    direct_pitch: Option<f32>,
+    monsters: &mut [Monster],
+    projectiles: &mut Vec<Projectile>,
+    next_proj_id: &mut u32,
+    seed: u64,
+    tick: u64,
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
+    humans: &[CombatTarget],
+) {
     if inventory.fire_cooldown > 0 {
         return;
     }
@@ -658,6 +848,7 @@ pub(crate) fn try_fire_or_swing_3d(
             facing,
             monsters,
             events,
+            humans,
         );
         return;
     };
@@ -672,6 +863,7 @@ pub(crate) fn try_fire_or_swing_3d(
             monsters,
             events,
             noises,
+            humans,
         );
         return;
     }
@@ -749,6 +941,7 @@ pub(crate) fn try_fire_or_swing_3d(
                 monsters,
                 events,
                 noises,
+                humans,
             );
             events.push(ActionEvent::BulletTrace {
                 weapon,
@@ -817,6 +1010,7 @@ pub(crate) fn try_fire_or_swing_3d(
                     monsters,
                     events,
                     noises,
+                    humans,
                 );
                 events.push(ActionEvent::BulletTrace {
                     weapon: Weapon::Shotgun,
@@ -873,7 +1067,7 @@ pub(crate) fn try_fire_or_swing_3d(
             projectiles.push(Projectile {
                 id,
                 kind: ProjectileKind::Rocket,
-                owner: ActorId::Player,
+                owner,
                 position: muzzle_pos,
                 velocity: aim_dir3 * ROCKET_SPEED,
                 floor: spawn_floor,
@@ -1073,6 +1267,7 @@ fn execute_unarmed_shove_3d(
     facing: Vec2,
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
+    humans: &[CombatTarget],
 ) {
     inventory.fire_cooldown = UNARMED_SHOVE_COOLDOWN;
     events.push(ActionEvent::UnarmedShove {
@@ -1104,6 +1299,7 @@ fn execute_unarmed_shove_3d(
         let target_chest = monster.body.position.with_z(monster.body.position.z + 0.55);
         let seg = target_chest - from_chest;
         let seg_len = seg.length();
+        if human_segment_hit(humans, from_chest, target_chest, 0.0).is_some() { continue; }
         if seg_len > 0.05
             && world
                 .raycast_filtered(
@@ -1135,6 +1331,7 @@ fn execute_axe_swing_3d(
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
+    humans: &[CombatTarget],
 ) {
     let spec = weapon_spec(Weapon::Axe);
     inventory.fire_cooldown = spec.fire_cooldown;
@@ -1175,6 +1372,7 @@ fn execute_axe_swing_3d(
         let target_chest = monster.body.position.with_z(monster.body.position.z + 0.55);
         let seg = target_chest - from_chest;
         let seg_len = seg.length();
+        if human_segment_hit(humans, from_chest, target_chest, 0.0).is_some() { continue; }
         if seg_len > 0.05
             && world
                 .raycast_filtered(
@@ -1209,6 +1407,7 @@ fn execute_axe_swing_3d(
         let dir2 = facing.rotate(angle_deg.to_radians()).normalized();
         let ray = Ray3::new(from_chest, dir2.extend(0.0));
         if let Some(hit) = world.raycast(ray, spec.range)
+            && human_segment_hit(humans, from_chest, hit.point, 0.0).is_none()
             && hit.distance > 0.01
             && let HitSurface::Collider(kind) = hit.surface
         {
@@ -1268,6 +1467,12 @@ struct RayHit3D {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn human_segment_hit(humans: &[CombatTarget], from: Vec3, to: Vec3, radius: f32) -> Option<f32> {
+    humans.iter().filter_map(|target| sweep_sphere_cylinder(from, to, radius, target.foot.xy(),
+        target.shape.radius, target.foot.z, target.foot.z + target.shape.height).map(|(u, _)| u))
+        .min_by(f32::total_cmp)
+}
+
 fn trace_bullet_ray_3d(
     world: &mut dyn CombatWorld,
     muzzle: Vec3,
@@ -1278,6 +1483,7 @@ fn trace_bullet_ray_3d(
     monsters: &[Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
+    humans: &[CombatTarget],
 ) -> RayHit3D {
     let dir3 = dir3.normalized();
     let max_range = if from_floor > 0 && dir3.z < -0.05 {
@@ -1298,9 +1504,13 @@ fn trace_bullet_ray_3d(
         let world_hit = world.raycast(Ray3::new(seg_origin, dir3), remaining);
         let seg_end = world_hit.map_or(max_range, |h| t_cursor + h.distance);
 
-        if let Some((m_idx, m_t, m_normal)) =
-            closest_monster_on_ray_3d(monsters, muzzle, dir3, t_cursor, seg_end)
-        {
+        let monster = closest_monster_on_ray_3d(monsters, muzzle, dir3, t_cursor, seg_end);
+        let neutral_t = human_segment_hit(humans, seg_origin, muzzle + dir3 * seg_end, 0.0)
+            .map(|u| t_cursor + u * (seg_end - t_cursor));
+        if let Some(t) = neutral_t && monster.as_ref().is_none_or(|(_, mt, _)| t <= *mt) {
+            return RayHit3D { end_pos: muzzle + dir3 * t, hit_normal: -dir3, hit_material: MaterialCategory::Flesh, hit_monster: None };
+        }
+        if let Some((m_idx, m_t, m_normal)) = monster {
             return RayHit3D {
                 end_pos: muzzle + dir3 * m_t,
                 hit_normal: m_normal,
@@ -1598,7 +1808,42 @@ pub(crate) fn step_projectiles_3d(
     monsters: &mut [Monster],
     events: &mut Vec<ActionEvent>,
     noises: &mut Vec<NoiseEvent>,
+    robot: Option<&mut Robot>,
+) {
+    step_projectiles_with_humans(
+        world,
+        projectiles,
+        player_pose,
+        player_body,
+        player_radius,
+        player_health,
+        player_iframes,
+        player_knockback,
+        player_impulse,
+        monsters,
+        events,
+        noises,
+        robot,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_projectiles_with_humans(
+    world: &mut dyn CombatWorld,
+    projectiles: &mut Vec<Projectile>,
+    player_pose: Pose,
+    player_body: BodyState,
+    player_radius: f32,
+    player_health: &mut u8,
+    player_iframes: &mut u8,
+    player_knockback: &mut Vec2,
+    player_impulse: &mut Vec3,
+    monsters: &mut [Monster],
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
     mut robot: Option<&mut Robot>,
+    humans: &[CombatTarget],
 ) {
     for m in monsters.iter_mut() {
         if m.is_alive() {
@@ -1658,6 +1903,34 @@ pub(crate) fn step_projectiles_3d(
                         }
                     }
 
+                    // A neutral body can intercept a rocket after it was fired.
+                    // Exclude the emitter itself while it clears the muzzle.
+                    if matches!(proj.owner, ActorId::Scavenger(_) | ActorId::Player) {
+                        let player =
+                            CombatTarget::player(player_pose, player_body.position, player_radius);
+                        let companion = robot.as_deref().and_then(CombatTarget::robot);
+                        for target in [Some(player), companion]
+                            .into_iter()
+                            .flatten()
+                            .chain(humans.iter().copied())
+                        {
+                            if target.id == proj.owner || (proj.owner == ActorId::Player && target.id == ActorId::Robot) {
+                                continue;
+                            }
+                            if let Some((u, _)) = sweep_sphere_cylinder(
+                                seg_from,
+                                end_pos,
+                                proj.radius,
+                                target.foot.xy(),
+                                target.shape.radius,
+                                target.foot.z,
+                                target.foot.z + target.shape.height,
+                            ) {
+                                best_m_u = best_m_u.min(u);
+                            }
+                        }
+                    }
+
                     if best_m_u <= world_u && best_m_u <= 1.0 {
                         let center = seg_from.lerp(end_pos, best_m_u);
                         detonate_rocket_3d(
@@ -1709,6 +1982,7 @@ pub(crate) fn step_projectiles_3d(
                     let hit = [Some(player), companion]
                         .into_iter()
                         .flatten()
+                        .chain(humans.iter().copied())
                         .filter(|target| proj.owner.faction().hostile_to(target.id.faction()))
                         .filter_map(|target| {
                             sweep_sphere_cylinder(
@@ -2143,6 +2417,30 @@ fn in_world_bounds(world: &dyn CombatWorld, tile: Tile3D) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npc_loot_transfer_preserves_duplicates_and_overflow() {
+        use super::*;
+        let mut inventory = Inventory::new();
+        let first = CacheLoot {
+            weapon: Some(Weapon::Pistol),
+            pistol_ammo: 72,
+            medkits: 5,
+            ..Default::default()
+        };
+        let remainder = inventory.accept_loot(first);
+        assert_eq!(remainder.pistol_ammo, 0);
+        assert_eq!(remainder.weapon, None);
+        let second = CacheLoot {
+            weapon: Some(Weapon::Pistol),
+            pistol_ammo: 7,
+            medkits: 2,
+            ..Default::default()
+        };
+        let remainder = inventory.accept_loot(second);
+        assert_eq!(remainder.weapon, Some(Weapon::Pistol));
+        assert_eq!(remainder.pistol_ammo, 7);
+        assert_eq!(remainder.medkits, 2);
+    }
     #[test]
     fn rocket_blast_applies_one_3d_impulse_with_range_and_occlusion() {
         let mut world = MockWorld::new(20, 20, 1);
@@ -2677,6 +2975,80 @@ mod tests {
         ) {
             self.flashes
                 .push((pos, floor, radius, intensity, ttl_ticks));
+        }
+    }
+
+    #[test]
+    fn neutral_sweep_uses_supported_height_and_body_radius() {
+        let pose = Pose { position: Vec2::new(2.0, 0.0), facing: Vec2::new(1.0, 0.0), floor: 1 };
+        let target = CombatTarget::player(pose, pose.position.extend(3.0), 0.3);
+        let from = Vec3::new(0.0, 0.0, 1.0);
+        let to = Vec3::new(4.0, 0.0, 1.0);
+        assert!(human_segment_hit(&[target], from, to, 0.0).is_none());
+        assert!(human_segment_hit(&[target], from + Vec3::Z * 3.0, to + Vec3::Z * 3.0, 0.0).is_some());
+        assert!(human_segment_hit(&[target], from + Vec3::Y, to + Vec3::Y, 0.0).is_none());
+    }
+
+    #[test]
+    fn scavenger_weapons_spend_ammo_and_emit_source_events_once() {
+        use crate::action::groups::{GroupId, GroupMemberId, RegionKey};
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(RegionKey { x: 0, y: 0 }),
+            slot: 1,
+        };
+        for weapon in Weapon::ALL {
+            let mut world = MockWorld::new(20, 20, 2);
+            let mut inventory = Inventory::new();
+            inventory.owned_mask = weapon.bit();
+            inventory.equipped = Some(weapon);
+            inventory.mag[weapon.slot()] = u8::from(weapon != Weapon::Axe);
+            let pose = Pose {
+                position: Vec2::new(5.0, 5.0),
+                facing: Vec2::new(1.0, 0.0),
+                floor: 0,
+            };
+            let body = BodyState::from_pose_2d(pose.position, pose.facing, 0.0, SupportId::Terrain);
+            let mut monsters = vec![Monster::new(
+                MonsterId(1),
+                MonsterKind::Shambler,
+                0,
+                Tile3D::new(6, 5, 0),
+            )];
+            monsters[0].pos = Vec2::new(5.7, 5.0);
+            let mut projectiles = Vec::new();
+            let mut events = Vec::new();
+            let mut noises = Vec::new();
+            scavenger_fire_3d(
+                id,
+                &mut world,
+                &mut inventory,
+                pose,
+                body,
+                0.0,
+                &[],
+                &mut monsters,
+                &mut projectiles,
+                &mut 1,
+                42,
+                1,
+                &mut events,
+                &mut noises,
+            );
+            assert!(inventory.fire_cooldown > 0, "{weapon:?}");
+            if weapon != Weapon::Axe {
+                assert_eq!(inventory.mag[weapon.slot()], 0, "{weapon:?}");
+            }
+            assert_eq!(events.iter().filter(|e| matches!(e, ActionEvent::ScavengerShot { id: source, .. } if *source == id)).count(), usize::from(weapon != Weapon::Axe));
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                ActionEvent::ShotFired { .. } | ActionEvent::AxeSwing { .. }
+            )));
+            if weapon == Weapon::Flamethrower {
+                assert_eq!(events.iter().filter(|e| matches!(e, ActionEvent::ScavengerFlame { id: source, .. } if *source == id)).count(), 1);
+            }
+            if weapon == Weapon::RocketLauncher {
+                assert_eq!(projectiles[0].owner, ActorId::Scavenger(id));
+            }
         }
     }
 
@@ -3308,6 +3680,63 @@ mod tests {
         assert_eq!(inv.equipped, Some(Weapon::Axe));
         assert!(inv.reload.is_none());
         assert_eq!(inv.equipped_ammo_total(), 0);
+    }
+
+    #[test]
+    fn shooter_bolt_hits_scavenger_before_player() {
+        use crate::action::groups::{GroupId, GroupMemberId, RegionKey};
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(RegionKey { x: 0, y: 0 }),
+            slot: 0,
+        };
+        let mut world = MockWorld::new(20, 20, 2);
+        let human = Pose {
+            position: Vec2::new(6.0, 5.0),
+            facing: Vec2::new(-1.0, 0.0),
+            floor: 0,
+        };
+        let target = CombatTarget::scavenger(id, human, human.position.extend(0.0));
+        let player = Pose {
+            position: Vec2::new(9.0, 5.0),
+            ..human
+        };
+        let body = BodyState::from_pose_2d(player.position, player.facing, 0.0, SupportId::Terrain);
+        let mut projectiles = vec![Projectile {
+            id: ProjectileId(9),
+            kind: ProjectileKind::ShooterBolt,
+            owner: ActorId::Infected(MonsterId(0)),
+            position: Vec3::new(5.0, 5.0, SHOOTER_MUZZLE_HEIGHT),
+            velocity: Vec3::new(SHOOTER_BOLT_SPEED, 0.0, 0.0),
+            floor: 0,
+            radius: SHOOTER_BOLT_RADIUS,
+            remaining_range: SHOOTER_BOLT_RANGE,
+        }];
+        let (mut hp, mut iframes, mut kb, mut impulse) = (6, 0, Vec2::ZERO, Vec3::ZERO);
+        let (mut monsters, mut events, mut noises) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..20 {
+            step_projectiles_with_humans(
+                &mut world,
+                &mut projectiles,
+                player,
+                body,
+                PLAYER_SHAPE.radius,
+                &mut hp,
+                &mut iframes,
+                &mut kb,
+                &mut impulse,
+                &mut monsters,
+                &mut events,
+                &mut noises,
+                None,
+                &[target],
+            );
+            if projectiles.is_empty() {
+                break;
+            }
+        }
+        assert!(projectiles.is_empty());
+        assert_eq!(hp, 6);
+        assert_eq!(events.iter().filter(|event| matches!(event, ActionEvent::ScavengerHurt { id: hit, .. } if *hit == id)).count(), 1);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Stable audio event IDs shared by the native FFI and browser host.
 use super::ActionGame;
-use super::types::{ActionEvent, FloorTransition, Material, ProjectileKind, Vec2, Vec3, Weapon};
+use super::types::{
+    ActionEvent, FloorTransition, Material, ProjectileKind, ScavengerCueKind, Vec2, Vec3, Weapon,
+};
 
 pub const SFX_AXE_SWING: u64 = 1 << 0;
 pub const SFX_AXE_HIT_FLESH: u64 = 1 << 1;
@@ -62,7 +64,7 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
                 mask |= SFX_AXE_HIT_WOOD;
             }
         }
-        ActionEvent::ShotFired { weapon, .. } => {
+        ActionEvent::ShotFired { weapon, .. } | ActionEvent::ScavengerShot { weapon, .. } => {
             mask |= match weapon {
                 Weapon::Axe => SFX_AXE_SWING,
                 Weapon::Pistol => SFX_PISTOL_FIRE,
@@ -73,8 +75,17 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
             }
         }
         ActionEvent::SurvivorShot { .. } => mask |= SFX_PISTOL_FIRE,
-        ActionEvent::Flame { .. } => mask |= SFX_FLAME_STREAM,
-        ActionEvent::BulletTrace { .. }
+        ActionEvent::Flame { .. } | ActionEvent::ScavengerFlame { .. } => mask |= SFX_FLAME_STREAM,
+        ActionEvent::ScavengerCue { kind, .. } => {
+            mask |= match kind {
+                ScavengerCueKind::Swing => SFX_AXE_SWING,
+                ScavengerCueKind::ReloadStart => SFX_RELOAD_START,
+                ScavengerCueKind::ReloadFinish => SFX_RELOAD_FINISH,
+                ScavengerCueKind::Heal => SFX_MEDKIT_HEAL,
+            }
+        }
+        ActionEvent::ScavengerHurt { .. }
+        | ActionEvent::BulletTrace { .. }
         | ActionEvent::ElectricShock { .. }
         | ActionEvent::ThermalReaction { .. } => {}
         ActionEvent::ProjectileLaunched { kind, .. } => {
@@ -189,7 +200,11 @@ impl FrameAudio {
 
 fn spatial_source(event: &ActionEvent) -> Option<(Vec3, f32)> {
     match *event {
-        ActionEvent::SurvivorShot { muzzle, .. } => Some((muzzle, PISTOL_HEARING_RANGE)),
+        ActionEvent::SurvivorShot { muzzle, .. } | ActionEvent::ScavengerShot { muzzle, .. } => {
+            Some((muzzle, PISTOL_HEARING_RANGE))
+        }
+        ActionEvent::ScavengerFlame { from, .. } => Some((from, PISTOL_HEARING_RANGE)),
+        ActionEvent::ScavengerCue { at, .. } => Some((at, PISTOL_HEARING_RANGE)),
         ActionEvent::ProjectileLaunched {
             kind: ProjectileKind::ShooterBolt,
             from,

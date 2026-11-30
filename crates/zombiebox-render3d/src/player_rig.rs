@@ -219,6 +219,8 @@ pub(crate) fn draw_survivor(
     move_yaw: f32,
     contacts: Option<RiderContacts>,
 ) {
+    // Gait helpers expect a normalized cycle, including for per-actor offsets.
+    let phase = phase.rem_euclid(1.0);
     let nodes = SurvivorNode::ALL;
     let mut world = [Mat4::IDENTITY; 25];
     let vault_blend = interaction.ankles.map_or(0.0, |_| interaction.amount);

@@ -25,7 +25,7 @@ pub use action::{
     PLAYER_MAX_HEALTH, PLAYER_RADIUS, PLAYER_SHAPE, PlayerRenderState, Pose, ProjectileId,
     ProjectileKind, ProjectileView, PropAnchor, PropDef, PropFacing, PropId, PropKind, PropSpan,
     PropState, PropView, ROCKET_HEAT_PULSE, RainTrial, ReadableId, ReloadMode, RideInput,
-    RobotBehavior, RobotCommand, RobotMode, RobotView, Surface, SurvivorView, ThermalProfile,
+    RobotBehavior, RobotCommand, RobotMode, RobotView, Surface, SurvivorActivity, SurvivorView, ThermalProfile,
     Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo, TileVisibility, VehicleId,
     VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, Weapon, WeaponSpec, WeatherKind, Wind,
     WingRect, mix64, monster_spec, pack_chunk_slot_id, readable_text, sample_county_environment,

@@ -14,6 +14,7 @@ mod parcels;
 use parcels::{ParcelTiles, Parcels};
 mod relief;
 pub mod roads;
+pub(crate) mod scavengers;
 mod sites;
 pub mod town_planner;
 mod vehicles;

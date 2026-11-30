@@ -1,0 +1,1259 @@
+//! Run-owned scavenger population and supply accounting.
+mod economy;
+#[cfg(test)]
+mod exploration_tests;
+mod schedule;
+
+use super::{CacheClaimant, CountyStage};
+use crate::action::ai::Pathfinder;
+use crate::action::groups::{GroupId, GroupMemberId, GroupRoster, RegionKey};
+use crate::action::weapons::Inventory;
+use crate::action::{
+    CacheId, CombatWorld, DT, Pose, SurvivorView, Tile3D, TileObstruction, Vec2, Weapon,
+};
+use crate::spatial::resolve_actor_support;
+use crate::world::scavengers::{
+    SiteKey, SitePlan, describe_region, search_route, site_route, site_stair_link,
+};
+use crate::{CHUNK_SIZE, Position, World};
+use economy::Supplies;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MOVE_SPEED: f32 = 5.2;
+const SEARCH_TICKS: u64 = 120;
+const DECISION_TICKS: u64 = 300;
+const DETAIL_ENTER_DISTANCE: f32 = 40.0;
+const DETAIL_EXIT_DISTANCE: f32 = 52.0;
+const DETAIL_LIMIT: usize = 24;
+
+#[derive(Clone)]
+struct Human {
+    pose: Pose,
+    hp: u8,
+    inventory: Inventory,
+    cargo: Supplies,
+    route: Vec<Tile3D>,
+    goal: Option<Tile3D>,
+    retry_at: u64,
+    search_at: Option<u64>,
+    firing_until: u64,
+    last_flame: Option<u64>,
+    speed: f32,
+    last_tick: u64,
+}
+
+struct Group {
+    home: SitePlan,
+    sites: BTreeMap<SiteKey, SitePlan>,
+    site_routes: BTreeMap<SiteKey, Vec<Tile3D>>,
+    searched_sites: BTreeSet<SiteKey>,
+    scouting_site: Option<SiteKey>,
+    search_index: usize,
+    routes: BTreeMap<CacheId, Vec<Tile3D>>,
+    roster: GroupRoster<Human>,
+    stock: Supplies,
+    lost: Supplies,
+    target: Option<(CacheId, Tile3D)>,
+    returning: bool,
+    next_decision: u64,
+    depleted: BTreeSet<CacheId>,
+    completed_trips: u64,
+    collector_slot: u8,
+    escort_slot: Option<u8>,
+    fatigue: u8,
+    successes: BTreeMap<CacheId, u32>,
+}
+
+#[derive(Default)]
+pub(super) struct Population {
+    now: u64,
+    groups: BTreeMap<RegionKey, Group>,
+    activated: BTreeSet<RegionKey>,
+    pathfinder: Pathfinder,
+    schedule: schedule::Schedule,
+    detailed: BTreeSet<GroupMemberId>,
+}
+
+#[derive(Clone)]
+pub(in crate::action) struct ScavengerTarget {
+    pub id: GroupMemberId,
+    pub pose: Pose,
+    pub base_z: f32,
+    pub hp: u8,
+    pub inventory: Inventory,
+    pub last_flame: Option<u64>,
+}
+
+impl Population {
+    fn select_detailed(&mut self, focus: Position) {
+        let focus = Vec2::new(focus.x as f32 + 0.5, focus.y as f32 + 0.5);
+        let mut candidates: Vec<_> = self
+            .groups
+            .values()
+            .flat_map(|group| {
+                group
+                    .roster
+                    .iter()
+                    .map(move |(id, human)| (group, id, human))
+            })
+            .filter_map(|(_group, id, human)| {
+                let distance = human.pose.position.distance(focus);
+                let limit = if self.detailed.contains(&id) {
+                    DETAIL_EXIT_DISTANCE
+                } else {
+                    DETAIL_ENTER_DISTANCE
+                };
+                (human.hp > 0 && distance <= limit).then_some((distance, id))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.detailed = candidates
+            .into_iter()
+            .take(DETAIL_LIMIT)
+            .map(|(_, id)| id)
+            .collect();
+    }
+    fn activate(&mut self, world: &World, focus: Position, tick: u64) {
+        let side = CHUNK_SIZE * crate::action::groups::REGION_SIDE_CHUNKS;
+        let mut regions = Vec::new();
+        for y in (focus.y - 52).div_euclid(side)..=(focus.y + 52).div_euclid(side) {
+            for x in (focus.x - 52).div_euclid(side)..=(focus.x + 52).div_euclid(side) {
+                regions.push(RegionKey { x, y });
+            }
+        }
+        regions.sort();
+        for region in regions {
+            self.activate_region(world, region, tick);
+        }
+    }
+
+    fn activate_region(&mut self, world: &World, region: RegionKey, tick: u64) {
+        if !self.activated.insert(region) {
+            return;
+        }
+        let plan = describe_region(world, region);
+        let Some(home) = plan.home else {
+            return;
+        };
+        let id = GroupId::Scavengers(region);
+        let group_seed = crate::action::mix64(
+            world.seed() ^ ((region.x as u32 as u64) << 32 | region.y as u32 as u64),
+        );
+        let roster_size = 3 + (group_seed % 4) as usize;
+        let roster = GroupRoster::new(id, roster_size, |id| {
+            let slot = home.shelter_slots[if id.slot == 1 {
+                0
+            } else {
+                id.slot as usize % home.shelter_slots.len()
+            }];
+            let mut inventory = Inventory::new();
+            // Every member has a melee fallback; a small deterministic share carry
+            // a firearm and finite ammunition from the group's initial equipment.
+            inventory.accept_loot(crate::action::CacheLoot {
+                weapon: Some(Weapon::Axe),
+                ..Default::default()
+            });
+            let kit = crate::action::mix64(group_seed ^ u64::from(id.slot));
+            if id.slot == 1 || kit % 3 == 0 {
+                inventory.accept_loot(crate::action::CacheLoot {
+                    weapon: Some(Weapon::Pistol),
+                    pistol_ammo: 8 + (kit % 9) as u16,
+                    medkits: u8::from(kit % 4 == 0),
+                    ..Default::default()
+                });
+            }
+            Human {
+                pose: Pose {
+                    position: slot.center(),
+                    facing: Vec2::new(0.0, 1.0),
+                    floor: slot.floor,
+                },
+                hp: 6,
+                inventory,
+                cargo: Supplies::default(),
+                route: Vec::new(),
+                goal: None,
+                retry_at: tick,
+                search_at: None,
+                firing_until: 0,
+                last_flame: None,
+                speed: 0.0,
+                last_tick: tick,
+            }
+        });
+        // Descriptors hold world facts; dispatch considers only reachable
+        // building search points, never their hidden cache lists.
+        let sites = plan
+            .sites
+            .iter()
+            .map(|site| (site.key, site.clone()))
+            .collect();
+        let site_routes = plan
+            .search_routes
+            .iter()
+            .map(|(key, route)| (*key, route.waypoints.clone()))
+            .collect();
+        let routes = BTreeMap::new();
+        self.groups.insert(
+            region,
+            Group {
+                home,
+                sites,
+                site_routes,
+                searched_sites: BTreeSet::new(),
+                scouting_site: None,
+                search_index: 0,
+                routes,
+                roster,
+                stock: Supplies::default(),
+                lost: Supplies::default(),
+                target: None,
+                returning: false,
+                next_decision: tick + 1,
+                depleted: BTreeSet::new(),
+                completed_trips: 0,
+                collector_slot: 1,
+                escort_slot: Some(2),
+                fatigue: 0,
+                successes: BTreeMap::new(),
+            },
+        );
+        self.schedule.insert(schedule::Deadline {
+            tick: tick.saturating_add(1),
+            district: region,
+            member: GroupMemberId { group: id, slot: 0 },
+        });
+    }
+
+    fn step(&mut self, stage: &mut CountyStage, world: &World, focus: Position, tick: u64) {
+        self.now = tick;
+        self.activate(world, focus, tick);
+        self.select_detailed(focus);
+        let mut search_budget = 1;
+        for _ in 0..schedule::TRANSITIONS_PER_TICK {
+            let Some(event) = self.schedule.pop_due(tick) else {
+                break;
+            };
+            let key = event.district;
+            let group = self.groups.get(&key).expect("scheduled group exists");
+            let next = if group.target.is_none() && group.next_decision > event.tick {
+                group.next_decision
+            } else {
+                event.tick.saturating_add(1)
+            };
+            self.schedule.insert(schedule::Deadline {
+                tick: next,
+                ..event
+            });
+            // Work is evaluated at the logical deadline, including when catching up.
+            let tick = event.tick;
+            let group = self.groups.get_mut(&key).expect("group key remains stable");
+            if group.target.is_none() && tick >= group.next_decision {
+                // Select from living members on each dispatch. Reserve the first
+                // survivor as a holder, including after casualties.
+                let living: Vec<_> = group.roster.iter().map(|(id, _)| id.slot).collect();
+                if living.len() < 2 {
+                    group.next_decision = tick + DECISION_TICKS;
+                    continue;
+                }
+                group.collector_slot = living[1];
+                group.escort_slot = living.get(2).copied();
+                let site = group
+                    .site_routes
+                    .iter()
+                    .filter(|(key, _)| !group.searched_sites.contains(key))
+                    .filter_map(|(key, route)| {
+                        route.last().map(|point| (*key, *point, route.len()))
+                    })
+                    .min_by_key(|(key, _, length)| (*length, *key));
+                group.scouting_site = site.map(|(key, _, _)| key);
+                group.search_index = 0;
+                group.target = site.map(|(_, point, _)| (0, point));
+                if let Some((key, _, _)) = site {
+                    group.routes.insert(0, group.site_routes[&key].clone());
+                }
+                group.next_decision = tick + DECISION_TICKS;
+                group.returning = false;
+                if let Some((cache_id, _)) = group.target {
+                    let id = GroupMemberId {
+                        group: GroupId::Scavengers(RegionKey::from_chunk(
+                            group.home.entrance.x.div_euclid(CHUNK_SIZE),
+                            group.home.entrance.y.div_euclid(CHUNK_SIZE),
+                        )),
+                        slot: group.collector_slot,
+                    };
+                    if let Some(human) = group.roster.get_mut(id) {
+                        human.route = group.routes.get(&cache_id).cloned().unwrap_or_default();
+                        if !human.route.is_empty() {
+                            human.route.remove(0);
+                        }
+                    }
+                }
+            }
+            let Some((cache_id, cache_tile)) = group.target else {
+                continue;
+            };
+            // A second member escorts the collector while one remains at home.
+            let collector_id = GroupMemberId {
+                group: GroupId::Scavengers(key),
+                slot: group.collector_slot,
+            };
+            let leader = group
+                .roster
+                .iter()
+                .find(|(id, _)| *id == collector_id)
+                .map(|(_, human)| human.pose);
+            let follower_id = group.escort_slot.map(|slot| GroupMemberId {
+                group: GroupId::Scavengers(key),
+                slot,
+            });
+            if let (Some(leader), Some(follower)) =
+                (leader, follower_id.and_then(|id| group.roster.get_mut(id)))
+            {
+                follower.speed = 0.0;
+                follower.last_tick = tick;
+                let here = Tile3D::from_vec2(follower.pose.position, follower.pose.floor);
+                let destination = Tile3D::from_vec2(leader.position, leader.floor);
+                if follower.hp > 0
+                    && follower.pose.position.distance(leader.position) > 1.5
+                    && follower_id.is_some_and(|id| self.detailed.contains(&id))
+                    && stage.contains_world_tile(here.pos())
+                    && stage.contains_world_tile(destination.pos())
+                {
+                    if follower.route.is_empty() && tick >= follower.retry_at && search_budget > 0 {
+                        search_budget -= 1;
+                        self.pathfinder.find_human_path(
+                            stage,
+                            here,
+                            destination,
+                            &mut follower.route,
+                        );
+                        follower.retry_at = tick + 30;
+                    }
+                    if let Some(next) = follower.route.first().copied() {
+                        if next.floor != follower.pose.floor {
+                            if local_stair_transition(stage, &mut follower.pose, next) {
+                                follower.route.remove(0);
+                            } else {
+                                follower.route.clear();
+                                follower.retry_at = tick + 30;
+                            }
+                        } else {
+                            if stage.obstruction(next) == TileObstruction::DoorClosed
+                                && here.manhattan_2d(next) <= 1
+                            {
+                                stage.toggle_door(next);
+                            }
+                            let delta = next.center() - follower.pose.position;
+                            let mut position = follower.pose.position;
+                            stage.move_body(
+                                &mut position,
+                                follower.pose.floor,
+                                delta.clamp_length(MOVE_SPEED * DT),
+                                0.25,
+                                false,
+                                false,
+                            );
+                            if position.distance(follower.pose.position) < 0.001 {
+                                follower.route.clear();
+                            } else {
+                                follower.speed = position.distance(follower.pose.position) / DT;
+                                follower.pose.position = position;
+                                follower.pose.facing = delta.normalized();
+                            }
+                            if follower.pose.position.distance(next.center()) < 0.08
+                                && !follower.route.is_empty()
+                            {
+                                follower.route.remove(0);
+                            }
+                        }
+                    }
+                } else if follower.hp > 0 && follower.pose.position.distance(leader.position) > 1.5
+                {
+                    let route_goal = if group.returning {
+                        group.home.shelter_slots[0]
+                    } else {
+                        cache_tile
+                    };
+                    if follower.goal != Some(route_goal) || follower.route.is_empty() {
+                        // Plan from this member's actual committed position; projecting
+                        // to an unrelated route segment can cross walls or floors.
+                        let route = group
+                            .sites
+                            .values()
+                            .find_map(|site| {
+                                site_route(site, here, route_goal).map(|r| r.waypoints)
+                            })
+                            .or_else(|| {
+                                search_route(world, key, here, route_goal).map(|r| r.waypoints)
+                            })
+                            .or_else(|| {
+                                group
+                                    .returning
+                                    .then(|| {
+                                        group.sites.values().find_map(|site| {
+                                            route_to_home(world, key, site, here, route_goal)
+                                        })
+                                    })
+                                    .flatten()
+                            });
+                        follower.route = route.unwrap_or_default();
+                        if follower.route.first() == Some(&here) {
+                            follower.route.remove(0);
+                        }
+                        follower.goal = Some(route_goal);
+                    }
+                    if let Some(next) = follower.route.first().copied() {
+                        let chunk = (next.x.div_euclid(CHUNK_SIZE), next.y.div_euclid(CHUNK_SIZE));
+                        if next.floor != here.floor {
+                            if !stage.scavenger_changed_chunks.contains(&chunk)
+                                && group
+                                    .sites
+                                    .values()
+                                    .any(|site| site_stair_link(site, here, next))
+                            {
+                                follower.pose.position = next.center();
+                                follower.pose.floor = next.floor;
+                                follower.route.remove(0);
+                            }
+                        } else if here.manhattan_2d(next) <= 1 {
+                            let passable = !stage.scavenger_changed_chunks.contains(&chunk)
+                                || (stage.contains_world_tile(next.pos())
+                                    && stage.is_walkable_world(next, false));
+                            if passable {
+                                if world
+                                    .tile_at(next.pos())
+                                    .is_some_and(|tile| tile.feature == crate::Feature::Door)
+                                {
+                                    stage.scavenger_remote_doors.insert(next);
+                                }
+                                let delta = next.center() - follower.pose.position;
+                                let movement = delta.clamp_length(MOVE_SPEED * DT);
+                                follower.pose.position += movement;
+                                follower.speed = movement.length() / DT;
+                                if movement.length_squared() > 0.0 {
+                                    follower.pose.facing = delta.normalized();
+                                }
+                                if follower.pose.position.distance(next.center()) < 0.08 {
+                                    follower.route.remove(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let home_tile = group.home.shelter_slots[0];
+            let goal = if group.returning {
+                home_tile
+            } else {
+                cache_tile
+            };
+            let id = GroupMemberId {
+                group: GroupId::Scavengers(RegionKey::from_chunk(
+                    group.home.entrance.x.div_euclid(CHUNK_SIZE),
+                    group.home.entrance.y.div_euclid(CHUNK_SIZE),
+                )),
+                slot: group.collector_slot,
+            };
+            let Some(human) = group.roster.get_mut(id) else {
+                group.target = None;
+                continue;
+            };
+            if human.hp == 0 {
+                group.target = None;
+                continue;
+            }
+            human.speed = 0.0;
+            human.last_tick = tick;
+            let local = self.detailed.contains(&id)
+                && stage.contains_world_tile(
+                    Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+                );
+            if human.goal != Some(goal) {
+                human.goal = Some(goal);
+                human.search_at = None;
+            }
+            let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+            if at == goal && human.pose.position.distance(goal.center()) < 0.2 {
+                if group.returning {
+                    group.stock.deposit(&mut human.cargo);
+                    group.completed_trips += 1;
+                    group.fatigue = group.fatigue.saturating_add(1).min(5);
+                    group.stock.equip(&mut human.inventory);
+                    group.target = None;
+                    group.next_decision = tick + DECISION_TICKS * (1 + u64::from(group.fatigue));
+                    human.goal = None;
+                } else if let Some(start) = human.search_at {
+                    if tick
+                        >= start
+                            + if group.scouting_site.is_some() {
+                                12
+                            } else {
+                                SEARCH_TICKS
+                            }
+                    {
+                        if let Some(site_key) = group.scouting_site {
+                            // Only inspect nearby cache anchors after physically reaching
+                            // a search point. Walk the rest of the building in order.
+                            let mut found = Vec::new();
+                            let cx = at.x.div_euclid(CHUNK_SIZE);
+                            let cy = at.y.div_euclid(CHUNK_SIZE);
+                            for y in cy - 1..=cy + 1 {
+                                for x in cx - 1..=cx + 1 {
+                                    for spec in super::county_cache_specs(world, x, y) {
+                                        if spec.pos.floor == human.pose.floor
+                                            && spec.pos.center().distance(human.pose.position)
+                                                <= 2.0
+                                        {
+                                            found.push((spec.id, spec.pos));
+                                        }
+                                    }
+                                }
+                            }
+                            found.sort();
+                            let found = found
+                                .into_iter()
+                                .find(|(id, _)| !group.depleted.contains(id));
+                            if let Some((found_id, found_tile)) = found {
+                                if let Some(route) =
+                                    site_route(&group.sites[&site_key], at, found_tile)
+                                        .or_else(|| search_route(world, key, at, found_tile))
+                                        .filter(|route| route.waypoints.len() <= 3)
+                                {
+                                    let mut path = route.waypoints;
+                                    if !path.is_empty() {
+                                        path.remove(0);
+                                    }
+                                    human.route = path;
+                                    human.goal = None;
+                                    human.search_at = None;
+                                    group.scouting_site = None;
+                                    if let Some(mut home_route) = route_to_home(
+                                        world,
+                                        key,
+                                        &group.sites[&site_key],
+                                        found_tile,
+                                        home_tile,
+                                    )
+                                    .or_else(|| {
+                                        search_route(world, key, found_tile, home_tile)
+                                            .map(|route| route.waypoints)
+                                    }) {
+                                        home_route.reverse();
+                                        group.routes.insert(found_id, home_route);
+                                    }
+                                    group.searched_sites.insert(site_key);
+                                    group.target = Some((found_id, found_tile));
+                                    continue;
+                                }
+                            }
+                            let points = &group.sites[&site_key].search_points;
+                            if let Some(index) = points.iter().position(|point| *point == at) {
+                                group.search_index = group.search_index.max(index);
+                            }
+                            let mut next = None;
+                            while group.search_index + 1 < points.len() {
+                                group.search_index += 1;
+                                let point = points[group.search_index];
+                                if let Some(route) = site_route(&group.sites[&site_key], at, point)
+                                {
+                                    next = Some((point, route.waypoints));
+                                    break;
+                                }
+                            }
+                            if let Some((point, mut route)) = next {
+                                if !route.is_empty() {
+                                    route.remove(0);
+                                }
+                                human.route = route;
+                                human.goal = None;
+                                human.search_at = None;
+                                group.target = Some((0, point));
+                            } else {
+                                group.scouting_site = None;
+                                group.searched_sites.insert(site_key);
+                                group.returning = true;
+                                human.route = route_to_home(
+                                    world,
+                                    key,
+                                    &group.sites[&site_key],
+                                    at,
+                                    home_tile,
+                                )
+                                .unwrap_or_default();
+                                if !human.route.is_empty() {
+                                    human.route.remove(0);
+                                }
+                                human.goal = None;
+                                human.search_at = None;
+                            }
+                            continue;
+                        }
+                        let preview = stage.preview_scavenger_cache(cache_id);
+                        let fits = preview.is_some_and(|loot| human.cargo.can_carry(loot));
+                        if let Some(loot) = fits
+                            .then(|| {
+                                stage.try_take_county_cache(
+                                    cache_id,
+                                    CacheClaimant::Scavenger,
+                                    tick,
+                                )
+                            })
+                            .flatten()
+                        {
+                            *group.successes.entry(cache_id).or_default() += 1;
+                            // Keep the pickup in cargo until the collector reaches
+                            // home; equipment is distributed from stock on deposit.
+                            human.cargo.add_loot(loot);
+                        } else if preview.is_none() {
+                            group.depleted.insert(cache_id);
+                        }
+                        group.returning = true;
+                        human.route = group.routes.get(&cache_id).cloned().unwrap_or_default();
+                        human.route.reverse();
+                        if !human.route.is_empty() {
+                            human.route.remove(0);
+                        }
+                        human.goal = None;
+                        human.search_at = None;
+                    }
+                } else {
+                    human.search_at = Some(tick);
+                }
+                continue;
+            }
+            if local
+                && stage.contains_world_tile(goal.pos())
+                && human.route.is_empty()
+                && tick >= human.retry_at
+                && search_budget > 0
+            {
+                search_budget -= 1;
+                self.pathfinder
+                    .find_human_path(stage, at, goal, &mut human.route);
+                human.retry_at = tick + 30;
+            }
+            if let Some(next) = human.route.first().copied() {
+                if at.manhattan_2d(next) > 1 {
+                    human.route.clear();
+                    human.retry_at = tick;
+                    continue;
+                }
+                if next.floor != human.pose.floor {
+                    let remote_valid = !local
+                        && group
+                            .sites
+                            .values()
+                            .any(|site| site_stair_link(site, at, next))
+                        && !stage
+                            .scavenger_changed_chunks
+                            .contains(&(at.x.div_euclid(CHUNK_SIZE), at.y.div_euclid(CHUNK_SIZE)));
+                    if (local && local_stair_transition(stage, &mut human.pose, next))
+                        || remote_valid
+                    {
+                        if remote_valid {
+                            human.pose.position = next.center();
+                            human.pose.floor = next.floor;
+                        }
+                        human.route.remove(0);
+                    } else {
+                        human.route.clear();
+                        human.retry_at = tick + 30;
+                    }
+                    continue;
+                }
+                let next_local = stage.contains_world_tile(next.pos());
+                if local
+                    && next_local
+                    && stage.obstruction(next) == TileObstruction::DoorClosed
+                    && at.manhattan_2d(next) <= 1
+                {
+                    stage.toggle_door(next);
+                }
+                let delta = next.center() - human.pose.position;
+                let movement = delta.clamp_length(MOVE_SPEED * DT);
+                let mut position = human.pose.position;
+                if local && next_local {
+                    stage.move_body(
+                        &mut position,
+                        human.pose.floor,
+                        movement,
+                        0.25,
+                        false,
+                        false,
+                    );
+                } else {
+                    let chunk = (next.x.div_euclid(CHUNK_SIZE), next.y.div_euclid(CHUNK_SIZE));
+                    if stage.scavenger_changed_chunks.contains(&chunk) {
+                        if !stage.is_walkable_world(next, false) {
+                            continue;
+                        }
+                    } else if world
+                        .tile_at(next.pos())
+                        .is_some_and(|tile| tile.feature == crate::Feature::Door)
+                    {
+                        if at.manhattan_2d(next) > 1 {
+                            continue;
+                        }
+                        stage.scavenger_remote_doors.insert(next);
+                    }
+                    position += movement;
+                }
+                if position.distance(human.pose.position) < 0.001 {
+                    human.route.clear();
+                    human.retry_at = tick + 30;
+                } else {
+                    human.speed = position.distance(human.pose.position) / DT;
+                    human.pose.position = position;
+                    human.pose.facing = delta.normalized();
+                }
+                if human.pose.position.distance(next.center()) < 0.08 {
+                    human.route.remove(0);
+                }
+            }
+        }
+    }
+}
+
+fn route_to_home(
+    world: &World,
+    region: RegionKey,
+    site: &SitePlan,
+    start: Tile3D,
+    home: Tile3D,
+) -> Option<Vec<Tile3D>> {
+    let mut inside = site_route(site, start, site.entrance)?.waypoints;
+    let outside = search_route(world, region, site.entrance, home)?.waypoints;
+    inside.extend(outside.into_iter().skip(1));
+    Some(inside)
+}
+
+/// Only change floors through a currently valid stair link and supported landing.
+fn local_stair_transition(stage: &CountyStage, pose: &mut Pose, next: Tile3D) -> bool {
+    let here = Tile3D::from_vec2(pose.position, pose.floor);
+    let (links, count) = stage.stair_links(here);
+    let Some((_, direction)) = links
+        .into_iter()
+        .take(count)
+        .flatten()
+        .find(|(tile, _)| *tile == next)
+    else {
+        return false;
+    };
+    if !stage.is_walkable(next, false) {
+        return false;
+    }
+    let body = crate::action::ai::actor_stair_landing(stage, next, direction, pose.facing, false);
+    pose.position = body.position.xy();
+    pose.floor = next.floor;
+    true
+}
+
+impl CountyStage {
+    fn materialize_scavenger_doors(&mut self) {
+        let doors: Vec<_> = self
+            .scavenger_remote_doors
+            .iter()
+            .copied()
+            .filter(|tile| self.contains_world_tile(tile.pos()))
+            .collect();
+        for tile in doors {
+            if self.obstruction(tile) == TileObstruction::DoorClosed {
+                self.toggle_door(tile);
+            }
+            self.scavenger_remote_doors.remove(&tile);
+        }
+    }
+    pub(in crate::action) fn install_scavengers(&mut self, world: &World, focus: Position) {
+        let mut population = Population::default();
+        population.activate(world, focus, 0);
+        population.select_detailed(focus);
+        self.scavengers = Some(population);
+    }
+    pub(in crate::action) fn activate_scavengers(
+        &mut self,
+        world: &World,
+        focus: Position,
+        tick: u64,
+    ) {
+        self.materialize_scavenger_doors();
+        if let Some(population) = &mut self.scavengers {
+            population.activate(world, focus, tick);
+            population.select_detailed(focus);
+        }
+    }
+    pub(in crate::action) fn step_scavengers(&mut self, world: &World, focus: Position, tick: u64) {
+        self.materialize_scavenger_doors();
+        if let Some(mut population) = self.scavengers.take() {
+            population.step(self, world, focus, tick);
+            self.scavengers = Some(population);
+        }
+    }
+    pub(in crate::action) fn local_scavengers(&self, _listener: Vec2) -> Vec<ScavengerTarget> {
+        let Some(population) = &self.scavengers else {
+            return Vec::new();
+        };
+        population
+            .groups
+            .values()
+            .flat_map(|group| group.roster.iter())
+            .filter_map(|(id, human)| {
+                if human.hp == 0
+                    || !population.detailed.contains(&id)
+                    || !self.contains_world_tile(
+                        Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+                    )
+                {
+                    return None;
+                }
+                let (base_z, _, _) =
+                    resolve_actor_support(self, human.pose.position, human.pose.floor);
+                Some(ScavengerTarget {
+                    id,
+                    pose: human.pose,
+                    base_z,
+                    hp: human.hp,
+                    inventory: human.inventory.clone(),
+                    last_flame: human.last_flame,
+                })
+            })
+            .collect()
+    }
+    pub(in crate::action) fn damage_scavenger(&mut self, id: GroupMemberId, damage: u8) {
+        let GroupId::Scavengers(region) = id.group else {
+            return;
+        };
+        let Some(group) = self
+            .scavengers
+            .as_mut()
+            .and_then(|p| p.groups.get_mut(&region))
+        else {
+            return;
+        };
+        let mut died = false;
+        group.roster.retain_mut(|member_id, human| {
+            if member_id != id {
+                return true;
+            }
+            human.hp = human.hp.saturating_sub(damage);
+            if human.hp == 0 {
+                group.lost.deposit(&mut human.cargo);
+                group.lost.absorb_inventory(&mut human.inventory);
+                died = true;
+                false
+            } else {
+                true
+            }
+        });
+        if died && id.slot == group.collector_slot {
+            group.target = None;
+            group.escort_slot = None;
+            group.next_decision = 0;
+        } else if died && group.escort_slot == Some(id.slot) {
+            group.escort_slot = None;
+        }
+    }
+
+    pub(in crate::action) fn mark_scavenger_firing(
+        &mut self,
+        id: GroupMemberId,
+        tick: u64,
+        facing: Vec2,
+    ) {
+        let GroupId::Scavengers(region) = id.group else {
+            return;
+        };
+        if let Some(human) = self
+            .scavengers
+            .as_mut()
+            .and_then(|p| p.groups.get_mut(&region))
+            .and_then(|g| g.roster.get_mut(id))
+        {
+            human.last_tick = tick;
+            human.firing_until = tick + 6;
+            human.pose.facing = facing;
+        }
+    }
+    pub(in crate::action) fn mark_scavenger_flame(&mut self, id: GroupMemberId, tick: u64) {
+        let GroupId::Scavengers(region) = id.group else {
+            return;
+        };
+        if let Some(human) = self
+            .scavengers
+            .as_mut()
+            .and_then(|p| p.groups.get_mut(&region))
+            .and_then(|g| g.roster.get_mut(id))
+        {
+            human.last_flame = Some(tick);
+        }
+    }
+    pub(in crate::action) fn with_scavenger_state<R>(
+        &mut self,
+        id: GroupMemberId,
+        f: impl FnOnce(&mut u8, &mut Inventory) -> R,
+    ) -> Option<R> {
+        let GroupId::Scavengers(region) = id.group else {
+            return None;
+        };
+        let human = self
+            .scavengers
+            .as_mut()?
+            .groups
+            .get_mut(&region)?
+            .roster
+            .get_mut(id)?;
+        (human.hp > 0).then(|| f(&mut human.hp, &mut human.inventory))
+    }
+    pub(in crate::action) fn with_scavenger_inventory<R>(
+        &mut self,
+        id: GroupMemberId,
+        f: impl FnOnce(&mut Inventory) -> R,
+    ) -> Option<R> {
+        let GroupId::Scavengers(region) = id.group else {
+            return None;
+        };
+        let human = self
+            .scavengers
+            .as_mut()?
+            .groups
+            .get_mut(&region)?
+            .roster
+            .get_mut(id)?;
+        (human.hp > 0).then(|| f(&mut human.inventory))
+    }
+    pub(in crate::action) fn scavenger_atlas_json(&self) -> String {
+        use std::fmt::Write;
+        let mut json = String::from("{\"members\":[");
+        if let Some(population) = &self.scavengers {
+            let mut first = true;
+            for group in population.groups.values() {
+                for (id, human) in group.roster.iter() {
+                    if !first {
+                        json.push(',');
+                    }
+                    first = false;
+                    let _ = write!(
+                        json,
+                        "{{\"id\":\"{}\",\"x\":{},\"y\":{},\"floor\":{}}}",
+                        id.view_id().unwrap_or(0),
+                        human.pose.position.x,
+                        human.pose.position.y,
+                        human.pose.floor
+                    );
+                }
+            }
+            json.push_str("],\"homes\":[");
+            for (i, group) in population.groups.values().enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                let tile = group.home.entrance;
+                let _ = write!(
+                    json,
+                    "{{\"x\":{},\"y\":{},\"floor\":{}}}",
+                    tile.x, tile.y, tile.floor
+                );
+            }
+        } else {
+            json.push_str("],\"homes\":[");
+        }
+        json.push_str("]}");
+        json
+    }
+
+    pub(in crate::action) fn scavenger_views(&self) -> Vec<SurvivorView> {
+        let Some(population) = &self.scavengers else {
+            return Vec::new();
+        };
+        population
+            .groups
+            .values()
+            .flat_map(|group| {
+                group
+                    .roster
+                    .iter()
+                    .map(move |(id, human)| (group, id, human))
+            })
+            .filter_map(|(group, id, human)| {
+                if human.hp == 0
+                    || !population.detailed.contains(&id)
+                    || !self.contains_world_tile(
+                        Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+                    )
+                {
+                    return None;
+                }
+                let (base_z, _, _) =
+                    resolve_actor_support(self, human.pose.position, human.pose.floor);
+                Some(SurvivorView {
+                    id: id.view_id()?,
+                    pose: human.pose,
+                    hp: human.hp,
+                    max_hp: 6,
+                    variant: id.slot,
+                    base_z,
+                    firing: human.firing_until > population.now,
+                    speed: human.speed,
+                    equipped: human.inventory.equipped,
+                    activity: if human.search_at.is_some() {
+                        super::super::SurvivorActivity::Searching
+                    } else if human.goal.is_some() {
+                        super::super::SurvivorActivity::Traveling
+                    } else if group.target.is_some() {
+                        super::super::SurvivorActivity::Holding
+                    } else {
+                        super::super::SurvivorActivity::Resting
+                    },
+                    group_tint: match id.group {
+                        GroupId::Scavengers(region) => crate::action::mix64(
+                            (region.x as u32 as u64) << 32 | region.y as u32 as u64,
+                        ) as u8,
+                        _ => 0,
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use crate::action::{ActionGame, ActionInput, Stage};
+    #[test]
+    fn county_population_has_stable_holders_and_a_moving_expedition() {
+        let mut game = ActionGame::county(42);
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        let population = county.scavengers.as_ref().unwrap();
+        let group = population.groups.values().next().expect("seed 42 group");
+        let home = group.home.shelter_slots[1];
+        assert!(game.teleport(home).is_some());
+        let initial = game.survivor_views();
+        assert!(initial.len() >= 3);
+        for _ in 0..300 {
+            game.step(ActionInput::default());
+        }
+        let after = game.survivor_views();
+        assert!(
+            initial
+                .iter()
+                .filter(|first| after.iter().any(|second| second.id == first.id
+                    && second.pose.position.distance(first.pose.position) > 0.1))
+                .count()
+                >= 2,
+            "collector and escort should move"
+        );
+        assert!(
+            initial.iter().any(|first| {
+                after.iter().any(|second| {
+                    second.id == first.id && second.pose.position == first.pose.position
+                })
+            }),
+            "holder should stay"
+        );
+    }
+    #[test]
+    fn expedition_claims_once_and_returns_without_the_player() {
+        let world = crate::World::new(42);
+        let (mut stage, spawn, mut monsters) = super::CountyStage::new(&world, 42);
+        stage.install_scavengers(&world, spawn.pos());
+        let home = stage
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .next()
+            .expect("group")
+            .home
+            .shelter_slots[0];
+        stage.sync_active_window(&world, home.pos(), &mut monsters);
+        for tick in 1..30000 {
+            stage.step_scavengers(&world, home.pos(), tick);
+        }
+        let group = stage
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .next()
+            .unwrap();
+        assert!(
+            !stage.opened_cache_ids.is_empty(),
+            "an expedition must complete a real cache transaction"
+        );
+        assert!(group.completed_trips > 0, "the collector must return home");
+    }
+    #[test]
+    fn player_wins_claim_and_group_marks_it_depleted() {
+        let world = crate::World::new(42);
+        let (mut stage, spawn, mut monsters) = super::CountyStage::new(&world, 42);
+        stage.install_scavengers(&world, spawn.pos());
+        let home = stage
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .next()
+            .unwrap()
+            .home
+            .shelter_slots[0];
+        stage.sync_active_window(&world, home.pos(), &mut monsters);
+        stage.step_scavengers(&world, home.pos(), 1);
+        assert!(stage.opened_cache_ids.is_empty());
+        assert!(
+            stage
+                .scavengers
+                .as_ref()
+                .unwrap()
+                .groups
+                .values()
+                .filter_map(|group| group.target)
+                .all(|target| target.0 == 0),
+            "dispatch must target search points, not caches"
+        );
+        let mut discovered = None;
+        for tick in 2..30000 {
+            stage.step_scavengers(&world, home.pos(), tick);
+            discovered =
+                stage
+                    .scavengers
+                    .as_ref()
+                    .unwrap()
+                    .groups
+                    .iter()
+                    .find_map(|(region, group)| {
+                        group
+                            .target
+                            .filter(|target| target.0 != 0)
+                            .map(|target| (*region, target, tick))
+                    });
+            if discovered.is_some() {
+                break;
+            }
+        }
+        let (region, target, found_at) = discovered.expect("squad discovers a cache");
+        assert!(
+            stage
+                .try_take_county_cache(target.0, super::CacheClaimant::Player, found_at)
+                .is_some()
+        );
+        for tick in found_at + 1..found_at + 10000 {
+            stage.step_scavengers(&world, home.pos(), tick);
+        }
+        let group = &stage.scavengers.as_ref().unwrap().groups[&region];
+        assert!(group.depleted.contains(&target.0));
+        assert!(group.completed_trips > 0);
+    }
+
+    #[test]
+    fn atlas_snapshot_uses_retained_living_member_positions_and_homes() {
+        let mut game = ActionGame::county(42);
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county")
+        };
+        let population = county.scavengers.as_mut().unwrap();
+        let group = population.groups.values_mut().next().unwrap();
+        let home = group.home.entrance;
+        let id = group.roster.iter().next().unwrap().0;
+        let human = group.roster.get_mut(id).unwrap();
+        human.pose.position = crate::Vec2::new(-123.25, 456.5);
+        let json = county.scavenger_atlas_json();
+        assert!(json.contains("\"x\":-123.25,\"y\":456.5"));
+        assert!(json.contains(&format!("\"x\":{},\"y\":{}", home.x, home.y)));
+        county.damage_scavenger(id, 255);
+        assert!(
+            !county
+                .scavenger_atlas_json()
+                .contains("\"x\":-123.25,\"y\":456.5")
+        );
+    }
+
+    #[test]
+    fn holder_recoil_expires_and_keeps_committed_facing() {
+        let mut game = ActionGame::county(42);
+        let Stage::County(county) = &game.stage else {
+            panic!("county")
+        };
+        let home = county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .next()
+            .unwrap()
+            .home
+            .shelter_slots[0];
+        assert!(game.teleport(home).is_some());
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county")
+        };
+        let id = county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .detailed
+            .iter()
+            .copied()
+            .next()
+            .unwrap();
+        county.mark_scavenger_firing(id, 10, crate::Vec2::new(1.0, 0.0));
+        county.scavengers.as_mut().unwrap().now = 12;
+        let shot = county
+            .scavenger_views()
+            .into_iter()
+            .find(|view| view.id == id.view_id().unwrap())
+            .unwrap();
+        assert!(shot.firing);
+        assert_eq!(shot.pose.facing, crate::Vec2::new(1.0, 0.0));
+        county.scavengers.as_mut().unwrap().now = 16;
+        assert!(
+            !county
+                .scavenger_views()
+                .into_iter()
+                .find(|view| view.id == id.view_id().unwrap())
+                .unwrap()
+                .firing
+        );
+    }
+
+    #[test]
+    fn atlas_revisit_preserves_member_ids_and_health() {
+        let mut game = ActionGame::county(42);
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        let home = county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .values()
+            .next()
+            .unwrap()
+            .home
+            .shelter_slots[0];
+        assert!(game.teleport(home).is_some());
+        let before = game.survivor_views();
+        assert!(!before.is_empty());
+        let away = crate::action::Tile3D::new(400, 400, 0);
+        assert!(game.teleport(away).is_some());
+        assert!(game.teleport(home).is_some());
+        let after = game.survivor_views();
+        for actor in before {
+            assert!(
+                after
+                    .iter()
+                    .any(|other| other.id == actor.id && other.hp == actor.hp)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "scavengers/combat_tests.rs"]
+mod combat_tests;

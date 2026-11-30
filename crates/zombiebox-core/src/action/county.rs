@@ -1,7 +1,7 @@
 //! Streaming `512 × 512 × 3` procedural county runtime implementing `CombatWorld`.
 
 mod road_pack;
-mod survivor_pack;
+mod scavengers;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,7 +24,6 @@ use super::ai::Monster;
 use super::prop_catalog::PropId;
 use super::props::{CellAttachment, PropFacing, PropSpan};
 use road_pack::{RoadPack, is_any_road_pack};
-use survivor_pack::SurvivorPack;
 
 fn road_sign_readable(destination: RoadDestination, arrow: RoadArrow) -> ReadableId {
     match (destination, arrow) {
@@ -52,6 +51,48 @@ use super::types::{
     SpatialCell, Surface, Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo,
     TileVisibility, Vec2, WallOrientation, Weapon, WingRect, mix64, pack_chunk_slot_id,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CacheClaimant {
+    Player,
+    Scavenger,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CountyCacheSpec {
+    pub id: CacheId,
+    pub pos: Tile3D,
+    pub kind: CacheKind,
+    pub loot: CacheLoot,
+}
+
+/// The canonical chunk-owned cache enumeration, shared by planners and streaming.
+pub(crate) fn county_cache_specs(world: &World, cx: i32, cy: i32) -> Vec<CountyCacheSpec> {
+    let Some(sites) = world.chunk_sites(cx, cy) else {
+        return Vec::new();
+    };
+    let expansion = world.expansion_sites(cx, cy);
+    sites
+        .loot
+        .into_iter()
+        .copied()
+        .chain(expansion.loot)
+        .enumerate()
+        .map(|(slot, site)| {
+            let district = world
+                .tile_at(site.position)
+                .map_or(District::Farm, |t| t.district);
+            let (kind, loot) =
+                roll_cache_loot(world.seed(), site.position, site.floor, site.kind, district);
+            CountyCacheSpec {
+                id: pack_chunk_slot_id(cx, cy, slot as u16),
+                pos: Tile3D::from_pos(site.position, site.floor),
+                kind,
+                loot,
+            }
+        })
+        .collect()
+}
 
 /// Simulation/streaming window around the player. Kept one chunk wider than
 /// the renderer's active radius so chunk snapshots stay fully populated.
@@ -145,12 +186,10 @@ pub struct CountyStage {
     chunks: HashMap<(i32, i32), Box<CountyChunk>>,
     hibernated_monsters: HashMap<(i32, i32), Vec<Monster>>,
     evictable_chunks: HashSet<(i32, i32)>,
-    road_pack: Option<RoadPack>,
-    /// Additional named road packs. `road_pack` remains as a compatibility
-    /// handle for the original single-pack encounter and always refers to the
-    /// first entry in this collection.
+    scavenger_changed_chunks: HashSet<(i32, i32)>,
+    scavenger_remote_doors: HashSet<Tile3D>,
     road_packs: Vec<RoadPack>,
-    survivor_pack: Option<SurvivorPack>,
+    scavengers: Option<scavengers::Population>,
     window_cx: i32,
     window_cy: i32,
     window_origin: Position,
@@ -163,6 +202,8 @@ pub struct CountyStage {
     blueprint_readables: Vec<(ReadableId, PropAnchor)>,
     blueprint_readable_uids: HashSet<u64>,
     cache_index_by_id: HashMap<CacheId, usize>,
+    opened_cache_ids: HashSet<CacheId>,
+    protected_cache_ids: HashSet<CacheId>,
     window_max_floors: u8,
     window_buildings: Vec<BuildingInfo>,
     caches: Vec<SupplyCache>,
@@ -200,9 +241,10 @@ impl CountyStage {
             chunks,
             hibernated_monsters,
             evictable_chunks: HashSet::new(),
-            road_pack: None,
+            scavenger_changed_chunks: HashSet::new(),
+            scavenger_remote_doors: HashSet::new(),
             road_packs: Vec::new(),
-            survivor_pack: None,
+            scavengers: None,
             window_cx: wcx,
             window_cy: wcy,
             window_origin,
@@ -215,6 +257,8 @@ impl CountyStage {
             blueprint_readables: Vec::new(),
             blueprint_readable_uids: HashSet::new(),
             cache_index_by_id: HashMap::new(),
+            opened_cache_ids: HashSet::new(),
+            protected_cache_ids: HashSet::new(),
             window_max_floors: 1,
             window_buildings: Vec::new(),
             caches: Vec::new(),
@@ -459,7 +503,7 @@ impl CountyStage {
             self.evict_pristine_chunks(world, old_wcx, old_wcy, new_wcx, new_wcy);
             self.terrain_version += 1;
         }
-        self.sync_road_pack(focus, active_monsters);
+        self.sync_road_packs(focus, active_monsters);
     }
 
     fn next_building_id(&self) -> BuildingId {
@@ -570,6 +614,7 @@ impl CountyStage {
     fn mark_chunk_dirty(&mut self, pos: Position) {
         let key = (pos.x.div_euclid(CHUNK_SIZE), pos.y.div_euclid(CHUNK_SIZE));
         self.evictable_chunks.remove(&key);
+        self.scavenger_changed_chunks.insert(key);
     }
 
     fn rebuild_window_buildings(&mut self) {
@@ -753,9 +798,7 @@ impl CountyStage {
             && expansion_sites.infected.is_empty();
         let mut buildings: Vec<_> = sites.buildings.into_iter().map(|b| b.clone()).collect();
         buildings.extend(expansion_sites.buildings.iter().cloned());
-        let mut loot_sites: Vec<_> = sites.loot.into_iter().copied().collect();
         let mut infected_sites: Vec<_> = sites.infected.into_iter().copied().collect();
-        loot_sites.extend(expansion_sites.loot);
         infected_sites.extend(expansion_sites.infected);
 
         // Outdoor parked vehicles use the same stable anchor registry as interior
@@ -1129,20 +1172,14 @@ impl CountyStage {
         }
 
         // 3. Materialize chunk-owned loot caches.
-        for (cache_slot, site) in loot_sites.into_iter().enumerate() {
-            let district = world
-                .tile_at(site.position)
-                .map_or(District::Farm, |t| t.district);
-            let (kind, loot) =
-                roll_cache_loot(self.seed, site.position, site.floor, site.kind, district);
-            let id = pack_chunk_slot_id(cx, cy, cache_slot as u16);
-            self.cache_index_by_id.insert(id, self.caches.len());
+        for spec in county_cache_specs(world, cx, cy) {
+            self.cache_index_by_id.insert(spec.id, self.caches.len());
             self.caches.push(SupplyCache {
-                id,
-                pos: Tile3D::from_pos(site.position, site.floor),
-                kind,
-                loot,
-                opened: false,
+                id: spec.id,
+                pos: spec.pos,
+                kind: spec.kind,
+                loot: spec.loot,
+                opened: self.opened_cache_ids.contains(&spec.id),
             });
         }
 
@@ -1187,6 +1224,7 @@ impl CountyStage {
             .map(|(i, _)| i);
 
         if let Some(idx) = best_idx {
+            self.protected_cache_ids.insert(self.caches[idx].id);
             self.caches[idx].kind = CacheKind::Weapon;
             self.caches[idx].loot = CacheLoot {
                 weapon: Some(Weapon::Pistol),
@@ -1200,12 +1238,13 @@ impl CountyStage {
 
     fn ensure_starter_axe(&mut self, entry: Position, wake: Position) {
         let wake_vec = Vec2::new(wake.x as f32, wake.y as f32);
-        let has_nearby_axe = self.caches.iter().any(|c| {
+        let nearby_axe = self.caches.iter().find(|c| {
             c.pos.floor == 0
                 && c.loot.weapon == Some(Weapon::Axe)
                 && c.pos.center().distance(wake_vec) <= 8.0
         });
-        if has_nearby_axe {
+        if let Some(cache) = nearby_axe {
+            self.protected_cache_ids.insert(cache.id);
             return;
         }
 
@@ -1223,6 +1262,7 @@ impl CountyStage {
 
     fn add_starter_cache(&mut self, id: CacheId, pos: Position, loot: CacheLoot) {
         // Run-owned IDs live outside the generated chunk-slot space.
+        self.protected_cache_ids.insert(id);
         self.cache_index_by_id.insert(id, self.caches.len());
         self.caches.push(SupplyCache {
             id,
@@ -1567,12 +1607,62 @@ impl CountyStage {
     }
 
     pub fn take_cache(&mut self, id: CacheId) -> Option<CacheLoot> {
-        let cache = &mut self.caches[*self.cache_index_by_id.get(&id)?];
-        if cache.opened {
+        self.try_take_county_cache(id, CacheClaimant::Player, 0)
+    }
+
+    /// Inspect the same immutable payload used by the subsequent atomic claim.
+    fn preview_scavenger_cache(&self, id: CacheId) -> Option<CacheLoot> {
+        if self.opened_cache_ids.contains(&id) || self.protected_cache_ids.contains(&id) {
             return None;
         }
-        cache.opened = true;
-        Some(cache.loot)
+        if let Some(&index) = self.cache_index_by_id.get(&id) {
+            let cache = &self.caches[index];
+            return (!cache.opened).then_some(cache.loot);
+        }
+        if id >> 63 != 0 {
+            return None;
+        }
+        let cx = ((id >> 39) as i32) - (1 << 23);
+        let cy = (((id >> 15) & 0xff_ffff) as i32) - (1 << 23);
+        county_cache_specs(&self.world, cx, cy)
+            .into_iter()
+            .find(|spec| spec.id == id)
+            .map(|spec| spec.loot)
+    }
+
+    /// Atomically opens a cache, including one outside the materialized window.
+    /// Callers must validate actor reachability and completed search before claiming.
+    pub(crate) fn try_take_county_cache(
+        &mut self,
+        id: CacheId,
+        claimant: CacheClaimant,
+        _tick: u64,
+    ) -> Option<CacheLoot> {
+        if self.opened_cache_ids.contains(&id)
+            || (claimant == CacheClaimant::Scavenger && self.protected_cache_ids.contains(&id))
+        {
+            return None;
+        }
+        let loot = if let Some(&index) = self.cache_index_by_id.get(&id) {
+            let cache = &mut self.caches[index];
+            if cache.opened {
+                return None;
+            }
+            cache.opened = true;
+            cache.loot
+        } else {
+            if id >> 63 != 0 {
+                return None;
+            }
+            let cx = ((id >> 39) as i32) - (1 << 23);
+            let cy = (((id >> 15) & 0xff_ffff) as i32) - (1 << 23);
+            county_cache_specs(&self.world, cx, cy)
+                .into_iter()
+                .find(|spec| spec.id == id)?
+                .loot
+        };
+        self.opened_cache_ids.insert(id);
+        Some(loot)
     }
 
     pub fn cache_views(

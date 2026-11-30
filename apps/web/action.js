@@ -1300,6 +1300,12 @@
       py: String(state.playerY),
       pf: String(state.playerFloor),
     });
+    if (isActive && state.runId) {
+      try {
+        const response = await fetch(`/api/action/${state.runId}/scavenger-atlas`, { method: "POST" });
+        if (response.ok) params.set("scavengers", await response.text());
+      } catch (_) { /* The atlas remains usable if the debug snapshot is unavailable. */ }
+    }
     location.href = `/county.html?${params.toString()}`;
   }
 

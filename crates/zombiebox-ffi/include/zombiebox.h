@@ -50,6 +50,8 @@ void zb_survey_v1_free(char *survey);
 
 /* Action-game run and renderer. Call on one thread for the lifetime of the run. */
 typedef struct ZbAction ZbAction;
+/* Release the returned debug atlas JSON with zb_survey_v1_free. */
+char *zb_action_scavenger_atlas(const ZbAction *run);
 
 /* Static UTF-8 strings for Readable IDs; pointers remain valid for process life. */
 const char *zb_action_readable_title(uint8_t id);

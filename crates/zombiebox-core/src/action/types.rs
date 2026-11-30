@@ -195,6 +195,14 @@ pub struct Pose {
 /// Lightweight county survivor presentation/state view. Survivors are kept
 /// outside the infected roster so HUD threat counts and infected AI remain
 /// unchanged while hosts can render the existing human rig.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurvivorActivity {
+    Holding,
+    Traveling,
+    Searching,
+    Resting,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurvivorView {
     pub id: u64,
@@ -205,6 +213,10 @@ pub struct SurvivorView {
     /// Absolute support elevation used by the 3D actor renderer.
     pub base_z: f32,
     pub firing: bool,
+    pub speed: f32,
+    pub equipped: Option<Weapon>,
+    pub group_tint: u8,
+    pub activity: SurvivorActivity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -885,6 +897,14 @@ pub enum FloorTransition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScavengerCueKind {
+    Swing,
+    ReloadStart,
+    ReloadFinish,
+    Heal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ActionEvent {
     VehicleCrash {
         id: VehicleId,
@@ -924,6 +944,21 @@ pub enum ActionEvent {
         facing: Vec2,
         dir: Vec3,
     },
+    ScavengerCue {
+        id: super::groups::GroupMemberId,
+        at: Vec3,
+        kind: ScavengerCueKind,
+    },
+    ScavengerHurt {
+        id: super::groups::GroupMemberId,
+        damage: u8,
+    },
+    ScavengerShot {
+        id: super::groups::GroupMemberId,
+        weapon: Weapon,
+        muzzle: Vec3,
+        floor: Floor,
+    },
     SurvivorShot {
         muzzle: Vec3,
         floor: Floor,
@@ -948,6 +983,14 @@ pub enum ActionEvent {
         from: Vec3,
         to: Vec3,
         floor: Floor,
+    },
+    /// A scavenger flame pulse with its emitter footprint for safe heat deposition.
+    ScavengerFlame {
+        id: super::groups::GroupMemberId,
+        from: Vec3,
+        to: Vec3,
+        floor: Floor,
+        emitter: Vec3,
     },
     RocketBlast {
         at: Vec3,

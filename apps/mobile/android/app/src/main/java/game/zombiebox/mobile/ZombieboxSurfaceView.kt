@@ -288,12 +288,14 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             val loc = IntArray(5)
             val handle = Runs.handle(this)
             if (handle != 0L) NativeGame.locationV2(handle, loc)
+            val scavengers = if (active && handle != 0L) NativeGame.scavengerAtlas(handle)?.toString(Charsets.UTF_8) else null
             Runs.main.post {
                 if (token != runGeneration || !isAttachedToWindow) return@post
                 val activity = reactContext.currentActivity
                 val intent = Intent(activity ?: reactContext, CountyActivity::class.java).apply {
                     putExtra("seed", seedStr); putExtra("active", active)
                     putExtra("px", loc[0]); putExtra("py", loc[1]); putExtra("pf", loc[2])
+                    putExtra("scavengers", scavengers)
                 }
                 if (activity != null) activity.startActivityForResult(intent, REQUEST_COUNTY_ATLAS)
                 else { intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); reactContext.startActivity(intent) }

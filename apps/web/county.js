@@ -24,6 +24,11 @@
           floor: Math.max(0, Math.trunc(pfParam)),
         }
       : null;
+  let scavengerDebug = { members: [], homes: [] };
+  try {
+    const snapshot = JSON.parse(params.get("scavengers") || "null");
+    if (initialActive && snapshot && Array.isArray(snapshot.members) && Array.isArray(snapshot.homes)) scavengerDebug = snapshot;
+  } catch (_) { /* Optional debug snapshot. */ }
   let firstLoad = true;
   const input = $("seed-input"),
     form = $("seed-form");
@@ -218,6 +223,22 @@
       ctx.beginPath();
       ctx.arc(X, Y, Math.max(1.4, scale * 0.45), 0, Math.PI * 2);
       ctx.fill();
+    }
+    if (isSameActiveRun() && scale >= 2) {
+      for (const person of scavengerDebug.members) {
+        if (person.floor !== floor) continue;
+        ctx.fillStyle = "#78bfff";
+        ctx.beginPath();
+        ctx.arc(ox + mapX(person.x) * scale, oy + mapY(person.y) * scale, Math.max(1.4, scale * 0.45), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      for (const home of scavengerDebug.homes) {
+        if (home.floor !== floor) continue;
+        const x = ox + (mapX(home.x) + 0.5) * scale, y = oy + (mapY(home.y) + 0.5) * scale;
+        ctx.fillStyle = "#78bfff";
+        ctx.font = `${Math.max(9, Math.min(13, scale * 2))}px monospace`;
+        ctx.fillText("HOME", x + 3, y - 3);
+      }
     }
     if (selected) {
       const X = ox + mapX(selected.x) * scale,
@@ -613,6 +634,15 @@
         Math.PI * 2,
       );
       fctx.fill();
+    }
+    if (isSameActiveRun()) {
+      for (const person of scavengerDebug.members) {
+        if (person.floor !== floor || !inside(building, person.x, person.y)) continue;
+        fctx.fillStyle = "#78bfff";
+        fctx.beginPath();
+        fctx.arc((person.x - building.x) * cw, (person.y - building.y) * ch, Math.max(2, Math.min(cw, ch) * 0.35), 0, Math.PI * 2);
+        fctx.fill();
+      }
     }
     if (selected && inside(building, selected.x, selected.y)) {
       fctx.strokeStyle = "#fff0b3";

@@ -1,7 +1,7 @@
 //! Procedural actor poses. Only currently visible monsters are emitted.
 pub mod zombie;
 use crate::camera::{CameraFrame, CameraMode};
-use crate::coords::{ground_align_quat, sim_to_render_point};
+use crate::coords::{ground_align_quat, render_to_sim_point, sim_to_render_point};
 use crate::interaction::{DoorReach, WindowVault};
 use crate::mesh::doors::DOOR_REACH_SECONDS;
 use crate::mesh::motorcycle::{MotorcycleLocator, motorcycle_locator};
@@ -28,6 +28,12 @@ pub struct ActorInstance {
     pub emissive_flash: [f32; 4],
 }
 pub type ActorBatches = BTreeMap<ActorPart, Vec<ActorInstance>>;
+
+fn flame_muzzle(instance: &ActorInstance) -> SimVec3 {
+    render_to_sim_point(
+        Mat4::from_cols_array_2d(&instance.model).transform_point3(Vec3::new(0.0, 0.082, 0.501)),
+    )
+}
 
 const CORPSE_LIFETIME: f32 = 6.0;
 const MAX_CORPSES: usize = 128;
@@ -103,6 +109,8 @@ impl PlayerLocomotion {
 
 pub struct ActorAnimator {
     phase: f32,
+    pub(crate) scavenger_muzzles: Vec<(u64, SimVec3)>,
+    pub(crate) player_muzzle: Option<SimVec3>,
     player_locomotion: PlayerLocomotion,
     draw_player: bool,
     first_person: Option<CameraFrame>,
@@ -116,6 +124,8 @@ impl Default for ActorAnimator {
     fn default() -> Self {
         Self {
             phase: 0.0,
+            scavenger_muzzles: Vec::new(),
+            player_muzzle: None,
             player_locomotion: PlayerLocomotion::default(),
             draw_player: true,
             first_person: None,
@@ -365,6 +375,8 @@ impl ActorAnimator {
             self.vault = None;
             self.was_mounted = mounted.is_some();
         }
+        self.scavenger_muzzles.clear();
+        self.player_muzzle = None;
         if self.draw_player && mounted.is_none() {
             draw_survivor(
                 &mut out,
@@ -382,9 +394,20 @@ impl ActorAnimator {
                 None,
             );
         }
-        // County survivor packs reuse the human survivor rig, but are emitted
-        // as independent tinted actors so they remain readable as allies.
+        if self.draw_player && weapon == Some(ActorPart::Flamethrower) && mounted.is_none() {
+            self.player_muzzle = out
+                .get(&ActorPart::Flamethrower)
+                .and_then(|v| v.last())
+                .map(flame_muzzle);
+        }
+        // Scavengers reuse the human rig and obey the same room visibility as infected.
         for survivor in &scene.survivors {
+            if !scene
+                .local_visibility
+                .is_actor_visible(survivor.pose.position, survivor.pose.floor)
+            {
+                continue;
+            }
             let before: BTreeMap<ActorPart, usize> = out
                 .iter()
                 .map(|(part, instances)| (*part, instances.len()))
@@ -398,11 +421,18 @@ impl ActorAnimator {
             draw_survivor(
                 &mut out,
                 root,
-                self.phase + survivor.variant as f32 * 0.7,
-                0.6,
+                self.phase / std::f32::consts::TAU + survivor.variant as f32 * 0.7,
+                survivor.speed,
                 0.0,
                 0.0,
-                Some(ActorPart::Pistol),
+                survivor.equipped.map(|w| match w {
+                    Weapon::Axe => ActorPart::Axe,
+                    Weapon::Pistol => ActorPart::Pistol,
+                    Weapon::Shotgun => ActorPart::Shotgun,
+                    Weapon::Flamethrower => ActorPart::Flamethrower,
+                    Weapon::AssaultRifle => ActorPart::AssaultRifle,
+                    Weapon::RocketLauncher => ActorPart::RocketLauncher,
+                }),
                 actor_meta(survivor.pose.floor),
                 if survivor.firing {
                     CombatPose::Recoil(0.7)
@@ -410,14 +440,42 @@ impl ActorAnimator {
                     CombatPose::Ready
                 },
                 false,
-                InteractionPose::default(),
+                match survivor.activity {
+                    zombiebox_core::SurvivorActivity::Searching => InteractionPose {
+                        hands: [Some((Vec3::new(-0.18, 0.65, 0.40), 0.8)), None],
+                        amount: 0.8,
+                        lean: 0.24,
+                        ..InteractionPose::default()
+                    },
+                    zombiebox_core::SurvivorActivity::Resting => InteractionPose {
+                        amount: 0.3,
+                        lean: 0.08,
+                        pelvis_drop: 0.04,
+                        ..InteractionPose::default()
+                    },
+                    _ => InteractionPose::default(),
+                },
                 0.0,
                 None,
             );
+            if survivor.equipped == Some(Weapon::Flamethrower) {
+                if let Some(instance) = out
+                    .get(&ActorPart::Flamethrower)
+                    .and_then(|v| v.get(before.get(&ActorPart::Flamethrower).copied().unwrap_or(0)))
+                {
+                    self.scavenger_muzzles
+                        .push((survivor.id, flame_muzzle(instance)));
+                }
+            }
             for (part, instances) in &mut out {
                 let start = before.get(part).copied().unwrap_or(0);
                 for instance in instances.iter_mut().skip(start) {
-                    instance.color_tint = [0.35, 0.85, 0.52, 1.0];
+                    instance.color_tint = match survivor.group_tint % 4 {
+                        0 => [0.48, 0.82, 0.55, 1.0],
+                        1 => [0.75, 0.69, 0.42, 1.0],
+                        2 => [0.55, 0.68, 0.83, 1.0],
+                        _ => [0.78, 0.55, 0.46, 1.0],
+                    };
                 }
             }
         }
@@ -436,6 +494,12 @@ impl ActorAnimator {
                 self.player_locomotion.speed,
                 view_meta,
             );
+            if part == ActorPart::Flamethrower {
+                self.player_muzzle = out
+                    .get(&ActorPart::Flamethrower)
+                    .and_then(|v| v.last())
+                    .map(flame_muzzle);
+            }
         }
         if self.draw_player
             && let Some(VehicleView::Motorcycle(moto)) = mounted
@@ -576,26 +640,83 @@ mod tests {
     #[test]
     fn county_survivors_emit_visible_tinted_human_rig_batches() {
         let game = ActionGame::county(42);
-        let scene = SceneManager::new()
+        let mut scene = SceneManager::new()
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
-        assert_eq!(scene.survivors.len(), 3);
+        for cell in &mut scene.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        scene.survivors = vec![zombiebox_core::SurvivorView {
+            id: 123,
+            pose: scene.player.render.pose,
+            hp: 6,
+            max_hp: 6,
+            variant: 0,
+            base_z: scene.player.foot_pos.z,
+            firing: false,
+            speed: 0.0,
+            equipped: Some(Weapon::Flamethrower),
+            group_tint: 1,
+            activity: zombiebox_core::SurvivorActivity::Holding,
+        }];
         let mut animator = ActorAnimator::new();
         let batches = animator.prepare(&scene, 0.016);
         let pelvis = &batches[&ActorPart::Survivor(SurvivorNode::Pelvis)];
-        assert_eq!(pelvis.len(), 4, "player plus three county survivors");
-        assert!(
-            pelvis
-                .iter()
-                .skip(1)
-                .all(|instance| instance.color_tint[1] > 0.8)
-        );
-        assert!(
-            pelvis
-                .iter()
-                .skip(1)
-                .all(|instance| instance.model[3][1] > 5.0)
-        );
+        assert_eq!(pelvis.len(), 2);
+        assert_ne!(pelvis[0].color_tint, pelvis[1].color_tint);
+        assert_eq!(animator.scavenger_muzzles[0].0, 123);
+        assert!(batches.contains_key(&ActorPart::Flamethrower));
+        for cell in &mut scene.local_visibility.cells {
+            cell.visibility = TileVisibility::Hidden;
+        }
+        let hidden = animator.prepare(&scene, 0.016);
+        assert_eq!(hidden[&ActorPart::Survivor(SurvivorNode::Pelvis)].len(), 1);
+        assert!(animator.scavenger_muzzles.is_empty());
+    }
+
+    #[test]
+    fn moving_scavenger_keeps_both_legs_attached_through_full_cycles() {
+        let game = ActionGame::county(42);
+        let mut scene = SceneManager::new()
+            .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
+            .dynamic;
+        for cell in &mut scene.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        scene.survivors = vec![zombiebox_core::SurvivorView {
+            id: 123, pose: scene.player.render.pose, hp: 6, max_hp: 6,
+            variant: 3, base_z: scene.player.foot_pos.z, firing: false,
+            speed: 2.0, equipped: None, group_tint: 1,
+            activity: zombiebox_core::SurvivorActivity::Traveling,
+        }];
+        let mut animator = ActorAnimator::new();
+        // A whole-number cycle offset must produce the same two feet. This
+        // catches an unwrapped phase being passed to one ankle's gait helper.
+        scene.survivors[0].variant = 0;
+        let baseline = animator.prepare(&scene, 0.0);
+        scene.survivors[0].variant = 10;
+        let offset = animator.prepare(&scene, 0.0);
+        for node in [SurvivorNode::FootL, SurvivorNode::FootR] {
+            let a = Mat4::from_cols_array_2d(&baseline[&ActorPart::Survivor(node)][1].model);
+            let b = Mat4::from_cols_array_2d(&offset[&ActorPart::Survivor(node)][1].model);
+            assert!(a.abs_diff_eq(b, 1e-4), "whole-cycle offset changed {node:?}");
+        }
+        scene.survivors[0].variant = 3;
+        // Rotate the actor through the views a player sees while following it.
+        for facing in [SimVec2::new(0.0, 1.0), SimVec2::new(1.0, 0.0), SimVec2::new(0.0, -1.0)] {
+            scene.survivors[0].pose.facing = facing;
+            for _ in 0..120 {
+                let batches = animator.prepare(&scene, 1.0 / 60.0);
+                let pelvis = Mat4::from_cols_array_2d(&batches[&ActorPart::Survivor(SurvivorNode::Pelvis)][1].model).w_axis.truncate();
+                for node in [SurvivorNode::ThighL, SurvivorNode::ShinL, SurvivorNode::FootL,
+                             SurvivorNode::ThighR, SurvivorNode::ShinR, SurvivorNode::FootR] {
+                    let part = &batches[&ActorPart::Survivor(node)];
+                    assert_eq!(part.len(), 2, "missing {node:?}");
+                    let point = Mat4::from_cols_array_2d(&part[1].model).w_axis.truncate();
+                    assert!(point.is_finite() && point.distance(pelvis) < 1.5, "detached {node:?}: {point:?}, pelvis {pelvis:?}");
+                }
+            }
+        }
     }
 
     #[test]

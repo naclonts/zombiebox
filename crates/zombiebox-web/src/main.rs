@@ -633,6 +633,10 @@ fn route_conn(
             return response_conn(404, "text/plain", b"not found\n", keep_alive);
         };
         return match action {
+            "scavenger-atlas" => match state.action_sessions.get(&id) {
+                Some(session) => response_conn(200, "application/json", session.game.scavenger_atlas_json().as_bytes(), keep_alive),
+                None => response_conn(404, "text/plain", b"not found\n", keep_alive),
+            },
             "teleport" => handle_action_teleport(id, body, state, keep_alive),
             "reset-clock" => handle_action_reset_clock(id, state, keep_alive),
             "frame" => handle_action_frame(id, body, state, keep_alive),

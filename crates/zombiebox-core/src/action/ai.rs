@@ -1089,6 +1089,7 @@ fn can_see_via_stair_glimpse(
 enum NavigationProfile {
     Infected { vault_windows: bool },
     OpenPassages,
+    Human,
 }
 
 pub struct Pathfinder {
@@ -1238,6 +1239,22 @@ impl Pathfinder {
         )
     }
 
+    /// Plan a bounded human route through supported, operable doorways and stairs.
+    /// Callers must open doors on arrival and verify movement against live geometry.
+    pub(super) fn find_human_path(
+        &mut self,
+        world: &dyn CombatWorld,
+        start: Tile3D,
+        goal: Tile3D,
+        out_path: &mut Vec<Tile3D>,
+    ) -> bool {
+        let found = self.find_path_for(world, start, goal, NavigationProfile::Human, out_path);
+        // Human movement consumes waypoints from the front. Infected consume
+        // the same search result in reverse from the end.
+        out_path.reverse();
+        found
+    }
+
     fn find_path_for(
         &mut self,
         world: &dyn CombatWorld,
@@ -1311,6 +1328,11 @@ impl Pathfinder {
             let cur_g = self.g_score[cur_idx as usize];
 
             for (dx, dy, diagonal) in DIRS {
+                // Human route following validates cardinal steps and live door
+                // transitions; do not produce diagonal waypoints it cannot execute.
+                if diagonal && matches!(profile, NavigationProfile::Human) {
+                    continue;
+                }
                 let next_tile = Tile3D::new(cur_tile.x + dx, cur_tile.y + dy, cur_tile.floor);
                 let Some(next_idx) = self.encode(next_tile) else {
                     continue;
@@ -1360,7 +1382,10 @@ impl Pathfinder {
                     }
                     TileObstruction::DoorClosed => {
                         if diagonal
-                            || !matches!(profile, NavigationProfile::Infected { .. })
+                            || !matches!(
+                                profile,
+                                NavigationProfile::Infected { .. } | NavigationProfile::Human
+                            )
                             || !world.has_floor(next_tile)
                         {
                             continue;
@@ -1448,6 +1473,7 @@ pub struct AiSystem {
     pub pathfinder: Pathfinder,
     last_terrain_version: u64,
     initialized_terrain: bool,
+    pub(super) human_targets: Vec<CombatTarget>,
 }
 
 impl Default for AiSystem {
@@ -1462,6 +1488,7 @@ impl AiSystem {
             pathfinder: Pathfinder::new(),
             last_terrain_version: 0,
             initialized_terrain: false,
+            human_targets: Vec::new(),
         }
     }
 
@@ -1615,6 +1642,7 @@ impl AiSystem {
                 let visible = [Some(player_target), robot_target]
                     .into_iter()
                     .flatten()
+                    .chain(self.human_targets.iter().copied())
                     .filter(|target| {
                         (!is_attacking || target.id == monster.target)
                             && Faction::Infected.hostile_to(target.id.faction())
@@ -1655,10 +1683,14 @@ impl AiSystem {
                     }
                 }
             }
-            let target = if monsters[i].target == ActorId::Player {
-                Some(player_target)
-            } else {
-                robot_target
+            let target = match monsters[i].target {
+                ActorId::Player => Some(player_target),
+                ActorId::Robot => robot_target,
+                id => self
+                    .human_targets
+                    .iter()
+                    .copied()
+                    .find(|target| target.id == id),
             };
             if target.is_none() {
                 monsters[i].has_los = false;
@@ -3199,6 +3231,74 @@ mod tests {
             }
         }
         assert!(robot.view().health < robot_health);
+        assert_eq!(health, 10);
+    }
+
+    #[test]
+    fn infected_melee_targets_scavenger_by_stable_id() {
+        use crate::action::groups::{GroupId, GroupMemberId, RegionKey};
+        let mut world = TestWorld::new(24, 24, 1);
+        let mut ai = AiSystem::new();
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(RegionKey { x: 0, y: 0 }),
+            slot: 0,
+        };
+        let human = Pose {
+            position: Vec2::new(10.6, 10.0),
+            facing: Vec2::new(-1.0, 0.0),
+            floor: 0,
+        };
+        ai.human_targets.push(CombatTarget::scavenger(
+            id,
+            human,
+            human.position.extend(0.0),
+        ));
+        let player = Pose {
+            position: Vec2::new(18.0, 18.0),
+            ..human
+        };
+        let body = BodyState::from_pose_2d(player.position, player.facing, 0.0, SupportId::Terrain);
+        let mut infected = Monster::new_in_world(
+            MonsterId(4),
+            MonsterKind::Shambler,
+            0,
+            Tile3D::new(10, 10, 0),
+            &world,
+        );
+        infected.facing = Vec2::new(1.0, 0.0);
+        let (mut health, mut iframes, mut knockback) = (10, 0, Vec2::ZERO);
+        let (mut projectiles, mut events, mut noises) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next = 1;
+        for tick in 0..=infected.spec().windup_ticks as u64 {
+            ai.step_monsters_3d(
+                &mut world,
+                std::slice::from_mut(&mut infected),
+                player,
+                body,
+                PLAYER_SHAPE.radius,
+                false,
+                &mut health,
+                &mut iframes,
+                &mut knockback,
+                &mut projectiles,
+                &mut next,
+                42,
+                tick,
+                &mut events,
+                &mut noises,
+                None,
+            );
+        }
+        assert_eq!(infected.target, ActorId::Scavenger(id));
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| matches!(e, ActionEvent::ScavengerHurt { id: target, .. } if *target == id)
+                )
+                .count(),
+            1
+        );
         assert_eq!(health, 10);
     }
 

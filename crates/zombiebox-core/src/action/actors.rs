@@ -1,5 +1,6 @@
 //! Identity and geometry shared by combat and NPC perception.
 
+use super::groups::GroupMemberId;
 use super::robot::{ROBOT_SHAPE, Robot};
 use super::{
     ActionEvent, MonsterId, PLAYER_HURT_IFRAMES, PLAYER_SHAPE, Pose, WEAPON_MUZZLE_HEIGHT,
@@ -10,6 +11,7 @@ use crate::spatial::{BodyShape, Vec2, Vec3};
 pub enum ActorId {
     Player,
     Robot,
+    Scavenger(GroupMemberId),
     Infected(MonsterId),
 }
 
@@ -22,7 +24,7 @@ pub(super) enum Faction {
 impl ActorId {
     pub(super) fn faction(self) -> Faction {
         match self {
-            Self::Player | Self::Robot => Faction::Survivors,
+            Self::Player | Self::Robot | Self::Scavenger(_) => Faction::Survivors,
             Self::Infected(_) => Faction::Infected,
         }
     }
@@ -49,6 +51,15 @@ impl CombatTarget {
             pose,
             foot,
             shape: BodyShape::new(radius, PLAYER_SHAPE.height),
+        }
+    }
+
+    pub fn scavenger(id: GroupMemberId, pose: Pose, foot: Vec3) -> Self {
+        Self {
+            id: ActorId::Scavenger(id),
+            pose,
+            foot,
+            shape: PLAYER_SHAPE,
         }
     }
 
@@ -106,6 +117,7 @@ impl SurvivorDamage<'_> {
                     });
                 }
             }
+            ActorId::Scavenger(id) => events.push(ActionEvent::ScavengerHurt { id, damage }),
             ActorId::Infected(_) => {}
         }
     }

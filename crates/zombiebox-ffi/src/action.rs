@@ -907,3 +907,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<ZbActionFrameOutputV3>(), 48);
     }
 }
+
+/// Return an owned debug atlas JSON snapshot; release with zb_survey_v1_free.
+/// # Safety
+/// The handle must be live and exclusively accessible for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_scavenger_atlas(run: *const ZbAction) -> *mut std::ffi::c_char {
+    let Some(run) = (unsafe { run.as_ref() }) else { return std::ptr::null_mut(); };
+    std::ffi::CString::new(run.game.scavenger_atlas_json()).unwrap().into_raw()
+}
