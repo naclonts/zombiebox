@@ -1117,8 +1117,7 @@ pub(crate) fn stage_supports_at<S: SpatialStageSource + ?Sized>(
                 id: super::SupportId::Terrain,
                 z: terrain.z,
                 normal: terrain.normal,
-                walkable: !matches!(f0_surface, Surface::Water | Surface::Mountain)
-                    && !terrain.is_submerged(),
+                walkable: f0_surface != Surface::Water && !terrain.is_submerged(),
                 is_stair: false,
                 floor: 0,
                 surface: f0_surface,
@@ -1130,8 +1129,7 @@ pub(crate) fn stage_supports_at<S: SpatialStageSource + ?Sized>(
             id: super::SupportId::Terrain,
             z: terrain.z,
             normal: terrain.normal,
-            walkable: !matches!(f0_surface, Surface::Water | Surface::Mountain)
-                && !terrain.is_submerged(),
+            walkable: f0_surface != Surface::Water && !terrain.is_submerged(),
             is_stair: false,
             floor: 0,
             surface: f0_surface,

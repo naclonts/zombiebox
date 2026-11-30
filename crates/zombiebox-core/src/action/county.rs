@@ -1402,9 +1402,10 @@ impl CountyStage {
         let Some(cell) = self.cell_at_world(tile) else {
             return false;
         };
-        if cell.surface == Surface::Air
-            || matches!(cell.surface, Surface::Water | Surface::Mountain)
-        {
+        if matches!(cell.surface, Surface::Air | Surface::Water) {
+            return false;
+        }
+        if cell.surface == Surface::Mountain && !self.mountain_slope_walkable(tile) {
             return false;
         }
         match cell.kind {
@@ -1419,6 +1420,15 @@ impl CountyStage {
             TileKind::BrokenWindow => can_vault_window && tile.floor == 0,
             _ => false,
         }
+    }
+
+    /// Mountain terrain is snow-covered ground, not an automatic wall. Only
+    /// grades steeper than the walkable-slope limit block the survivor.
+    fn mountain_slope_walkable(&self, tile: Tile3D) -> bool {
+        const MAX_WALKABLE_SLOPE: f32 = 0.85;
+        self.world.terrain_at(tile.center()).is_some_and(|sample| {
+            sample.normal.xy().length() / sample.normal.z.max(1e-6) <= MAX_WALKABLE_SLOPE + 1e-4
+        })
     }
 
     fn circle_walkable_world_pos(&self, center: Vec2, floor: Floor, radius: f32) -> bool {
@@ -1976,7 +1986,9 @@ impl CountyStage {
         let Some(cell) = self.cell_at_world(Tile3D::new(wx, wy, fl)) else {
             return 0.0;
         };
-        if cell.surface == Surface::Mountain {
+        if cell.surface == Surface::Mountain
+            && !self.mountain_slope_walkable(Tile3D::new(wx, wy, fl))
+        {
             return 0.0;
         }
         light_cell_factor_kind(cell.kind)
@@ -2285,7 +2297,9 @@ impl CountyStage {
         let Some(cell) = self.cell_at_world(Tile3D::new(wx, wy, fl)) else {
             return true;
         };
-        if cell.surface == Surface::Mountain {
+        if cell.surface == Surface::Mountain
+            && !self.mountain_slope_walkable(Tile3D::new(wx, wy, fl))
+        {
             return true;
         }
         is_los_opaque_kind(cell.kind)
@@ -2587,7 +2601,7 @@ impl CombatWorld for CountyStage {
         let Some(cell) = self.cell_at_world(tile) else {
             return TileObstruction::Wall(Material::BrickMasonry);
         };
-        if cell.surface == Surface::Mountain {
+        if cell.surface == Surface::Mountain && !self.mountain_slope_walkable(tile) {
             return TileObstruction::Wall(Material::BrickMasonry);
         }
         match cell.kind {

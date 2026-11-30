@@ -405,6 +405,23 @@ impl Game {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    /// Seed sweeps default to a representative sample so `cargo test` stays fast.
+    /// Set `ZOMBIEBOX_AUDIT_SEEDS=64` to widen a sweep to seeds `0..64`.
+    pub(crate) fn audit_seeds(sample: &[u64]) -> Vec<u64> {
+        let Some(count) = std::env::var("ZOMBIEBOX_AUDIT_SEEDS")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+        else {
+            return sample.to_vec();
+        };
+        (0..count)
+            .chain(sample.iter().copied().filter(|seed| *seed >= count))
+            .collect()
+    }
+}
+
+#[cfg(test)]
 mod residential_tests {
     use super::*;
 

@@ -1971,7 +1971,7 @@ impl ActionGame {
                 continue;
             }
             let (z, support, surface) = resolve_actor_support(&self.stage, spot, 0);
-            if matches!(surface, Surface::Water | Surface::Mountain) {
+            if surface == Surface::Water {
                 continue;
             }
             if (z - bike.body.position.z).abs() > 0.45 {
@@ -4900,6 +4900,13 @@ mod tests {
             while let Some(pos) = queue.pop_front() {
                 for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                     let next = Position::new(pos.x + dx, pos.y + dy);
+                    // The starter county is 512x512; the expanding world has roads
+                    // out to +/-2^18 tiles, so an unbounded BFS never terminates.
+                    if !(0..crate::WORLD_SIZE).contains(&next.x)
+                        || !(0..crate::WORLD_SIZE).contains(&next.y)
+                    {
+                        continue;
+                    }
                     if let std::collections::hash_map::Entry::Vacant(entry) = previous.entry(next)
                         && world
                             .tile_at(next)

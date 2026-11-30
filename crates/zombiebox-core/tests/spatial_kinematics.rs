@@ -118,7 +118,7 @@ fn flat_support(id: SupportId, z: f32, floor: u8, surface: Surface) -> SupportSu
         id,
         z,
         normal: Vec3::Z,
-        walkable: surface != Surface::Water && surface != Surface::Mountain,
+        walkable: surface != Surface::Water,
         is_stair: matches!(id, SupportId::Stair(_)),
         floor,
         surface,
@@ -182,13 +182,10 @@ fn support_selection_anti_snap_and_airborne_sweep() {
         .is_none()
     );
 
-    // Riverbed wading with avoid_water == false is allowed, while Mountain is always rejected.
-    let river_and_mtn = [
-        flat_support(SupportId::Terrain, -1.30, 0, Surface::Water),
-        flat_support(SupportId::Terrain, 0.0, 0, Surface::Mountain),
-    ];
+    // Riverbed wading with avoid_water == false is allowed.
+    let riverbed = [flat_support(SupportId::Terrain, -1.30, 0, Surface::Water)];
     let submerged = select_grounded_support(
-        &river_and_mtn,
+        &riverbed,
         -1.30,
         Some(SupportId::Terrain),
         params.max_step_up,
@@ -198,6 +195,37 @@ fn support_selection_anti_snap_and_airborne_sweep() {
     )
     .expect("submerged riverbed support allowed when avoid_water == false");
     assert!((submerged.z - (-1.30)).abs() < 1e-6);
+
+    // Mountain is ordinary terrain: gentle snow is standable, steep faces are
+    // rejected by the slope limit rather than the surface category.
+    let flat_mountain = [flat_support(SupportId::Terrain, 0.0, 0, Surface::Mountain)];
+    let snow = select_grounded_support(
+        &flat_mountain,
+        0.0,
+        Some(SupportId::Terrain),
+        params.max_step_up,
+        params.max_step_down,
+        params.max_walkable_slope,
+        true,
+    )
+    .expect("flat mountain snow is standable");
+    assert_eq!(snow.surface, Surface::Mountain);
+
+    let mut steep_mountain = flat_support(SupportId::Terrain, 0.0, 0, Surface::Mountain);
+    steep_mountain.normal = Vec3::new(1.0, 0.0, 0.5).normalized();
+    assert!(
+        select_grounded_support(
+            &[steep_mountain],
+            0.0,
+            Some(SupportId::Terrain),
+            params.max_step_up,
+            params.max_step_down,
+            params.max_walkable_slope,
+            true,
+        )
+        .is_none(),
+        "steep mountain faces must remain unstandable"
+    );
 
     // Airborne sweep selects highest surface in [z_to, z_from].
     let hit = sweep_airborne_support(

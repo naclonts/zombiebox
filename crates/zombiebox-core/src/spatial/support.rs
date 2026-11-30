@@ -2,7 +2,7 @@
 
 use super::query::{HitSurface, SupportSurface, SurfaceQuad};
 use super::{FLOOR_H, SupportId, Vec2, Vec3, sample_quad_00_11};
-use crate::{Material, Surface, Tile3D};
+use crate::{Material, Tile3D};
 
 /// Unified `3 × 3` vertex height patch representing straight or L-turn winder stairs
 /// from `z_low` (`tile.floor`) to `z_low + FLOOR_H` (`tile.floor + 1`).
@@ -153,9 +153,7 @@ pub(crate) fn is_surface_standable(
 ) -> bool {
     let water_ok =
         s.walkable || (!avoid_water && s.id == SupportId::Terrain && s.water_z.is_some());
-    s.surface != Surface::Mountain
-        && water_ok
-        && (s.is_stair || s.slope() <= max_walkable_slope + 1e-4)
+    water_ok && (s.is_stair || s.slope() <= max_walkable_slope + 1e-4)
 }
 
 /// Selects the best grounded support within `[foot_z - max_step_down, foot_z + max_step_up]`,

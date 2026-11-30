@@ -4,7 +4,6 @@ use super::collision::sweep_circle_rect_2d;
 use super::query::{Collider, ColliderKind, SpatialWorld, SupportSurface};
 use super::support::{select_grounded_support, sweep_airborne_support};
 use super::{BodyShape, BodyState, MotionState, SupportId, Vec2, Vec3, WINDOW_LINTEL_Z};
-use crate::Surface;
 
 /// Tuning parameters for [`step_kinematic_body`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,9 +253,8 @@ fn find_blocking_obstacle(
     params: &MoveParams,
 ) -> Option<SupportSurface> {
     for &s in supports {
-        let too_steep_or_unwalkable = !s.walkable
-            || (!s.is_stair && s.slope() > params.max_walkable_slope + 1e-4)
-            || s.surface == Surface::Mountain;
+        let too_steep_or_unwalkable =
+            !s.walkable || (!s.is_stair && s.slope() > params.max_walkable_slope + 1e-4);
         if (s.z > pos_z + params.max_step_up + 1e-4 && s.z <= pos_z + shape_height)
             || (too_steep_or_unwalkable
                 && s.z >= pos_z - params.max_step_down - 1e-4
@@ -501,7 +499,6 @@ pub fn step_kinematic_body(
                 }) {
                     if !obs.is_stair
                         && obs.walkable
-                        && obs.surface != Surface::Mountain
                         && obs.slope() > params.max_walkable_slope
                         && (cand_xy - state.position.xy()).dot(obs.normal.xy()) > 0.0
                     {

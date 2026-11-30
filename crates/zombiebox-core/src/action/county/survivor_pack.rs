@@ -1,12 +1,15 @@
 use super::CountyStage;
 use crate::action::ai::Monster;
-use crate::action::{ActionEvent, SurvivorView, Tile3D, Vec2, Weapon, damage_monster, mix64};
+use crate::action::{
+    ActionEvent, DT, PLAYER_MAX_SPEED, SurvivorView, Tile3D, Vec2, Weapon, damage_monster, mix64,
+};
 use crate::spatial::resolve_tile_support;
 use crate::world::encounters::road_pack_route;
 use crate::{MonsterId, Position, World};
 
 const SURVIVOR_ID_PREFIX: u64 = 1 << 59;
 const SURVIVOR_COUNT: usize = 3;
+const SURVIVOR_STEP_DISTANCE: f32 = PLAYER_MAX_SPEED * DT;
 
 #[derive(Clone)]
 pub(super) struct SurvivorPack {
@@ -43,7 +46,7 @@ impl CountyStage {
         let members = std::array::from_fn(|slot| SurvivorMember {
             id: MonsterId(SURVIVOR_ID_PREFIX | key | slot as u64),
             pos: route[slot % route.len()].center(),
-            waypoint: slot % route.len(),
+            waypoint: (slot + 1) % route.len(),
             hp: 4,
             variant: slot as u8,
             cooldown: (slot as u8) * 10,
@@ -60,16 +63,24 @@ impl CountyStage {
         let Some(pack) = &mut self.survivor_pack else {
             return;
         };
-        if tick % 2 != 0 {
-            return;
-        }
-        for (slot, member) in pack.members.iter_mut().enumerate() {
+        let combat_tick = tick % 2 == 0;
+        for member in &mut pack.members {
             if member.hp == 0 {
                 continue;
             }
+            let destination = pack.route[member.waypoint].center();
+            let offset = destination - member.pos;
+            if offset.length_squared() <= SURVIVOR_STEP_DISTANCE * SURVIVOR_STEP_DISTANCE {
+                member.pos = destination;
+                member.waypoint = (member.waypoint + 1) % pack.route.len();
+            } else {
+                member.pos += offset.clamp_length(SURVIVOR_STEP_DISTANCE);
+            }
+
+            if !combat_tick {
+                continue;
+            }
             let firing_pos = member.pos;
-            member.waypoint = (member.waypoint + 1 + slot % 2) % pack.route.len();
-            member.pos = pack.route[member.waypoint].center();
             member.cooldown = member.cooldown.saturating_sub(1);
             if member.cooldown == 0
                 && let Some(target) = monsters
@@ -82,7 +93,7 @@ impl CountyStage {
                             .total_cmp(&b.pos.distance(firing_pos))
                     })
             {
-                let dir = (target.pos - member.pos).normalized();
+                let dir = (target.pos - firing_pos).normalized();
                 events.push(ActionEvent::ShotFired {
                     weapon: Weapon::Pistol,
                     from: firing_pos.extend(0.8),
@@ -94,6 +105,9 @@ impl CountyStage {
                 damage_monster(target, 1, Vec2::ZERO, 2, false, events);
                 member.cooldown = 45;
             }
+        }
+        if !combat_tick {
+            return;
         }
         // Infected that reach the group can wound a survivor. This is a small
         // deterministic melee exchange and never considers the player/Spot.
@@ -129,7 +143,7 @@ impl CountyStage {
                     id: m.id.0,
                     pose: crate::action::Pose {
                         position: m.pos,
-                        facing: Vec2::new(1.0, 0.0),
+                        facing: (pack.route[m.waypoint].center() - m.pos).normalized(),
                         floor: 0,
                     },
                     hp: m.hp,
@@ -166,7 +180,13 @@ fn quiet_road_route(world: &World, start: Position, blocked: &[Position]) -> Opt
             (best.len() >= 8).then_some((best.len(), mix64(world.seed() ^ index as u64), best))
         })
         .max_by_key(|(len, tie, _)| (*len, *tie))
-        .map(|(_, _, route)| route)
+        .map(|(_, _, mut route)| {
+            // Follow the same road back from the end of the fallback route.
+            let outbound_len = route.len();
+            route.extend_from_within(1..outbound_len - 1);
+            route[outbound_len..].reverse();
+            route
+        })
 }
 
 #[cfg(test)]
@@ -193,20 +213,26 @@ mod tests {
             })
         }));
         assert_eq!(game.survivor_views().len(), SURVIVOR_COUNT);
-        let before = game.survivor_views();
-        game.step(ActionInput::default());
-        game.step(ActionInput::default());
-        let after = game.survivor_views();
-        assert_eq!(
-            before.iter().map(|view| view.id).collect::<Vec<_>>(),
-            after.iter().map(|view| view.id).collect::<Vec<_>>()
-        );
-        assert!(
-            before
-                .iter()
-                .zip(&after)
-                .any(|(before, after)| before.pose.position != after.pose.position)
-        );
+        let start = game.survivor_views();
+        let mut previous = start.clone();
+        for _ in 0..24 {
+            game.step(ActionInput::default());
+            let current = game.survivor_views();
+            assert_eq!(current.len(), SURVIVOR_COUNT);
+            for (before, after) in previous.iter().zip(&current) {
+                assert_eq!(before.id, after.id);
+                let speed = before.pose.position.distance(after.pose.position) / DT;
+                assert!(
+                    speed <= PLAYER_MAX_SPEED + 0.005,
+                    "survivor {} moved at {speed} units/s",
+                    after.id
+                );
+            }
+            previous = current;
+        }
+        for (before, after) in start.iter().zip(&previous) {
+            assert!(before.pose.position.distance(after.pose.position) > 0.5);
+        }
     }
 
     #[test]
