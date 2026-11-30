@@ -4,7 +4,7 @@ mod action;
 pub mod scenario;
 pub mod spatial;
 mod survey;
-pub use survey::{county_survey_json, county_survey_page_json, SURVEY_PAGE_MAX};
+pub use survey::{SURVEY_PAGE_MAX, county_survey_json, county_survey_page_json};
 mod world;
 
 pub use action::{

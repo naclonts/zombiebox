@@ -340,13 +340,16 @@ impl CountyStage {
 
     #[inline]
     pub fn window_focus_chunks(world: &World, p: Position) -> (i32, i32) {
-        let (mut wcx, mut wcy) = (
-            p.x.div_euclid(CHUNK_SIZE),
-            p.y.div_euclid(CHUNK_SIZE),
-        );
+        let (mut wcx, mut wcy) = (p.x.div_euclid(CHUNK_SIZE), p.y.div_euclid(CHUNK_SIZE));
         if !world.is_expanding() {
-            wcx = wcx.clamp(ACTIVE_CHUNK_RADIUS, CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS);
-            wcy = wcy.clamp(ACTIVE_CHUNK_RADIUS, CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS);
+            wcx = wcx.clamp(
+                ACTIVE_CHUNK_RADIUS,
+                CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS,
+            );
+            wcy = wcy.clamp(
+                ACTIVE_CHUNK_RADIUS,
+                CHUNKS_PER_SIDE - 1 - ACTIVE_CHUNK_RADIUS,
+            );
         }
         (wcx, wcy)
     }
@@ -494,7 +497,10 @@ impl CountyStage {
             if self.chunk_in_active_window(cx, cy) {
                 kept.push(m);
             } else {
-                self.hibernated_monsters.entry((cx, cy)).or_default().push(m);
+                self.hibernated_monsters
+                    .entry((cx, cy))
+                    .or_default()
+                    .push(m);
             }
         }
         *active_monsters = kept;
@@ -545,10 +551,7 @@ impl CountyStage {
     }
 
     fn mark_chunk_dirty(&mut self, pos: Position) {
-        let key = (
-            pos.x.div_euclid(CHUNK_SIZE),
-            pos.y.div_euclid(CHUNK_SIZE),
-        );
+        let key = (pos.x.div_euclid(CHUNK_SIZE), pos.y.div_euclid(CHUNK_SIZE));
         self.evictable_chunks.remove(&key);
     }
 
@@ -570,8 +573,7 @@ impl CountyStage {
             for cx in
                 (self.window_cx - ACTIVE_CHUNK_RADIUS)..=(self.window_cx + ACTIVE_CHUNK_RADIUS)
             {
-                if let Some(c) = self.chunks.get(&(cx, cy))
-                {
+                if let Some(c) = self.chunks.get(&(cx, cy)) {
                     max_fl = max_fl.max(c.floors.len() as u8);
                 }
             }
@@ -596,19 +598,19 @@ impl CountyStage {
             let (style, name) = building_style_and_name(b, self.seed);
             if id != 0 {
                 self.all_buildings.push(BuildingInfo {
-                id,
-                uid,
-                name,
-                x: b.min.x,
-                y: b.min.y,
-                width: b.max.x - b.min.x + 1,
-                height: b.max.y - b.min.y + 1,
-                floors,
-                style,
-                front_door: b.entry,
-                foundation_z: b.foundation_z,
-                wings,
-                wing_count,
+                    id,
+                    uid,
+                    name,
+                    x: b.min.x,
+                    y: b.min.y,
+                    width: b.max.x - b.min.x + 1,
+                    height: b.max.y - b.min.y + 1,
+                    floors,
+                    style,
+                    front_door: b.entry,
+                    foundation_z: b.foundation_z,
+                    wings,
+                    wing_count,
                 });
             }
             BuildingReg::Single(id)
@@ -650,19 +652,19 @@ impl CountyStage {
         );
         if id != 0 {
             self.all_buildings.push(BuildingInfo {
-            id,
-            uid: BuildingUid(structure.id.0),
-            name: structure.name,
-            x: structure.bounds.min.x,
-            y: structure.bounds.min.y,
-            width: structure.bounds.width(),
-            height: structure.bounds.height(),
-            floors,
-            style: structure.style,
-            front_door: structure.front_door,
-            foundation_z: structure.foundation_z,
-            wings,
-            wing_count,
+                id,
+                uid: BuildingUid(structure.id.0),
+                name: structure.name,
+                x: structure.bounds.min.x,
+                y: structure.bounds.min.y,
+                width: structure.bounds.width(),
+                height: structure.bounds.height(),
+                floors,
+                style: structure.style,
+                front_door: structure.front_door,
+                foundation_z: structure.foundation_z,
+                wings,
+                wing_count,
             });
         }
         self.registered_blueprints.insert(structure.id, id);
@@ -1144,7 +1146,10 @@ impl CountyStage {
             let variant = (h % 4) as u8;
             let spawn = Tile3D::from_pos(site.position, site.floor);
             let monster = Monster::new_in_world(id, site.kind, variant, spawn, self);
-            self.hibernated_monsters.entry((cx, cy)).or_default().push(monster);
+            self.hibernated_monsters
+                .entry((cx, cy))
+                .or_default()
+                .push(monster);
             self.total_monsters_spawned += 1;
         }
     }
@@ -1282,8 +1287,16 @@ impl CountyStage {
         if world.is_expanding() && !world.contains_tile(target.pos()) {
             return None;
         }
-        let tx = if world.is_expanding() { target.x } else { target.x.clamp(0, WORLD_SIZE - 1) };
-        let ty = if world.is_expanding() { target.y } else { target.y.clamp(0, WORLD_SIZE - 1) };
+        let tx = if world.is_expanding() {
+            target.x
+        } else {
+            target.x.clamp(0, WORLD_SIZE - 1)
+        };
+        let ty = if world.is_expanding() {
+            target.y
+        } else {
+            target.y.clamp(0, WORLD_SIZE - 1)
+        };
         let tfloor = target.floor.min((COUNTY_FLOORS - 1) as u8);
         let clamped = Tile3D::new(tx, ty, tfloor);
 
@@ -1448,7 +1461,10 @@ impl CountyStage {
                 Position::new(WORLD_LIMIT - 1, WORLD_LIMIT - 1),
             )
         } else {
-            (Position::new(0, 0), Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1))
+            (
+                Position::new(0, 0),
+                Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1),
+            )
         }
     }
 
@@ -3175,14 +3191,18 @@ mod tests {
             .flat_map(|cy| (-16..0).map(move |cx| (cx, cy)))
             .find_map(|(cx, cy)| {
                 let sites = world.expansion_sites(cx, cy);
-                (!sites.buildings.is_empty() && !sites.loot.is_empty() && !sites.infected.is_empty())
-                    .then(|| (cx, cy, sites))
+                (!sites.buildings.is_empty()
+                    && !sites.loot.is_empty()
+                    && !sites.infected.is_empty())
+                .then(|| (cx, cy, sites))
             })
             .expect("signed expansion site has a building, cache and infected");
         let building = &site.buildings[0];
         let door = Tile3D::from_pos(building.entry, 0);
         let loot_pos = site.loot[0].position;
-        let infected_ids: HashSet<_> = site.infected.iter()
+        let infected_ids: HashSet<_> = site
+            .infected
+            .iter()
             .enumerate()
             .map(|(slot, _)| MonsterId::from_chunk_slot(cx, cy, slot as u16))
             .collect();
@@ -3190,10 +3210,16 @@ mod tests {
         let mut active = Vec::new();
         stage.sync_active_window(&world, building.entry, &mut active);
         stage.materialize_chunk(&world, cx, cy);
-        let cache_id = stage.caches().iter()
+        let cache_id = stage
+            .caches()
+            .iter()
             .find(|cache| cache.pos.pos() == loot_pos)
-            .expect("generated cache materialized").id;
-        assert!(matches!(stage.cell_at_world(door).unwrap().kind, TileKind::Door { open: false, .. }));
+            .expect("generated cache materialized")
+            .id;
+        assert!(matches!(
+            stage.cell_at_world(door).unwrap().kind,
+            TileKind::Door { open: false, .. }
+        ));
         assert_eq!(stage.toggle_door(door), Some(true));
         assert!(stage.take_cache(cache_id).is_some());
         assert!(stage.take_cache(cache_id).is_none());
@@ -3203,25 +3229,59 @@ mod tests {
             Position::new((cx + 30) * CHUNK_SIZE, (cy + 30) * CHUNK_SIZE),
             &mut active,
         );
-        assert!(!stage.in_window(loot_pos), "encounter leaves the active simulation window");
-        assert!(stage.chunks.contains_key(&(cx, cy)), "site chunks retain edits while hibernated");
+        assert!(
+            !stage.in_window(loot_pos),
+            "encounter leaves the active simulation window"
+        );
+        assert!(
+            stage.chunks.contains_key(&(cx, cy)),
+            "site chunks retain edits while hibernated"
+        );
         stage.sync_active_window(&world, building.entry, &mut active);
-        assert!(stage.chunks.contains_key(&(cx, cy)), "encounter chunk rematerializes");
-        assert!(matches!(stage.cell_at_world(door).unwrap().kind, TileKind::Door { open: true, .. }));
-        assert!(stage.caches().iter().find(|cache| cache.id == cache_id).unwrap().opened);
+        assert!(
+            stage.chunks.contains_key(&(cx, cy)),
+            "encounter chunk rematerializes"
+        );
+        assert!(matches!(
+            stage.cell_at_world(door).unwrap().kind,
+            TileKind::Door { open: true, .. }
+        ));
+        assert!(
+            stage
+                .caches()
+                .iter()
+                .find(|cache| cache.id == cache_id)
+                .unwrap()
+                .opened
+        );
         assert!(infected_ids.iter().all(|id| {
             active.iter().any(|monster| monster.id == *id)
-                || stage.hibernated_monsters.values().flatten().any(|monster| monster.id == *id)
+                || stage
+                    .hibernated_monsters
+                    .values()
+                    .flatten()
+                    .any(|monster| monster.id == *id)
         }));
-        assert!(stage.find_teleport_destination(&world, Tile3D::new(i32::MIN, 0, 0)).is_none());
-        assert!(stage.find_teleport_destination(&world, Tile3D::new(i32::MAX, 0, 0)).is_none());
+        assert!(
+            stage
+                .find_teleport_destination(&world, Tile3D::new(i32::MIN, 0, 0))
+                .is_none()
+        );
+        assert!(
+            stage
+                .find_teleport_destination(&world, Tile3D::new(i32::MAX, 0, 0))
+                .is_none()
+        );
     }
 
     #[test]
     fn clean_site_free_expansion_chunks_are_evicted_outside_the_window() {
         let world = World::new(42);
         let mut stage = CountyStage::new(&world, 42).0;
-        let (cx, cy) = stage.evictable_chunks.iter().copied()
+        let (cx, cy) = stage
+            .evictable_chunks
+            .iter()
+            .copied()
             .min_by_key(|&(cx, cy)| (cy, cx))
             .expect("initial window contains clean site-free chunks");
         stage.sync_active_window(
@@ -3231,7 +3291,10 @@ mod tests {
         );
         assert!(!stage.chunks.contains_key(&(cx, cy)));
         stage.materialize_chunk(&world, cx, cy);
-        assert!(stage.chunks.contains_key(&(cx, cy)), "baseline can be regenerated");
+        assert!(
+            stage.chunks.contains_key(&(cx, cy)),
+            "baseline can be regenerated"
+        );
     }
     use crate::spatial::{Aabb3, ColliderKind, FLOOR_H, Vec3};
     use crate::{CountyFixture, DoorAxis};
@@ -3548,7 +3611,11 @@ mod tests {
         }
         for (cx, cy) in chunks {
             let signature = |stage: &CountyStage| {
-                stage.hibernated_monsters.get(&(cx, cy)).into_iter().flatten()
+                stage
+                    .hibernated_monsters
+                    .get(&(cx, cy))
+                    .into_iter()
+                    .flatten()
                     .map(|m| (m.id, m.home, m.variant, m.facing))
                     .collect::<Vec<_>>()
             };

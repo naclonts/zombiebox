@@ -98,7 +98,7 @@ impl CountyStage {
             route: route.clone(),
             members: (0..pack_size)
                 .map(|slot| Member {
-                id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
+                    id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | slot as u64),
                     waypoint: slot * route.len() / pack_size,
                     interrupted: false,
                     location: MemberLocation::Waiting,

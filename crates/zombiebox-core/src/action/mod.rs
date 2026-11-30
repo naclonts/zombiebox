@@ -69,6 +69,19 @@ pub const PLAYER_SHAPE: BodyShape = BodyShape::new(PLAYER_RADIUS, PLAYER_HEIGHT)
 pub const PLAYER_HURT_IFRAMES: u8 = 24;
 const FOOTSTEP_INTERVAL_TICKS: u8 = 18;
 const KNOCKBACK_DECAY: f32 = 0.82;
+/// Quake's `sv_friction`: exponential grounded velocity decay rate, per second.
+const PLAYER_GROUND_FRICTION: f32 = 4.0;
+/// Quake's `sv_stopspeed`: at or below this speed friction becomes a constant
+/// deceleration so the survivor settles instead of coasting forever.
+const PLAYER_STOP_SPEED: f32 = 2.0;
+/// Quake's `sv_accelerate`, scaled to `PLAYER_GROUND_SPEED` (6.5 units/s).
+const PLAYER_GROUND_ACCEL: f32 = 10.0;
+const PLAYER_GROUND_SPEED: f32 = 6.5;
+/// Airborne wishes are capped like Quake's 30 units/s air wish speed, giving
+/// limited air control instead of full ground acceleration.
+const PLAYER_AIR_SPEED_CAP: f32 = 0.9;
+const PLAYER_JUMP_VELOCITY: f32 = 5.2;
+const PLAYER_GRAVITY: f32 = 16.0;
 const WINDOW_VAULT_SPEED_MULT: f32 = 0.60;
 const DROP_RECOVERY_TICKS: u8 = 10;
 const DROP_RECOVERY_SPEED_MULT: f32 = 0.42;
@@ -2138,30 +2151,26 @@ impl ActionGame {
         let grounded = self.player_body.motion.is_grounded();
         if grounded && input.jump {
             self.player_body.motion = MotionState::Airborne;
-            self.player_body.velocity.z = 5.2;
+            self.player_body.velocity.z = PLAYER_JUMP_VELOCITY;
         }
         let mut velocity = self.player_body.velocity.xy();
         if grounded && !input.jump {
-            let speed = velocity.length();
-            if speed > 0.0 {
-                velocity = velocity * ((speed - speed.max(1.0) * 4.0 * DT).max(0.0) / speed);
-            }
+            velocity = apply_ground_friction(velocity);
         }
-        let wish_speed = mag * 6.5 * speed_mult;
+        let wish_speed = mag * PLAYER_GROUND_SPEED * speed_mult;
         let cap = if grounded && !input.jump {
             wish_speed
         } else {
-            wish_speed.min(0.9)
+            wish_speed.min(PLAYER_AIR_SPEED_CAP)
         };
         let add = (cap - velocity.dot(dir)).max(0.0);
-        let accel = if grounded && !input.jump { 10.0 } else { 10.0 };
-        velocity += dir * add.min(accel * wish_speed * DT);
+        velocity += dir * add.min(PLAYER_GROUND_ACCEL * wish_speed * DT);
         let horiz_vel = velocity + self.player_knockback * (1.0 / DT);
         let params = MoveParams {
             can_vault_broken_windows: self.player.floor == 0,
             avoid_water: true,
             doorway_assist: true,
-            gravity: 16.0,
+            gravity: PLAYER_GRAVITY,
             ..MoveParams::default()
         };
 
@@ -3676,8 +3685,62 @@ impl ActionGame {
     }
 }
 
+/// Quake's `PM_Friction`: above `PLAYER_STOP_SPEED` the velocity decays
+/// exponentially at `PLAYER_GROUND_FRICTION` per second (the drop scales with
+/// the current speed); at or below it a constant deceleration of
+/// `PLAYER_STOP_SPEED * PLAYER_GROUND_FRICTION` brings the survivor to a clean
+/// stop without reversing direction.
+fn apply_ground_friction(velocity: Vec2) -> Vec2 {
+    let speed = velocity.length();
+    if speed <= 1e-4 {
+        return Vec2::ZERO;
+    }
+    let control = speed.max(PLAYER_STOP_SPEED);
+    let newspeed = (speed - control * PLAYER_GROUND_FRICTION * DT).max(0.0);
+    velocity * (newspeed / speed)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ground_friction_decays_exponentially_then_stops_linearly() {
+        // Above stop speed the remaining fraction is constant per tick.
+        let fast = Vec2::new(6.5, 0.0);
+        let slowed = apply_ground_friction(fast);
+        assert!((slowed.length() - 6.5 * (1.0 - PLAYER_GROUND_FRICTION * DT)).abs() < 1e-5);
+        let again = apply_ground_friction(slowed);
+        assert!(
+            (again.length() - slowed.length() * (1.0 - PLAYER_GROUND_FRICTION * DT)).abs() < 1e-5
+        );
+        // Directions are preserved and deceleration never reverses the velocity.
+        let diagonal = Vec2::new(1.0, -1.0);
+        let dir = diagonal.normalized();
+        let slowed_diag = apply_ground_friction(diagonal);
+        assert!((slowed_diag.normalized() - dir).length() < 1e-5);
+
+        // Below stop speed friction is a constant deceleration.
+        let slow = Vec2::new(1.0, 0.0);
+        assert!(
+            (apply_ground_friction(slow).length()
+                - (1.0 - PLAYER_STOP_SPEED * PLAYER_GROUND_FRICTION * DT))
+                .abs()
+                < 1e-5
+        );
+
+        // A full stop is reached and stays stopped.
+        let mut v = Vec2::new(6.5, 0.0);
+        let mut ticks = 0;
+        while v.length() > 0.0 && ticks < 240 {
+            v = apply_ground_friction(v);
+            ticks += 1;
+        }
+        assert_eq!(v, Vec2::ZERO);
+        assert!(
+            ticks < 120,
+            "friction should stop a runner in under 2s, took {ticks}"
+        );
+    }
+
     #[test]
     fn nearby_rocket_launches_player_once() {
         let mut game = ActionGame::residential(42);
@@ -3767,14 +3830,20 @@ mod tests {
             starts.iter().map(|&p| (p, p)).collect();
         let goal = loop {
             let p = queue.pop_front().expect("walkable route into expansion");
-            if p.x >= WORLD_SIZE + 12 { break p; }
+            if p.x >= WORLD_SIZE + 12 {
+                break p;
+            }
             for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
                 let next = Position::new(p.x + dx, p.y + dy);
-                if next.x < WORLD_SIZE - 16 || next.x > WORLD_SIZE + 24
-                || next.y < -64 || next.y >= WORLD_SIZE + 64
+                if next.x < WORLD_SIZE - 16
+                    || next.x > WORLD_SIZE + 24
+                    || next.y < -64
+                    || next.y >= WORLD_SIZE + 64
                     || previous.contains_key(&next)
                     || !world.walkable_at(next, 0)
-                { continue; }
+                {
+                    continue;
+                }
                 previous.insert(next, p);
                 queue.push_back(next);
             }
@@ -3833,27 +3902,67 @@ mod tests {
             .expect("an encounter lies near the crossed edge");
         let (cx, cy, loot_site) = encounter;
         let cache_tile = Tile3D::from_pos(loot_site.position, loot_site.floor);
-        assert!(game.teleport(cache_tile).is_some(), "encounter cache reachable");
+        assert!(
+            game.teleport(cache_tile).is_some(),
+            "encounter cache reachable"
+        );
         let cache_id = {
-            let Stage::County(county) = &game.stage else { unreachable!() };
-            county.caches().iter().find(|cache| cache.pos.pos() == loot_site.position)
-                .expect("generated cache materialized").id
+            let Stage::County(county) = &game.stage else {
+                unreachable!()
+            };
+            county
+                .caches()
+                .iter()
+                .find(|cache| cache.pos.pos() == loot_site.position)
+                .expect("generated cache materialized")
+                .id
         };
         game.player.position = cache_tile.center();
         game.events.clear();
-        game.step(ActionInput { interact: true, ..ActionInput::default() });
-        assert!(game.events.iter().any(|event| matches!(event, ActionEvent::Looted { at, .. }
-            if at.pos() == loot_site.position)), "normal interact action consumes the cache");
-        let far = Tile3D::new((cx + 20) * crate::CHUNK_SIZE + 8, (cy + 20) * crate::CHUNK_SIZE + 8, 0);
+        game.step(ActionInput {
+            interact: true,
+            ..ActionInput::default()
+        });
+        assert!(
+            game.events
+                .iter()
+                .any(|event| matches!(event, ActionEvent::Looted { at, .. }
+            if at.pos() == loot_site.position)),
+            "normal interact action consumes the cache"
+        );
+        let far = Tile3D::new(
+            (cx + 20) * crate::CHUNK_SIZE + 8,
+            (cy + 20) * crate::CHUNK_SIZE + 8,
+            0,
+        );
         assert!(game.teleport(far).is_some(), "far teleport succeeds");
         let (min, max) = game.block_bounds().expect("far active bounds");
-        assert!(loot_site.position.x < min.x || loot_site.position.x > max.x
-            || loot_site.position.y < min.y || loot_site.position.y > max.y);
-        assert!(game.teleport(Tile3D::from_pos(loot_site.position, loot_site.floor)).is_some(),
-            "encounter revisit succeeds");
-        let Stage::County(county) = &game.stage else { unreachable!() };
-        assert!(county.caches().iter().find(|cache| cache.id == cache_id).unwrap().opened);
-        assert_ne!(before, game.block_bounds().expect("revisited active window"));
+        assert!(
+            loot_site.position.x < min.x
+                || loot_site.position.x > max.x
+                || loot_site.position.y < min.y
+                || loot_site.position.y > max.y
+        );
+        assert!(
+            game.teleport(Tile3D::from_pos(loot_site.position, loot_site.floor))
+                .is_some(),
+            "encounter revisit succeeds"
+        );
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        assert!(
+            county
+                .caches()
+                .iter()
+                .find(|cache| cache.id == cache_id)
+                .unwrap()
+                .opened
+        );
+        assert_ne!(
+            before,
+            game.block_bounds().expect("revisited active window")
+        );
     }
 
     /// A far corner whose streaming window omits `pos`. The expanded view
