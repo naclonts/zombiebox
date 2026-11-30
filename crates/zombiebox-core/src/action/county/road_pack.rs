@@ -4,7 +4,7 @@ use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
 use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
 use crate::world::encounters::road_pack_route;
-use crate::{Position, World};
+use crate::{Ground, Position, World};
 
 // Generated chunk IDs use bits 0..62. Keep named road packs in the reserved
 // runtime range (bit 63) with distinct high-nibble tags; this also prevents
@@ -457,7 +457,7 @@ mod tests {
                     (-8..=8).all(|dx| {
                         world
                             .tile_at(Position::new(p.x + dx, p.y + dy))
-                            .is_some_and(|tile| !tile.ground.walkable())
+                            .is_some_and(|tile| matches!(tile.ground, Ground::River | Ground::Lake))
                     })
                 })
             })

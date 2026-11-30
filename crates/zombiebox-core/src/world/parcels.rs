@@ -620,7 +620,7 @@ mod reference_street_tests {
 
     #[test]
     fn reference_street_is_default_and_deterministic() {
-        for seed in [0, 1, 2, 7, 42, 63, u64::MAX] {
+        for seed in crate::test_support::audit_seeds(&[0, 7, 42, u64::MAX]) {
             let first = World::new(seed);
             let second = World::with_fixture(seed, CountyFixture::ResidentialStreet);
             let plans = first.fixture_plans();
@@ -657,7 +657,7 @@ mod reference_street_tests {
 
     #[test]
     fn default_county_assigns_both_new_houses_to_connected_frontages() {
-        for seed in (0..64).chain([u64::MAX]) {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 42, u64::MAX]) {
             let world = World::new(seed);
             let plans = world.fixture_plans();
             assert_eq!(

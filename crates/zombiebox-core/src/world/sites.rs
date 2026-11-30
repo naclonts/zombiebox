@@ -1200,7 +1200,7 @@ mod tests {
 
     #[test]
     fn interiors_stairs_and_sites_are_reachable() {
-        for seed in 0..64 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 5, 42]) {
             let world = super::super::World::new(seed);
             let sites = world.sites().unwrap();
             for b in &sites.buildings {
@@ -1302,7 +1302,7 @@ mod tests {
     }
     #[test]
     fn generated_doors_have_explicit_axis_and_clear_three_by_three_stencil() {
-        for seed in 0..64 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 5, 42]) {
             let world = super::super::World::new(seed);
             let sites = world.sites().unwrap();
             for b in &sites.buildings {
@@ -1374,7 +1374,7 @@ mod tests {
     }
     #[test]
     fn district_ecology_is_dense_and_sites_do_not_overlap() {
-        for seed in 0..64 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 5, 42]) {
             let world = super::super::World::new(seed);
             let sites = world.sites().unwrap();
             let mut occupied = HashSet::new();
@@ -1526,7 +1526,7 @@ mod tests {
     #[test]
     fn ecology_matches_district_and_room_roles() {
         let mut rural_guns_total = 0;
-        for seed in 0..16 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 5, 42]) {
             let world = super::super::World::new(seed);
             let sites = world.sites().unwrap();
             let mut civil_ammo = 0;

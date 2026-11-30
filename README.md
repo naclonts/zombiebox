@@ -115,6 +115,8 @@ cargo run --locked -p zombiebox-core --example survival -- 42
 
 ```sh
 cargo test --locked --workspace
+# Full seed audit (slow): widen all default seed sweeps to 0..64
+ZOMBIEBOX_AUDIT_SEEDS=64 cargo test -p zombiebox-core --lib -- --nocapture
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p zombiebox-render3d --features viewer --all-targets -- -D warnings
 cargo fmt --all -- --check

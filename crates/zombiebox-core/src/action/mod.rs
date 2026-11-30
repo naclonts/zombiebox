@@ -42,7 +42,7 @@ use crate::spatial::{
     TerrainSample, move_kinematic_with_horizontal_vel, resolve_actor_support, resolve_tile_support,
     select_grounded_support, semantic_floor_for_body, support_normal_at,
 };
-use crate::{District, House, Position, World};
+use crate::{District, Ground, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 pub(crate) use block::BirchContent;
 use block::{ResidentialBlock, SupplyCache};
@@ -6030,7 +6030,9 @@ mod tests {
                 (-8..=8_i32).all(|dy| {
                     (-8..=8_i32).all(|dx| {
                         let q = Position::new(p.x + dx, p.y + dy);
-                        world.tile_at(q).is_some_and(|t| !t.ground.walkable())
+                        world
+                            .tile_at(q)
+                            .is_some_and(|t| matches!(t.ground, Ground::River | Ground::Lake))
                     })
                 })
             })

@@ -3318,7 +3318,7 @@ mod tests {
         use crate::spatial::SpatialWorld;
         use crate::spatial::collision::sweep_circle_rect_2d;
         let mut failures = Vec::new();
-        for seed in 0..64 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 5, 42]) {
             let world = World::new(seed);
             let (mut stage, _, _) = CountyStage::new(&world, seed);
             for building in &world.sites().unwrap().buildings {
@@ -4166,7 +4166,7 @@ mod tests {
         ] {
             let mut seen = BTreeSet::new();
             let mut seam_seen = BTreeSet::new();
-            for seed in 0..64 {
+            for seed in crate::test_support::audit_seeds(&[5, 12, 27]) {
                 let world = World::with_fixture(seed, fixture);
                 let plan = world.fixture_plan().expect("WP 3.5 fixture plan");
                 assert_eq!(plan.structures.len(), 1, "seed {seed} {fixture:?}");

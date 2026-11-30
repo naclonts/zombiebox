@@ -1481,7 +1481,7 @@ mod wp35_matrix {
             ("duplex", &DuplexParcel),
         ];
         let mut seen = BTreeSet::new();
-        for seed in 0..64 {
+        for seed in crate::test_support::audit_seeds(&[0, 1, 42]) {
             for side in [
                 CardinalDir::North,
                 CardinalDir::East,
