@@ -328,7 +328,13 @@ impl ZbAction {
         let hud = self.game.hud();
         let low_ammo = matches!(
             hud.equipped,
-            Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher | Weapon::Flamethrower)
+            Some(
+                Weapon::Pistol
+                    | Weapon::Shotgun
+                    | Weapon::RocketLauncher
+                    | Weapon::Flamethrower
+                    | Weapon::AssaultRifle
+            )
         ) && (hud.active_mag == 0
             || (hud.active_mag_cap >= 4 && hud.active_mag <= hud.active_mag_cap / 4));
 
@@ -449,7 +455,7 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
             ActionEvent::ShotFired { weapon, .. } => {
                 mask |= match weapon {
                     Weapon::Axe => ZB_SFX_AXE_SWING,
-                    Weapon::Pistol => ZB_SFX_PISTOL_FIRE,
+                    Weapon::Pistol | Weapon::AssaultRifle => ZB_SFX_PISTOL_FIRE,
                     Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
                     Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
                     Weapon::Flamethrower => 0,
@@ -628,6 +634,16 @@ pub unsafe extern "C" fn zb_action_robot_status(run: *const ZbAction, out: *mut 
         std::ptr::copy_nonoverlapping(run.game.robot_status().as_ptr(), out, 4);
     }
     true
+}
+
+/// Total rifle ammunition, exposed separately to preserve the existing frame ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_rifle_ammo(run: *const ZbAction) -> u16 {
+    let Some(run) = (unsafe { run.as_ref() }) else {
+        return 0;
+    };
+    let hud = run.game.hud();
+    hud.rifle_reserve.saturating_add(u16::from(hud.rifle_mag))
 }
 
 /// Read the eight-byte county environment display payload; authored scenes return zeroes.
@@ -834,7 +850,8 @@ mod tests {
         assert_eq!(parse_select_weapon(3), Ok(Some(Weapon::RocketLauncher)));
         assert!(parse_select_weapon(-2).is_err());
         assert_eq!(parse_select_weapon(4), Ok(Some(Weapon::Flamethrower)));
-        assert!(parse_select_weapon(5).is_err());
+        assert_eq!(parse_select_weapon(5), Ok(Some(Weapon::AssaultRifle)));
+        assert!(parse_select_weapon(6).is_err());
     }
 
     #[test]

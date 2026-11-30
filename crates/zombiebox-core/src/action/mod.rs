@@ -3614,6 +3614,8 @@ impl ActionGame {
             rocket_reserve: self.inventory.reserve[Weapon::RocketLauncher.slot()],
             flamethrower_mag: self.inventory.mag[Weapon::Flamethrower.slot()],
             flamethrower_reserve: self.inventory.reserve[Weapon::Flamethrower.slot()],
+            rifle_mag: self.inventory.mag[Weapon::AssaultRifle.slot()],
+            rifle_reserve: self.inventory.reserve[Weapon::AssaultRifle.slot()],
             reloading: self.inventory.reload.is_some(),
             can_reload: self.inventory.can_reload(),
             reload_progress: self.inventory.reload_progress_pct(),
@@ -4032,6 +4034,63 @@ mod tests {
     }
 
     #[test]
+    fn assault_rifle_held_fire_release_and_reload() {
+        let mut game = ActionGame::residential(42);
+        game.monsters.clear();
+        let mut events = Vec::new();
+        game.inventory = Inventory::new();
+        game.inventory.collect_loot(
+            CacheLoot {
+                weapon: Some(Weapon::AssaultRifle),
+                rifle_ammo: 48,
+                ..CacheLoot::default()
+            },
+            &mut events,
+        );
+        let slot = Weapon::AssaultRifle.slot();
+        assert_eq!(
+            (game.inventory.mag[slot], game.inventory.reserve[slot]),
+            (24, 24)
+        );
+        let mut shot_ticks = Vec::new();
+        for tick in 0..25 {
+            game.step(ActionInput {
+                fire: true,
+                ..ActionInput::default()
+            });
+            if game.events().iter().any(|event| {
+                matches!(
+                    event,
+                    ActionEvent::ShotFired {
+                        weapon: Weapon::AssaultRifle,
+                        ..
+                    }
+                )
+            }) {
+                shot_ticks.push(tick);
+            }
+        }
+        assert_eq!(shot_ticks, [0, 8, 16, 24]);
+        assert_eq!(game.inventory.mag[slot], 20);
+        for _ in 0..16 {
+            game.step(ActionInput::default());
+        }
+        assert_eq!(game.inventory.mag[slot], 20);
+        game.step(ActionInput {
+            reload: true,
+            ..ActionInput::default()
+        });
+        for _ in 0..65 {
+            game.step(ActionInput::default());
+        }
+        assert_eq!(
+            (game.inventory.mag[slot], game.inventory.reserve[slot]),
+            (24, 20)
+        );
+        assert_eq!(game.inventory.mag[Weapon::Pistol.slot()], 0);
+    }
+
+    #[test]
     fn new_runs_respect_debug_loadout_flag() {
         for game in [ActionGame::county(42), ActionGame::residential(42)] {
             let inventory = game.inventory();
@@ -4050,6 +4109,7 @@ mod tests {
                 let expected = match weapon {
                     Weapon::Axe => 0,
                     Weapon::Flamethrower => 100,
+                    Weapon::AssaultRifle => 48,
                     _ => 20,
                 };
                 assert_eq!(u16::from(loaded) + inventory.reserve[slot], expected);

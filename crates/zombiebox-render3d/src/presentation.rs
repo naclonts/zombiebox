@@ -557,7 +557,8 @@ impl Presentation {
                 | ActorPart::Pistol
                 | ActorPart::Shotgun
                 | ActorPart::Flamethrower
-                | ActorPart::RocketLauncher => survivor_opacity,
+                | ActorPart::RocketLauncher
+                | ActorPart::AssaultRifle => survivor_opacity,
                 _ => 255,
             };
             instances[part.mesh_index()].extend(part_instances.into_iter().map(|actor| {

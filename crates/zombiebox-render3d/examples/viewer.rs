@@ -18,7 +18,7 @@ use zombiebox_core::{
 use zombiebox_render3d::{CameraMode, GpuContext, Presentation, SurfaceFrameOutcome};
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
-const HELP: &str = "WASD move · arrows look · left mouse drag to look/orbit, hold to fire · Space jump · E interact · Z/X/C/V weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · wheel zoom · B Birch · N county · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
+const HELP: &str = "WASD move · arrows look · left mouse drag to look/orbit, hold to fire · Space jump · E interact · Z/X/C/V/B/T weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · wheel zoom · B Birch · N county · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
 
 #[derive(Clone, Copy)]
 enum CountyScene {
@@ -136,21 +136,39 @@ impl App {
             axis(KeyCode::ArrowLeft, KeyCode::ArrowRight),
             axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
         );
-        let look_mode = self.view.as_ref().is_some_and(|v| matches!(
-            v.presentation.camera().mode(), CameraMode::Chase | CameraMode::FirstPerson
-        ));
-        let movement = if look_mode { movement_stick } else {
+        let look_mode = self.view.as_ref().is_some_and(|v| {
+            matches!(
+                v.presentation.camera().mode(),
+                CameraMode::Chase | CameraMode::FirstPerson
+            )
+        });
+        let movement = if look_mode {
+            movement_stick
+        } else {
             let Some(v) = &mut self.view else { return };
-            v.presentation.camera().current_frame().map_stick_to_world(movement_stick)
+            v.presentation
+                .camera()
+                .current_frame()
+                .map_stick_to_world(movement_stick)
         };
         let look = look_mode.then_some(zombiebox_core::LookInput {
-            delta: Vec2::new(self.mouse_look_delta.x * 0.005, -self.mouse_look_delta.y * 0.005),
+            delta: Vec2::new(
+                self.mouse_look_delta.x * 0.005,
+                -self.mouse_look_delta.y * 0.005,
+            ),
             stick: Vec2::new(look_stick.x, -look_stick.y),
         });
         self.mouse_look_delta = Vec2::ZERO;
-        let aim = if look_mode { None } else {
+        let aim = if look_mode {
+            None
+        } else {
             let Some(v) = &mut self.view else { return };
-            Some(v.presentation.camera().current_frame().map_stick_to_world(look_stick))
+            Some(
+                v.presentation
+                    .camera()
+                    .current_frame()
+                    .map_stick_to_world(look_stick),
+            )
         };
         let selected = [
             (KeyCode::KeyZ, Weapon::Axe),
@@ -158,6 +176,7 @@ impl App {
             (KeyCode::KeyC, Weapon::Shotgun),
             (KeyCode::KeyV, Weapon::RocketLauncher),
             (KeyCode::KeyB, Weapon::Flamethrower),
+            (KeyCode::KeyT, Weapon::AssaultRifle),
         ]
         .into_iter()
         .find_map(|(k, w)| self.once.contains(&k).then_some(w));
@@ -298,7 +317,9 @@ impl ApplicationHandler for App {
         let presentation = Presentation::new(&gpu, config.width, config.height);
         let mut presentation = presentation;
         presentation.camera_mut().set_mode(CameraMode::FirstPerson);
-        presentation.camera_mut().initialize_view_from_heading(self.game.player_body().heading);
+        presentation
+            .camera_mut()
+            .initialize_view_from_heading(self.game.player_body().heading);
         self.view = Some(View {
             window,
             surface,
@@ -382,10 +403,15 @@ impl ApplicationHandler for App {
                 if self.mouse_down {
                     if let (Some((x, y)), Some(v)) = (self.cursor, &mut self.view) {
                         let delta = Vec2::new((position.x - x) as f32, (position.y - y) as f32);
-                        if matches!(v.presentation.camera().mode(), CameraMode::Chase | CameraMode::FirstPerson) {
+                        if matches!(
+                            v.presentation.camera().mode(),
+                            CameraMode::Chase | CameraMode::FirstPerson
+                        ) {
                             self.mouse_look_delta += delta;
                         } else {
-                            v.presentation.camera_mut().orbit_rotate(delta.x * 0.005, delta.y * 0.005);
+                            v.presentation
+                                .camera_mut()
+                                .orbit_rotate(delta.x * 0.005, delta.y * 0.005);
                         }
                     }
                 }

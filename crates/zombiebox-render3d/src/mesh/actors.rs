@@ -25,6 +25,7 @@ pub enum ActorPart {
     ZombieLegL,
     ZombieLegR,
     Survivor(SurvivorNode),
+    AssaultRifle,
 }
 
 const SURVIVOR_RENDER_NODES: [SurvivorNode; 15] = [
@@ -44,7 +45,7 @@ const SURVIVOR_RENDER_NODES: [SurvivorNode; 15] = [
     SurvivorNode::ShinR,
     SurvivorNode::FootR,
 ];
-const ACTOR_PARTS: [ActorPart; 21] = [
+const ACTOR_PARTS: [ActorPart; 22] = [
     ActorPart::Body,
     ActorPart::Survivor(SurvivorNode::Pelvis),
     ActorPart::Survivor(SurvivorNode::Torso),
@@ -66,9 +67,10 @@ const ACTOR_PARTS: [ActorPart; 21] = [
     ActorPart::Shotgun,
     ActorPart::RocketLauncher,
     ActorPart::Flamethrower,
+    ActorPart::AssaultRifle,
 ];
 impl ActorPart {
-    pub const MESH_PARTS: [Self; 21] = ACTOR_PARTS;
+    pub const MESH_PARTS: [Self; 22] = ACTOR_PARTS;
     pub const MESH_COUNT: usize = Self::MESH_PARTS.len();
     #[must_use]
     pub fn mesh_index(self) -> usize {
@@ -135,6 +137,7 @@ impl ActorMeshLibrary {
         })
         .collect();
         weapons.push((ActorPart::Flamethrower, flame_tool_mesh()));
+        weapons.push((ActorPart::AssaultRifle, rifle_mesh()));
         Self {
             unit: b.build(),
             survivor,
@@ -154,7 +157,8 @@ impl ActorMeshLibrary {
             | ActorPart::Flamethrower
             | ActorPart::Pistol
             | ActorPart::Shotgun
-            | ActorPart::RocketLauncher => self
+            | ActorPart::RocketLauncher
+            | ActorPart::AssaultRifle => self
                 .weapons
                 .iter()
                 .find(|(p, _)| *p == part)
@@ -165,15 +169,25 @@ impl ActorMeshLibrary {
     }
 }
 
+fn rifle_mesh() -> MeshBuffer {
+    weapon_stream(include_bytes!(
+        "../../../../assets/assault_rifle/assault_rifle.zbweapon"
+    ))
+}
+
 fn flame_tool_mesh() -> MeshBuffer {
     // Flattened triangles from the supplied GLB; the asset uses +Y up, +Z forward,
     // and the primary hand socket at the origin, just like the other weapons.
     const DATA: &[u8] = include_bytes!("../../../../assets/flamethrower/flamethrower.zbweapon");
+    weapon_stream(DATA)
+}
+
+fn weapon_stream(data: &[u8]) -> MeshBuffer {
     let meta = VertexMeta::DEFAULT
         .with_tag(GeometryTag::Actor)
         .with_flags(MaterialFlags::ACTOR_MIN_LIGHT | MaterialFlags::CUTAWAY_EXEMPT);
     let mut b = MeshBuilder::new();
-    for tri in DATA.chunks_exact(48) {
+    for tri in data.chunks_exact(48) {
         let vertex = |i: usize| {
             let p = &tri[i * 16..i * 16 + 16];
             let f = |offset| f32::from_le_bytes(p[offset..offset + 4].try_into().unwrap());
@@ -218,6 +232,7 @@ mod tests {
             ActorPart::Shotgun,
             ActorPart::RocketLauncher,
             ActorPart::Flamethrower,
+            ActorPart::AssaultRifle,
         ] {
             let mesh = library.mesh(part);
             assert!(

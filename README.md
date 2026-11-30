@@ -18,7 +18,7 @@ From the repository root, start the dev server with stable Rust 1.87 or newer. T
 cargo run --locked -p zombiebox-web
 ```
 
-Open `http://127.0.0.1:8765` and choose **Enter the county**. Play starts in **First Person**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, use the mouse to look and click or hold to fire, and press **Space** to jump. **C** cycles the camera. In **Chase** or **First Person**, click once to capture the mouse without firing; **Escape** releases it. **Iso**, **Top**, and **Orbit** keep screen-relative aiming. Use **E** to interact, **1–5** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
+Open `http://127.0.0.1:8765` and choose **Enter the county**. Play starts in **First Person**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, use the mouse to look and click or hold to fire, and press **Space** to jump. **C** cycles the camera. In **Chase** or **First Person**, click once to capture the mouse without firing; **Escape** releases it. **Iso**, **Top**, and **Orbit** keep screen-relative aiming. Use **E** to interact, **1–6** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
 
 The original tile-command playtest is available at `http://127.0.0.1:8765/legacy`. Stand on the marked crate and press **L** to scavenge. **Fire** highlights when the pistol has a clear shot, and **Space** fires.
 
@@ -45,7 +45,7 @@ The APK is written to `apps/mobile/build/zombiebox-android.apk`. Its settings me
 adb install -r apps/mobile/build/zombiebox-android.apk
 ```
 
-The app runs offline in landscape. Drag the left stick to move (light tilt walks quietly without footstep noise) and use the right stick to aim and fire with your chosen scheme in **Settings** (**Tap Stick** by default: drag to aim, tap to fire, double-tap & hold for continuous fire; **Outer Ring** auto-fire; or **Release** to fire with center-cancel). Use the bottom hotbar to switch between the **Axe**, **Pistol**, **Shotgun**, and **Rocket Launcher**, tap **+ MED** for quick-heal, and tap the contextual interact prompt (or scene near a prompt) to search caches, open/close doors, vault broken windows, drop from 2F windows, or take stairs. Procedural retro SFX, Android haptics, and aim look-ahead are configurable in **Settings**.
+The app runs offline in landscape. Drag the left stick to move (light tilt walks quietly without footstep noise) and use the right stick to aim and fire with your chosen scheme in **Settings** (**Tap Stick** by default: drag to aim, tap to fire, double-tap & hold for continuous fire; **Outer Ring** auto-fire; or **Release** to fire with center-cancel). Use the bottom hotbar to switch between the **Axe**, **Pistol**, **Shotgun**, **Rocket Launcher**, **Flamethrower**, and **Assault Rifle**, tap **+ MED** for quick-heal, and tap the contextual interact prompt (or scene near a prompt) to search caches, open/close doors, vault broken windows, drop from 2F windows, or take stairs. Procedural retro SFX, Android haptics, and aim look-ahead are configurable in **Settings**.
 
 To install manually, transfer the APK to the phone and open it from Downloads or a file manager. If prompted, allow that app to install unknown apps, then confirm installation. See the [mobile guide](apps/mobile/README.md) for SDK setup and current emulator verification.
 
@@ -64,7 +64,7 @@ Open `http://<tailscale-ip>:8765` on the phone, substituting the development mac
 
 ### Debug starting loadout
 
-`make run` and `make build` enable the debug loadout by default. Each new county or Birch Street run starts with all five weapons, 100 units of flamethrower fuel, and 20 rounds each for the pistol, shotgun, and rocket launcher, including loaded ammunition. Select slot **5** and hold fire to use the flamethrower.
+`make run` and `make build` enable the debug loadout by default. Each new county or Birch Street run starts with all six weapons, 100 units of flamethrower fuel, 20 rounds each for the pistol, shotgun, and rocket launcher, and 48 rifle rounds, including loaded ammunition. Select slot **5** and hold fire to use the flamethrower; slot **6** is the automatic assault rifle.
 
 Set `ZOMBIEBOX_DEBUG_LOADOUT=0` to restore the normal starting inventory:
 

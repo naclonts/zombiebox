@@ -99,7 +99,7 @@ impl BirchContent {
             || !valid(data.pylon)
             || !valid(data.panel)
             || data.pumps.len() != 2
-            || data.caches.len() != 8
+            || data.caches.len() != 9
             || data
                 .caches
                 .iter()
@@ -450,7 +450,7 @@ impl ResidentialBlock {
             origin,
             cells: vec![Cell::air(); total_cells],
             buildings: Vec::with_capacity(HOUSE_BLUEPRINTS.len()),
-            caches: Vec::with_capacity(8),
+            caches: Vec::with_capacity(9),
             monster_spawns: Vec::with_capacity(12),
             static_lights: Vec::with_capacity(11),
             flashes: Vec::new(),
@@ -1264,6 +1264,15 @@ impl ResidentialBlock {
                     flame_fuel: 120,
                     shotgun_ammo: 6,
                     medkits: 1,
+                    ..CacheLoot::default()
+                },
+            },
+            CacheSpec {
+                id: 8,
+                kind: CacheKind::Weapon,
+                loot: CacheLoot {
+                    weapon: Some(Weapon::AssaultRifle),
+                    rifle_ammo: 72,
                     ..CacheLoot::default()
                 },
             },
@@ -2661,11 +2670,23 @@ mod tests {
 
     #[test]
     fn all_caches_and_monster_spawns_are_reachable_across_seeds() {
-        for seed in [42, 7, 99] {
-            let (_, block) = block_for_seed(seed);
+        for (seed, edited) in [(42, false), (7, false), (99, false), (42, true)] {
+            let world = World::birch_street(seed);
+            let block = if edited {
+                let content = BirchContent::parse(
+                    include_str!("../../../../content/story/scenarios/birch/edited-block.json"),
+                    EXTERIOR_MAP,
+                    include_str!("../../../../content/story/scenarios/birch/roster.json"),
+                    include_str!("../../../../content/story/scenarios/birch/objective.json"),
+                )
+                .unwrap();
+                ResidentialBlock::from_content(&world, seed, &content)
+            } else {
+                ResidentialBlock::new(&world, seed)
+            };
             let spawn = block.player_spawn();
             assert!(block.is_walkable(spawn, false));
-            assert_eq!(block.caches().len(), 8);
+            assert_eq!(block.caches().len(), 9);
             assert_eq!(block.monster_spawns().len(), 12);
 
             let mut visited: HashSet<Tile3D> = HashSet::from([spawn]);

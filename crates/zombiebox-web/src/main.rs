@@ -976,6 +976,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 "4" => frame_version = 4,
                 "5" => frame_version = 5,
                 "6" => frame_version = 6,
+                "7" => frame_version = 7,
                 _ => {
                     return response_conn(
                         400,
@@ -1249,7 +1250,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 6 {
+    let payload = if session.frame_version == 7 {
+        encode_zbf7_frame(&session.game, w, h, audio_events, &pixels)
+    } else if session.frame_version == 6 {
         encode_zbf6_frame(&session.game, w, h, audio_events, &pixels)
     } else if session.frame_version == 5 {
         encode_zbf5_frame(&session.game, w, h, audio_events, &pixels)
@@ -1273,7 +1276,13 @@ fn encode_zbf2_frame(
     let hud = game.hud();
     let low_ammo = matches!(
         hud.equipped,
-        Some(Weapon::Pistol | Weapon::Shotgun | Weapon::RocketLauncher | Weapon::Flamethrower)
+        Some(
+            Weapon::Pistol
+                | Weapon::Shotgun
+                | Weapon::RocketLauncher
+                | Weapon::Flamethrower
+                | Weapon::AssaultRifle
+        )
     ) && (hud.active_mag == 0
         || (hud.active_mag_cap >= 4 && hud.active_mag <= hud.active_mag_cap / 4));
 
@@ -1432,6 +1441,25 @@ fn encode_zbf6_frame(
     out
 }
 
+fn encode_zbf7_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio_events: u64,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf6_frame(game, w, h, audio_events, &[]);
+    out[0..4].copy_from_slice(b"ZBF7");
+    let hud = game.hud();
+    out.extend_from_slice(
+        &hud.rifle_reserve
+            .saturating_add(u16::from(hud.rifle_mag))
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(pixels);
+    out
+}
+
 fn action_run_json(id: u64, game: &ActionGame, preserved: bool, snapped: bool) -> String {
     let pose = game.player_tile();
     let mode = match game.mode() {
@@ -1499,7 +1527,7 @@ fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
             ActionEvent::ShotFired { weapon, .. } => {
                 mask |= match weapon {
                     Weapon::Axe => ZB_SFX_AXE_SWING,
-                    Weapon::Pistol => ZB_SFX_PISTOL_FIRE,
+                    Weapon::Pistol | Weapon::AssaultRifle => ZB_SFX_PISTOL_FIRE,
                     Weapon::Shotgun => ZB_SFX_SHOTGUN_FIRE,
                     Weapon::RocketLauncher => ZB_SFX_ROCKET_LAUNCH,
                     Weapon::Flamethrower => 0,
@@ -1718,6 +1746,19 @@ fn response_conn(status: u16, mime: &str, body: &[u8], keep_alive: bool) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v7_adds_rifle_ammo_without_changing_v6() {
+        let game = ActionGame::residential(42);
+        let pixels = [1, 2, 3, 4];
+        let v6 = encode_zbf6_frame(&game, 1, 1, 0, &pixels);
+        let v7 = encode_zbf7_frame(&game, 1, 1, 0, &pixels);
+        assert_eq!(&v7[..4], b"ZBF7");
+        assert_eq!(&v7[4..86], &v6[4..86]);
+        let hud = game.hud();
+        assert_eq!(u16::from_le_bytes([v7[86], v7[87]]), hud.rifle_reserve + u16::from(hud.rifle_mag));
+        assert_eq!(&v7[88..], &pixels);
+    }
 
     #[test]
     fn v6_environment_extends_v5_and_hides_authored_modes() {

@@ -349,6 +349,7 @@ impl ActorAnimator {
             Weapon::Pistol => ActorPart::Pistol,
             Weapon::Shotgun => ActorPart::Shotgun,
             Weapon::Flamethrower => ActorPart::Flamethrower,
+            Weapon::AssaultRifle => ActorPart::AssaultRifle,
             Weapon::RocketLauncher => ActorPart::RocketLauncher,
         });
         let meta = actor_meta(p.pose.floor);
@@ -388,11 +389,12 @@ impl ActorAnimator {
                 .iter()
                 .map(|(part, instances)| (*part, instances.len()))
                 .collect();
-            let root = Mat4::from_translation(Vec3::new(
-                survivor.pose.position.x,
-                survivor.base_z,
-                survivor.pose.position.y,
-            )) * Mat4::from_rotation_y(survivor.pose.facing.x.atan2(survivor.pose.facing.y));
+            let root =
+                Mat4::from_translation(Vec3::new(
+                    survivor.pose.position.x,
+                    survivor.base_z,
+                    survivor.pose.position.y,
+                )) * Mat4::from_rotation_y(survivor.pose.facing.x.atan2(survivor.pose.facing.y));
             draw_survivor(
                 &mut out,
                 root,
@@ -578,8 +580,18 @@ mod tests {
         let batches = animator.prepare(&scene, 0.016);
         let pelvis = &batches[&ActorPart::Survivor(SurvivorNode::Pelvis)];
         assert_eq!(pelvis.len(), 4, "player plus three county survivors");
-        assert!(pelvis.iter().skip(1).all(|instance| instance.color_tint[1] > 0.8));
-        assert!(pelvis.iter().skip(1).all(|instance| instance.model[3][1] > 5.0));
+        assert!(
+            pelvis
+                .iter()
+                .skip(1)
+                .all(|instance| instance.color_tint[1] > 0.8)
+        );
+        assert!(
+            pelvis
+                .iter()
+                .skip(1)
+                .all(|instance| instance.model[3][1] > 5.0)
+        );
     }
 
     #[test]
