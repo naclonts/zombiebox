@@ -74,6 +74,11 @@ impl ActorPart {
     pub const MESH_COUNT: usize = Self::MESH_PARTS.len();
     #[must_use]
     pub fn mesh_index(self) -> usize {
+        // Shooter infected carry the same authored rifle as the survivor, so
+        // share that prototype instead of registering a duplicate mesh.
+        if self == Self::BoltLauncher {
+            return Self::AssaultRifle.mesh_index();
+        }
         Self::MESH_PARTS
             .iter()
             .position(|p| *p == self)
@@ -164,6 +169,13 @@ impl ActorMeshLibrary {
                 .find(|(p, _)| *p == part)
                 .map(|(_, m)| m)
                 .unwrap_or(&self.unit),
+            // Shooter infected reuse the survivor's assault-rifle prototype.
+            ActorPart::BoltLauncher => self
+                .weapons
+                .iter()
+                .find(|(p, _)| *p == ActorPart::AssaultRifle)
+                .map(|(_, m)| m)
+                .unwrap_or(&self.unit),
             _ => &self.unit,
         }
     }
@@ -241,6 +253,18 @@ mod tests {
             );
             assert!(mesh.validate().is_ok(), "{part:?}");
         }
+        let rifle = library.mesh(ActorPart::AssaultRifle);
+        let shooter_rifle = library.mesh(ActorPart::BoltLauncher);
+        assert_eq!(shooter_rifle.vertices.len(), rifle.vertices.len());
+        assert!(
+            shooter_rifle.vertices.len() > unit_vertex_count,
+            "BoltLauncher fell back to the cuboid"
+        );
+        assert!(shooter_rifle.validate().is_ok(), "BoltLauncher");
+        assert_eq!(
+            ActorPart::BoltLauncher.mesh_index(),
+            ActorPart::AssaultRifle.mesh_index()
+        );
         assert_eq!(ActorPart::MESH_PARTS.len(), ActorPart::MESH_COUNT);
         assert_eq!(
             ActorPart::MESH_PARTS

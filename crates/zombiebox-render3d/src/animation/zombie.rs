@@ -133,11 +133,7 @@ pub fn visible_zombie_records(
             rig.joints
                 .iter()
                 .position(|joint| joint.name.to_ascii_lowercase().ends_with("righthand"))
-                .map(|hand| {
-                    root * Mat4::from_scale(Vec3::splat(height))
-                        * globals[hand]
-                        * Mat4::from_translation(Vec3::new(0.0, 0.0, 0.20))
-                })
+                .map(|hand| shooter_weapon_transform(root, height, globals[hand], telegraph))
         } else {
             None
         };
@@ -166,6 +162,21 @@ pub fn visible_zombie_records(
 #[must_use]
 pub fn skin_palette(rig: &ZombieSkeleton, motion: ZombieMotion) -> Vec<Mat4> {
     pose_matrices(rig, motion).0
+}
+
+/// Relative size of the authored rifle when held by a Shooter infected.
+const SHOOTER_RIFLE_SCALE: f32 = 0.85;
+
+/// Place the survivor's assault rifle in the Shooter's right hand. The rifle's
+/// origin is its right-hand grip and its bore is local +Z, so orienting it in the
+/// infected's facing frame keeps the barrel aligned with the fired bolt while a
+/// short telegraph pitch sells the windup.
+fn shooter_weapon_transform(root: Mat4, height: f32, right_hand: Mat4, telegraph: f32) -> Mat4 {
+    let grip = right_hand.transform_point3(Vec3::ZERO);
+    let pitch = Quat::from_rotation_x(-0.06 - telegraph.clamp(0.0, 1.0) * 0.10);
+    root * Mat4::from_scale(Vec3::splat(height))
+        * Mat4::from_rotation_translation(pitch, grip)
+        * Mat4::from_scale(Vec3::splat(SHOOTER_RIFLE_SCALE))
 }
 
 fn pose_matrices(rig: &ZombieSkeleton, motion: ZombieMotion) -> (Vec<Mat4>, Vec<Mat4>) {
@@ -315,6 +326,31 @@ fn bone_starts_with(name: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shooter_weapon_sits_in_the_hand_and_points_downrange() {
+        let root = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let hand = Mat4::from_translation(Vec3::new(-0.20, 0.80, 0.30));
+        let weapon = shooter_weapon_transform(root, 1.0, hand, 0.0);
+        let grip = weapon.transform_point3(Vec3::ZERO);
+        let expected = root.transform_point3(hand.transform_point3(Vec3::ZERO));
+        assert!(
+            grip.abs_diff_eq(expected, 1e-5),
+            "grip {grip:?} != {expected:?}"
+        );
+        let bore = weapon.transform_vector3(Vec3::Z).normalize();
+        let facing = root.transform_vector3(Vec3::Z).normalize();
+        assert!(
+            bore.dot(facing) > 0.99,
+            "bore {bore:?} vs facing {facing:?}"
+        );
+        assert!(bore.y > 0.0, "rifle should pitch slightly up");
+        let wound = shooter_weapon_transform(root, 1.0, hand, 1.0);
+        assert!(
+            wound.transform_vector3(Vec3::Z).normalize().y > bore.y + 0.05,
+            "telegraph should raise the bore"
+        );
+    }
 
     #[test]
     fn palette_respects_bind_pose_and_joint_order() {

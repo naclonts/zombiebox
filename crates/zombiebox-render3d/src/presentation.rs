@@ -592,22 +592,22 @@ impl Presentation {
             self.last_zombie_lod_counts[lod as usize] += 1;
             if let Some(weapon) = record.shooter_weapon {
                 instances[ActorPart::BoltLauncher.mesh_index()].push(
-                    InstanceRaw::from_transform(
-                        weapon * Mat4::from_scale(Vec3::new(0.12, 0.12, 0.42)),
-                    )
-                    .with_hit_flash_and_emissive(
-                        0,
-                        (record.telegraph_progress.clamp(0.0, 1.0) * 180.0) as u8,
-                    )
-                    .with_meta_override(
-                        crate::mesh::VertexMeta::DEFAULT
-                            .with_tag(crate::mesh::GeometryTag::Actor)
-                            .with_floor((record.meta_override[0] >> 8) as u8)
-                            .with_flags(
-                                crate::mesh::MaterialFlags::ACTOR_MIN_LIGHT
-                                    | crate::mesh::MaterialFlags::CUTAWAY_EXEMPT,
-                            ),
-                    ),
+                    // BoltLauncher shares the assault-rifle prototype; the record
+                    // already scales and orients the mesh in the Shooter's hand.
+                    InstanceRaw::from_transform(weapon)
+                        .with_hit_flash_and_emissive(
+                            0,
+                            (record.telegraph_progress.clamp(0.0, 1.0) * 180.0) as u8,
+                        )
+                        .with_meta_override(
+                            crate::mesh::VertexMeta::DEFAULT
+                                .with_tag(crate::mesh::GeometryTag::Actor)
+                                .with_floor((record.meta_override[0] >> 8) as u8)
+                                .with_flags(
+                                    crate::mesh::MaterialFlags::ACTOR_MIN_LIGHT
+                                        | crate::mesh::MaterialFlags::CUTAWAY_EXEMPT,
+                                ),
+                        ),
                 );
             }
             zombies.push(PreparedZombie {
