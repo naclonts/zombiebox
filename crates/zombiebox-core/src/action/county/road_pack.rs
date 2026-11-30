@@ -4,7 +4,7 @@ use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
 use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
 use crate::world::encounters::road_pack_route;
-use crate::{Ground, Position, World};
+use crate::{Position, World};
 
 // Generated chunk IDs use bits 0..62. Keep named road packs in the reserved
 // runtime range (bit 63) with distinct high-nibble tags; this also prevents
@@ -272,6 +272,7 @@ mod tests {
     use super::*;
     use crate::action::ai::damage_monster;
     use crate::action::{ActionGame, ActionInput, Stage};
+    use crate::Ground;
 
     fn pack(game: &ActionGame) -> &RoadPack {
         let Stage::County(county) = &game.stage else {

@@ -47,7 +47,7 @@ use crate::spatial::{
     TerrainSample, move_kinematic_with_horizontal_vel, resolve_actor_support, resolve_tile_support,
     select_grounded_support, semantic_floor_for_body, support_normal_at,
 };
-use crate::{District, Ground, House, Position, World};
+use crate::{District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 pub(crate) use block::BirchContent;
 use block::{ResidentialBlock, SupplyCache};
@@ -3707,6 +3707,7 @@ fn apply_ground_friction(velocity: Vec2) -> Vec2 {
 
 #[cfg(test)]
 mod tests {
+    use crate::Ground;
     #[test]
     fn ground_friction_decays_exponentially_then_stops_linearly() {
         // Above stop speed the remaining fraction is constant per tick.
