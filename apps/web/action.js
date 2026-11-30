@@ -1592,11 +1592,22 @@
     }
   });
 
-  document.addEventListener("mousemove", (e) => {
-    if (document.pointerLockElement === canvas && state.playing && state.controlMode === 0 && isLookCamera()) {
-      accumulateMouseDelta(e.movementX, e.movementY);
-    }
-  });
+  function applyLockedMouseLook(event) {
+    if (document.pointerLockElement !== canvas) return;
+    if (!state.playing || state.controlMode !== 0 || !isLookCamera()) return;
+    if (event.pointerType && event.pointerType !== "mouse") return;
+    accumulateMouseDelta(event.movementX, event.movementY);
+  }
+
+  // Firefox can route pointer-locked motion through pointermove without a
+  // matching mousemove while a mouse button is held (for example, sustained
+  // automatic fire), so pointermove is the primary look source. Keep the
+  // mousemove path for older engines that do not implement Pointer Events.
+  if (window.PointerEvent) {
+    document.addEventListener("pointermove", applyLockedMouseLook);
+  } else {
+    document.addEventListener("mousemove", applyLockedMouseLook);
+  }
 
   canvas.addEventListener("pointerleave", () => {
     if (document.pointerLockElement !== canvas) {
