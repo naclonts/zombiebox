@@ -1476,7 +1476,8 @@ impl ActionGame {
         }
 
         if let Stage::County(county) = &mut self.stage {
-            county.step_scavengers(&self.world, focus, self.tick);
+            let scavenger_hazards = self.elements.heated_tiles(140).into_iter().map(|(tile, _)| tile).collect();
+            county.step_scavengers_avoiding(&self.world, focus, self.tick, &scavenger_hazards);
         }
 
         let ev_combat_start = self.events.len();

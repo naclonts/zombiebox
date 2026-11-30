@@ -225,10 +225,28 @@ impl Population {
         });
     }
 
-    fn step(&mut self, stage: &mut CountyStage, world: &World, focus: Position, tick: u64) {
+    fn step(
+        &mut self,
+        stage: &mut CountyStage,
+        world: &World,
+        focus: Position,
+        tick: u64,
+        hazards: &BTreeSet<Tile3D>,
+    ) {
         self.now = tick;
         self.activate(world, focus, tick);
         self.select_detailed(focus);
+        self.pathfinder.set_human_hazards(hazards);
+        if !hazards.is_empty() {
+            for (&region, group) in &self.groups {
+                if group.roster.iter().any(|(id, human)| {
+                    self.detailed.contains(&id)
+                        && hazard_at_position(hazards, human.pose.position, human.pose.floor)
+                }) {
+                    self.schedule.wake(region, tick);
+                }
+            }
+        }
         let mut search_budget = 1;
         for _ in 0..schedule::TRANSITIONS_PER_TICK {
             let Some(event) = self.schedule.pop_due(tick) else {
@@ -248,6 +266,40 @@ impl Population {
             // Work is evaluated at the logical deadline, including when catching up.
             let tick = event.tick;
             let group = self.groups.get_mut(&key).expect("group key remains stable");
+            let mut fleeing = BTreeSet::new();
+            group.roster.retain_mut(|id, human| {
+                let here = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+                if self.detailed.contains(&id)
+                    && hazard_at_position(hazards, human.pose.position, human.pose.floor)
+                {
+                    fleeing.insert(id);
+                    human.route.clear();
+                    let safe = [(0, -1), (-1, 0), (1, 0), (0, 1)]
+                        .into_iter()
+                        .map(|(dx, dy)| Tile3D::new(here.x + dx, here.y + dy, here.floor))
+                        .find(|tile| {
+                            !hazards.contains(tile)
+                                && stage.is_walkable(*tile, false)
+                                && stage.obstruction(*tile) == TileObstruction::Open
+                        });
+                    if let Some(tile) = safe {
+                        let delta = tile.center() - human.pose.position;
+                        let mut position = human.pose.position;
+                        stage.move_body(
+                            &mut position,
+                            human.pose.floor,
+                            delta.clamp_length(MOVE_SPEED * DT),
+                            0.25,
+                            false,
+                            false,
+                        );
+                        human.speed = position.distance(human.pose.position) / DT;
+                        human.pose.position = position;
+                        human.pose.facing = delta.normalized();
+                    }
+                }
+                true
+            });
             if group.target.is_none() && tick >= group.next_decision {
                 // Select from living members on each dispatch. Reserve the first
                 // survivor as a holder, including after casualties.
@@ -307,9 +359,12 @@ impl Population {
                 group: GroupId::Scavengers(key),
                 slot,
             });
-            if let (Some(leader), Some(follower)) =
-                (leader, follower_id.and_then(|id| group.roster.get_mut(id)))
-            {
+            if let (Some(leader), Some(follower)) = (
+                leader,
+                follower_id
+                    .filter(|id| !fleeing.contains(id))
+                    .and_then(|id| group.roster.get_mut(id)),
+            ) {
                 follower.speed = 0.0;
                 follower.last_tick = tick;
                 let here = Tile3D::from_vec2(follower.pose.position, follower.pose.floor);
@@ -328,6 +383,14 @@ impl Population {
                             destination,
                             &mut follower.route,
                         );
+                        follower.retry_at = tick + 30;
+                    }
+                    if follower
+                        .route
+                        .first()
+                        .is_some_and(|next| hazards.contains(next))
+                    {
+                        follower.route.clear();
                         follower.retry_at = tick + 30;
                     }
                     if let Some(next) = follower.route.first().copied() {
@@ -354,6 +417,9 @@ impl Population {
                                 false,
                                 false,
                             );
+                            if hazard_at_position(hazards, position, follower.pose.floor) {
+                                position = follower.pose.position;
+                            }
                             if position.distance(follower.pose.position) < 0.001 {
                                 follower.route.clear();
                             } else {
@@ -403,6 +469,14 @@ impl Population {
                         }
                         follower.goal = Some(route_goal);
                     }
+                    if follower
+                        .route
+                        .first()
+                        .is_some_and(|next| hazards.contains(next))
+                    {
+                        follower.route.clear();
+                        follower.retry_at = tick + 30;
+                    }
                     if let Some(next) = follower.route.first().copied() {
                         let chunk = (next.x.div_euclid(CHUNK_SIZE), next.y.div_euclid(CHUNK_SIZE));
                         if next.floor != here.floor {
@@ -428,13 +502,24 @@ impl Population {
                                     stage.scavenger_remote_doors.insert(next);
                                 }
                                 let delta = next.center() - follower.pose.position;
-                                let movement = delta.clamp_length(MOVE_SPEED * DT);
+                                let mut movement = delta.clamp_length(MOVE_SPEED * DT);
+                                if hazard_at_position(
+                                    hazards,
+                                    follower.pose.position + movement,
+                                    follower.pose.floor,
+                                ) {
+                                    follower.route.clear();
+                                    follower.retry_at = tick + 30;
+                                    movement = Vec2::ZERO;
+                                }
                                 follower.pose.position += movement;
                                 follower.speed = movement.length() / DT;
                                 if movement.length_squared() > 0.0 {
                                     follower.pose.facing = delta.normalized();
                                 }
-                                if follower.pose.position.distance(next.center()) < 0.08 {
+                                if !follower.route.is_empty()
+                                    && follower.pose.position.distance(next.center()) < 0.08
+                                {
                                     follower.route.remove(0);
                                 }
                             }
@@ -455,6 +540,9 @@ impl Population {
                 )),
                 slot: group.collector_slot,
             };
+            if fleeing.contains(&id) {
+                continue;
+            }
             let Some(human) = group.roster.get_mut(id) else {
                 group.target = None;
                 continue;
@@ -511,41 +599,33 @@ impl Population {
                                 }
                             }
                             found.sort();
-                            let found = found
-                                .into_iter()
-                                .find(|(id, _)| !group.depleted.contains(id));
-                            if let Some((found_id, found_tile)) = found {
-                                if let Some(route) =
-                                    site_route(&group.sites[&site_key], at, found_tile)
-                                        .or_else(|| search_route(world, key, at, found_tile))
-                                        .filter(|route| route.waypoints.len() <= 3)
-                                {
-                                    let mut path = route.waypoints;
-                                    if !path.is_empty() {
-                                        path.remove(0);
-                                    }
-                                    human.route = path;
-                                    human.goal = None;
-                                    human.search_at = None;
-                                    group.scouting_site = None;
-                                    if let Some(mut home_route) = route_to_home(
-                                        world,
-                                        key,
-                                        &group.sites[&site_key],
-                                        found_tile,
-                                        home_tile,
-                                    )
-                                    .or_else(|| {
-                                        search_route(world, key, found_tile, home_tile)
-                                            .map(|route| route.waypoints)
-                                    }) {
-                                        home_route.reverse();
-                                        group.routes.insert(found_id, home_route);
-                                    }
-                                    group.searched_sites.insert(site_key);
-                                    group.target = Some((found_id, found_tile));
-                                    continue;
+                            // A protected, emptied, obstructed, or hazardous cache
+                            // must not hide other crates the scout can already see.
+                            let found = select_discovered_cache(
+                                stage,
+                                world,
+                                key,
+                                &group.sites[&site_key],
+                                at,
+                                home_tile,
+                                &group.depleted,
+                                hazards,
+                                found,
+                            );
+                            if let Some((found_id, found_tile, route, mut home_route)) = found {
+                                let mut path = route.waypoints;
+                                if !path.is_empty() {
+                                    path.remove(0);
                                 }
+                                human.route = path;
+                                human.goal = None;
+                                human.search_at = None;
+                                group.scouting_site = None;
+                                home_route.reverse();
+                                group.routes.insert(found_id, home_route);
+                                group.searched_sites.insert(site_key);
+                                group.target = Some((found_id, found_tile));
+                                continue;
                             }
                             let points = &group.sites[&site_key].search_points;
                             if let Some(index) = points.iter().position(|point| *point == at) {
@@ -633,6 +713,14 @@ impl Population {
                     .find_human_path(stage, at, goal, &mut human.route);
                 human.retry_at = tick + 30;
             }
+            if human
+                .route
+                .first()
+                .is_some_and(|next| hazards.contains(next))
+            {
+                human.route.clear();
+                human.retry_at = tick + 30;
+            }
             if let Some(next) = human.route.first().copied() {
                 if at.manhattan_2d(next) > 1 {
                     human.route.clear();
@@ -699,6 +787,9 @@ impl Population {
                     }
                     position += movement;
                 }
+                if hazard_at_position(hazards, position, human.pose.floor) {
+                    position = human.pose.position;
+                }
                 if position.distance(human.pose.position) < 0.001 {
                     human.route.clear();
                     human.retry_at = tick + 30;
@@ -713,6 +804,60 @@ impl Population {
             }
         }
     }
+}
+
+fn select_discovered_cache(
+    stage: &CountyStage,
+    world: &World,
+    region: RegionKey,
+    site: &SitePlan,
+    at: Tile3D,
+    home: Tile3D,
+    depleted: &BTreeSet<CacheId>,
+    hazards: &BTreeSet<Tile3D>,
+    found: Vec<(CacheId, Tile3D)>,
+) -> Option<(
+    CacheId,
+    Tile3D,
+    crate::world::scavengers::TripRoute,
+    Vec<Tile3D>,
+)> {
+    found.into_iter().find_map(|(id, tile)| {
+        if depleted.contains(&id)
+            || hazards.contains(&tile)
+            || stage.preview_scavenger_cache(id).is_none()
+        {
+            return None;
+        }
+        let route = site_route(site, at, tile)
+            .or_else(|| search_route(world, region, at, tile))
+            .filter(|route| {
+                route.waypoints.len() <= 3
+                    && route.waypoints.iter().all(|point| !hazards.contains(point))
+            })?;
+        let home_route = route_to_home(world, region, site, tile, home)
+            .or_else(|| search_route(world, region, tile, home).map(|route| route.waypoints))?;
+        Some((id, tile, route, home_route))
+    })
+}
+
+fn hazard_at_position(hazards: &BTreeSet<Tile3D>, position: Vec2, floor: u8) -> bool {
+    let center = Tile3D::from_vec2(position, floor);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let tile = Tile3D::new(center.x + dx, center.y + dy, floor);
+            if !hazards.contains(&tile) {
+                continue;
+            }
+            let offset = tile.center() - position;
+            let x = (offset.x.abs() - 0.5).max(0.0);
+            let y = (offset.y.abs() - 0.5).max(0.0);
+            if x * x + y * y <= 0.25 * 0.25 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn route_to_home(
@@ -782,10 +927,20 @@ impl CountyStage {
             population.select_detailed(focus);
         }
     }
-    pub(in crate::action) fn step_scavengers(&mut self, world: &World, focus: Position, tick: u64) {
+    #[cfg(test)]
+    fn step_scavengers(&mut self, world: &World, focus: Position, tick: u64) {
+        self.step_scavengers_avoiding(world, focus, tick, &BTreeSet::new());
+    }
+    pub(in crate::action) fn step_scavengers_avoiding(
+        &mut self,
+        world: &World,
+        focus: Position,
+        tick: u64,
+        hazards: &BTreeSet<Tile3D>,
+    ) {
         self.materialize_scavenger_doors();
         if let Some(mut population) = self.scavengers.take() {
-            population.step(self, world, focus, tick);
+            population.step(self, world, focus, tick, hazards);
             self.scavengers = Some(population);
         }
     }

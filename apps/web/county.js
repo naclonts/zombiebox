@@ -229,7 +229,7 @@
         if (person.floor !== floor) continue;
         ctx.fillStyle = "#78bfff";
         ctx.beginPath();
-        ctx.arc(ox + mapX(person.x) * scale, oy + mapY(person.y) * scale, Math.max(1.4, scale * 0.45), 0, Math.PI * 2);
+        ctx.arc(ox + (mapX(person.x) + 0.5) * scale, oy + (mapY(person.y) + 0.5) * scale, Math.max(1.4, scale * 0.45), 0, Math.PI * 2);
         ctx.fill();
       }
       for (const home of scavengerDebug.homes) {
@@ -640,7 +640,7 @@
         if (person.floor !== floor || !inside(building, person.x, person.y)) continue;
         fctx.fillStyle = "#78bfff";
         fctx.beginPath();
-        fctx.arc((person.x - building.x) * cw, (person.y - building.y) * ch, Math.max(2, Math.min(cw, ch) * 0.35), 0, Math.PI * 2);
+        fctx.arc((person.x - building.x + 0.5) * cw, (person.y - building.y + 0.5) * ch, Math.max(2, Math.min(cw, ch) * 0.35), 0, Math.PI * 2);
         fctx.fill();
       }
     }

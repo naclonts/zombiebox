@@ -1,7 +1,7 @@
 //! Sight- and sound-reactive monster AI, archetypes, and zero-alloc 3D A* pathfinding.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 
 use crate::Position;
 use crate::spatial::{
@@ -1103,6 +1103,7 @@ pub struct Pathfinder {
     g_score: Vec<u16>,
     parent: Vec<u32>,
     open: BinaryHeap<Reverse<(u16, u16, u32)>>,
+    human_hazards: BTreeSet<Tile3D>,
 }
 
 impl Default for Pathfinder {
@@ -1124,6 +1125,7 @@ impl Pathfinder {
             g_score: Vec::new(),
             parent: Vec::new(),
             open: BinaryHeap::with_capacity(256),
+            human_hazards: BTreeSet::new(),
         }
     }
 
@@ -1239,6 +1241,10 @@ impl Pathfinder {
         )
     }
 
+    pub(super) fn set_human_hazards(&mut self, hazards: &BTreeSet<Tile3D>) {
+        self.human_hazards.clone_from(hazards);
+    }
+
     /// Plan a bounded human route through supported, operable doorways and stairs.
     /// Callers must open doors on arrival and verify movement against live geometry.
     pub(super) fn find_human_path(
@@ -1334,6 +1340,11 @@ impl Pathfinder {
                     continue;
                 }
                 let next_tile = Tile3D::new(cur_tile.x + dx, cur_tile.y + dy, cur_tile.floor);
+                if matches!(profile, NavigationProfile::Human)
+                    && self.human_hazards.contains(&next_tile)
+                {
+                    continue;
+                }
                 let Some(next_idx) = self.encode(next_tile) else {
                     continue;
                 };
@@ -1433,6 +1444,11 @@ impl Pathfinder {
             // Cross-floor stair edges (supports 2-floor and 3-floor StairsBoth shafts).
             let (links, count) = world.stair_links(cur_tile);
             for (paired, _) in links.into_iter().take(count).flatten() {
+                if matches!(profile, NavigationProfile::Human)
+                    && self.human_hazards.contains(&paired)
+                {
+                    continue;
+                }
                 if let Some(next_idx) = self.encode(paired) {
                     if self.closed_gen[next_idx as usize] != cur_gen
                         && world.is_walkable(paired, false)

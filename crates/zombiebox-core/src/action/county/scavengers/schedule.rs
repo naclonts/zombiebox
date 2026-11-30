@@ -23,6 +23,18 @@ impl Schedule {
     pub fn cancel(&mut self, deadline: Deadline) {
         self.due.remove(&deadline);
     }
+    /// Wake a sleeping group when a nearby hazard needs immediate attention.
+    pub fn wake(&mut self, district: RegionKey, now: u64) {
+        if let Some(event) = self
+            .due
+            .iter()
+            .copied()
+            .find(|event| event.district == district && event.tick > now)
+        {
+            self.due.remove(&event);
+            self.due.insert(Deadline { tick: now, ..event });
+        }
+    }
     /// Take only the next logical event; the caller must reinsert future work.
     pub fn pop_due(&mut self, now: u64) -> Option<Deadline> {
         let event = *self.due.first()?;

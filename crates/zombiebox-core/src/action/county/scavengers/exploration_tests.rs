@@ -134,3 +134,234 @@ fn seed_42_live_action_squad_trip() {
         "seed 42 observed from {home:?}; squad {region:?} returned to {returned_home:?} at tick {tick}"
     );
 }
+
+#[test]
+fn scavenger_replans_around_a_burning_waypoint() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let (&key, group) = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .next()
+        .unwrap();
+    let home = group.home.shelter_slots[0];
+    stage.sync_active_window(&world, home.pos(), &mut monsters);
+    stage.step_scavengers(&world, home.pos(), 1);
+    let group = &stage.scavengers.as_ref().unwrap().groups[&key];
+    let collector_id = GroupMemberId {
+        group: GroupId::Scavengers(key),
+        slot: group.collector_slot,
+    };
+    let human = group
+        .roster
+        .iter()
+        .find(|(id, _)| *id == collector_id)
+        .unwrap()
+        .1;
+    let hazardous = *human
+        .route
+        .iter()
+        .find(|tile| **tile != Tile3D::from_vec2(human.pose.position, human.pose.floor))
+        .unwrap();
+    let hazards = BTreeSet::from([hazardous]);
+    for tick in 2..400 {
+        stage.step_scavengers_avoiding(&world, home.pos(), tick, &hazards);
+        let human = stage.scavengers.as_ref().unwrap().groups[&key]
+            .roster
+            .iter()
+            .find(|(id, _)| *id == collector_id)
+            .unwrap()
+            .1;
+        assert_ne!(
+            Tile3D::from_vec2(human.pose.position, human.pose.floor),
+            hazardous
+        );
+    }
+}
+
+#[test]
+fn resting_holder_escapes_new_fire() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let (&key, group) = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .next()
+        .unwrap();
+    let home = group.home.shelter_slots[0];
+    stage.sync_active_window(&world, home.pos(), &mut monsters);
+    let id = GroupMemberId {
+        group: GroupId::Scavengers(key),
+        slot: 0,
+    };
+    let initial = stage.scavengers.as_ref().unwrap().groups[&key]
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .unwrap()
+        .1
+        .pose;
+    let here = Tile3D::from_vec2(initial.position, initial.floor);
+    assert!(
+        [(0, -1), (-1, 0), (1, 0), (0, 1)]
+            .into_iter()
+            .map(|(x, y)| Tile3D::new(here.x + x, here.y + y, here.floor))
+            .any(|p| stage.is_walkable(p, false) && stage.obstruction(p) == TileObstruction::Open)
+    );
+    let hazards = BTreeSet::from([here]);
+    for tick in 1..30 {
+        stage.step_scavengers_avoiding(&world, home.pos(), tick, &hazards);
+    }
+    let after = stage.scavengers.as_ref().unwrap().groups[&key]
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .unwrap()
+        .1
+        .pose;
+    assert_ne!(
+        Tile3D::from_vec2(after.position, after.floor),
+        here,
+        "holder should leave the heated tile"
+    );
+}
+
+#[test]
+fn action_game_wakes_holder_when_fire_starts() {
+    let mut game = crate::action::ActionGame::county(42);
+    let crate::action::Stage::County(stage) = &game.stage else {
+        unreachable!()
+    };
+    let (&region, group) = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .next()
+        .unwrap();
+    let home = group.home.shelter_slots[0];
+    let id = GroupMemberId {
+        group: GroupId::Scavengers(region),
+        slot: 0,
+    };
+    assert!(game.teleport(home).is_some());
+    let crate::action::Stage::County(stage) = &game.stage else {
+        unreachable!()
+    };
+    let human = stage.scavengers.as_ref().unwrap().groups[&region]
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .unwrap()
+        .1;
+    let here = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+    assert!(game.deposit_heat(here, 160));
+    for _ in 0..24 {
+        game.step(crate::action::ActionInput::default());
+    }
+    let crate::action::Stage::County(stage) = &game.stage else {
+        unreachable!()
+    };
+    let human = stage.scavengers.as_ref().unwrap().groups[&region]
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .expect("holder survives immediate escape")
+        .1;
+    assert_ne!(
+        Tile3D::from_vec2(human.pose.position, human.pose.floor),
+        here
+    );
+}
+
+#[test]
+fn unavailable_first_crate_does_not_hide_a_reachable_crate() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let (&region, group) = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .next()
+        .unwrap();
+    let home = group.home.shelter_slots[0];
+    stage.sync_active_window(&world, home.pos(), &mut monsters);
+    let group = &stage.scavengers.as_ref().unwrap().groups[&region];
+    let mut fixture = None;
+    'sites: for site in group.sites.values() {
+        for &at in &site.search_points {
+            let cx = at.x.div_euclid(CHUNK_SIZE);
+            let cy = at.y.div_euclid(CHUNK_SIZE);
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    for spec in super::super::county_cache_specs(&world, x, y) {
+                        if spec.pos.floor != at.floor
+                            || spec.pos.center().distance(at.center()) > 2.0
+                        {
+                            continue;
+                        }
+                        let valid = select_discovered_cache(
+                            &stage,
+                            &world,
+                            region,
+                            site,
+                            at,
+                            home,
+                            &BTreeSet::new(),
+                            &BTreeSet::new(),
+                            vec![(spec.id, spec.pos)],
+                        );
+                        if valid.is_some() {
+                            fixture = Some((site, at, spec.id, spec.pos));
+                            break 'sites;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (site, at, viable_id, tile) = fixture.expect("seed 42 has a reachable ordinary cache");
+    let missing_id = u64::MAX;
+    let selected = select_discovered_cache(
+        &stage,
+        &world,
+        region,
+        site,
+        at,
+        home,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        vec![(missing_id, tile), (viable_id, tile)],
+    )
+    .unwrap();
+    assert_eq!(selected.0, viable_id);
+    let unreachable = Tile3D::new(at.x + 5, at.y, at.floor);
+    let selected = select_discovered_cache(
+        &stage,
+        &world,
+        region,
+        site,
+        at,
+        home,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        vec![(viable_id, unreachable), (viable_id, tile)],
+    )
+    .unwrap();
+    assert_eq!(
+        selected.1, tile,
+        "an unreachable earlier candidate must not mask a reachable one"
+    );
+}

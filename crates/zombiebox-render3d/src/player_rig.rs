@@ -459,6 +459,7 @@ fn emit_part(out: &mut ActorBatches, part: ActorPart, model: Mat4, meta: [u32; 2
         color_tint: [1.0; 4],
         meta_override: meta,
         emissive_flash: [0.0; 4],
+        is_player: false,
     });
 }
 

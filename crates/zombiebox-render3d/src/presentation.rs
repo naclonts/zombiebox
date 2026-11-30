@@ -551,21 +551,11 @@ impl Presentation {
             ) {
                 continue;
             }
-            let opacity = match part {
-                ActorPart::Survivor(_)
-                | ActorPart::Axe
-                | ActorPart::Pistol
-                | ActorPart::Shotgun
-                | ActorPart::Flamethrower
-                | ActorPart::RocketLauncher
-                | ActorPart::AssaultRifle => survivor_opacity,
-                _ => 255,
-            };
             instances[part.mesh_index()].extend(part_instances.into_iter().map(|actor| {
                 let mut instance =
                     InstanceRaw::from_transform(Mat4::from_cols_array_2d(&actor.model))
                         .with_tint(actor.color_tint)
-                        .with_dither_opacity(opacity)
+                        .with_dither_opacity(actor.opacity(survivor_opacity))
                         .with_hit_flash_and_emissive(
                             (actor.emissive_flash[0] * 255.0) as u8,
                             (actor.emissive_flash[1] * 255.0) as u8,

@@ -26,6 +26,12 @@ pub struct ActorInstance {
     pub color_tint: [f32; 4],
     pub meta_override: [u32; 2],
     pub emissive_flash: [f32; 4],
+    pub is_player: bool,
+}
+impl ActorInstance {
+    pub(crate) fn opacity(&self, player_opacity: u8) -> u8 {
+        if self.is_player { player_opacity } else { 255 }
+    }
 }
 pub type ActorBatches = BTreeMap<ActorPart, Vec<ActorInstance>>;
 
@@ -393,6 +399,9 @@ impl ActorAnimator {
                 move_angle,
                 None,
             );
+            for instances in out.values_mut() {
+                for instance in instances { instance.is_player = true; }
+            }
         }
         if self.draw_player && weapon == Some(ActorPart::Flamethrower) && mounted.is_none() {
             self.player_muzzle = out
@@ -663,6 +672,10 @@ mod tests {
         let batches = animator.prepare(&scene, 0.016);
         let pelvis = &batches[&ActorPart::Survivor(SurvivorNode::Pelvis)];
         assert_eq!(pelvis.len(), 2);
+        assert!(pelvis[0].is_player);
+        assert!(!pelvis[1].is_player);
+        assert_eq!(pelvis[0].opacity(0), 0);
+        assert_eq!(pelvis[1].opacity(0), 255);
         assert_ne!(pelvis[0].color_tint, pelvis[1].color_tint);
         assert_eq!(animator.scavenger_muzzles[0].0, 123);
         assert!(batches.contains_key(&ActorPart::Flamethrower));
@@ -717,6 +730,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn atlas_marker_near_precinct_resolves_to_a_visible_scene_actor() {
+        let mut game = ActionGame::county(42);
+        let police = game.world().landmarks().iter().find(|l| l.kind == zombiebox_core::LandmarkKind::Police).unwrap().entrance;
+        assert!(game.teleport(Tile3D::from_pos(police, 0)).is_some());
+        for _ in 0..180 { game.step(zombiebox_core::ActionInput::default()); }
+        let json = game.scavenger_atlas_json();
+        let members = json.split("\"homes\"").next().unwrap();
+        let mut actors = Vec::new();
+        for entry in members.split("{\"id\":\"").skip(1) {
+            let Some((id, rest)) = entry.split_once("\",\"x\":") else { continue };
+            let Some((x, rest)) = rest.split_once(",\"y\":") else { continue };
+            let Some((y, rest)) = rest.split_once(",\"floor\":") else { continue };
+            let Some((floor, _)) = rest.split_once('}') else { continue };
+            actors.push((id.parse::<u64>().unwrap(), x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap(), floor.parse::<u8>().unwrap()));
+        }
+        actors.sort_by(|a,b| ((a.1-police.x as f32).powi(2)+(a.2-police.y as f32).powi(2)).total_cmp(&((b.1-police.x as f32).powi(2)+(b.2-police.y as f32).powi(2))));
+        let &(id,x,y,floor) = actors.first().expect("scavenger marker");
+        eprintln!("police {police:?}, marker {id} ({x}, {y}, {floor})");
+        let near = game.survivor_views().into_iter().find(|v| v.id == id);
+        let police_scene = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0).dynamic;
+        eprintln!("precinct local actor {near:?}, marker visibility {:?}", police_scene.local_visibility.visibility_at(Tile3D::new(x as i32,y as i32,floor)));
+        assert!(game.teleport(Tile3D::new(x.round() as i32,y.round() as i32,floor)).is_some());
+        let actor = game.survivor_views().into_iter().find(|v| v.id == id).expect("marker has local actor");
+        let scene = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0).dynamic;
+        eprintln!("player {:?}, actor {:?}, visibility {:?}",game.player_tile(),actor.pose, scene.local_visibility.visibility_at(Tile3D::from_vec2(actor.pose.position, actor.pose.floor)));
+        assert!(scene.local_visibility.is_actor_visible(actor.pose.position, actor.pose.floor));
+        assert!(scene.survivors.iter().any(|v| v.id == id));
+        let batches = ActorAnimator::new().prepare(&scene, 0.0);
+        assert!(batches[&ActorPart::Survivor(SurvivorNode::Pelvis)].len() >= 2);
     }
 
     #[test]
