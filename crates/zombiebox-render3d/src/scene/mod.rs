@@ -179,6 +179,7 @@ impl SceneManager {
             self.pending_events.push(*ev);
             match ev {
                 ActionEvent::DoorToggled { at, .. }
+                | ActionEvent::ScavengerDoorToggled { at, .. }
                 | ActionEvent::MaterialHit { at, .. }
                 | ActionEvent::StructuralCollapse { at, .. } => {
                     self.cache.invalidate_tile3d_with_halo(*at);

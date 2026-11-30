@@ -19,7 +19,7 @@ use crate::{CHUNK_SIZE, Position, World};
 use economy::Supplies;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MOVE_SPEED: f32 = 5.2;
+const MOVE_SPEED: f32 = 4.16;
 const SEARCH_TICKS: u64 = 120;
 const DECISION_TICKS: u64 = 300;
 const DETAIL_ENTER_DISTANCE: f32 = 40.0;
@@ -40,6 +40,8 @@ struct Human {
     last_flame: Option<u64>,
     speed: f32,
     last_tick: u64,
+    door_wait_until: u64,
+    door_to_close: Option<Tile3D>,
 }
 
 struct Group {
@@ -47,6 +49,7 @@ struct Group {
     sites: BTreeMap<SiteKey, SitePlan>,
     site_routes: BTreeMap<SiteKey, Vec<Tile3D>>,
     searched_sites: BTreeSet<SiteKey>,
+    site_progress: BTreeMap<SiteKey, usize>,
     scouting_site: Option<SiteKey>,
     search_index: usize,
     routes: BTreeMap<CacheId, Vec<Tile3D>>,
@@ -72,6 +75,8 @@ pub(super) struct Population {
     pathfinder: Pathfinder,
     schedule: schedule::Schedule,
     detailed: BTreeSet<GroupMemberId>,
+    door_events: Vec<Tile3D>,
+    door_close_requests: Vec<Tile3D>,
 }
 
 #[derive(Clone)]
@@ -179,6 +184,8 @@ impl Population {
                 last_flame: None,
                 speed: 0.0,
                 last_tick: tick,
+                door_wait_until: 0,
+                door_to_close: None,
             }
         });
         // Descriptors hold world facts; dispatch considers only reachable
@@ -201,6 +208,7 @@ impl Population {
                 sites,
                 site_routes,
                 searched_sites: BTreeSet::new(),
+                site_progress: BTreeMap::new(),
                 scouting_site: None,
                 search_index: 0,
                 routes,
@@ -268,6 +276,13 @@ impl Population {
             let group = self.groups.get_mut(&key).expect("group key remains stable");
             let mut fleeing = BTreeSet::new();
             group.roster.retain_mut(|id, human| {
+                if let Some(door) = human.door_to_close
+                    && human.pose.floor == door.floor
+                    && human.pose.position.distance(door.center()) > 2.0
+                {
+                    self.door_close_requests.push(door);
+                    human.door_to_close = None;
+                }
                 let here = Tile3D::from_vec2(human.pose.position, human.pose.floor);
                 if self.detailed.contains(&id)
                     && hazard_at_position(hazards, human.pose.position, human.pose.floor)
@@ -320,9 +335,21 @@ impl Population {
                     .min_by_key(|(key, _, length)| (*length, *key));
                 group.scouting_site = site.map(|(key, _, _)| key);
                 group.search_index = 0;
-                group.target = site.map(|(_, point, _)| (0, point));
-                if let Some((key, _, _)) = site {
-                    group.routes.insert(0, group.site_routes[&key].clone());
+                group.target = None;
+                if let Some((site_key, entrance_point, _)) = site {
+                    let mut route = group.site_routes[&site_key].clone();
+                    let resume = group.site_progress.get(&site_key).copied().unwrap_or(0);
+                    let plan = &group.sites[&site_key];
+                    let mut target = entrance_point;
+                    if let Some(&point) = plan.search_points.get(resume) {
+                        if let Some(interior) = site_route(plan, entrance_point, point) {
+                            route.extend(interior.waypoints.into_iter().skip(1));
+                            group.search_index = resume;
+                            target = point;
+                        }
+                    }
+                    group.target = Some((0, target));
+                    group.routes.insert(0, route);
                 }
                 group.next_decision = tick + DECISION_TICKS;
                 group.returning = false;
@@ -402,11 +429,18 @@ impl Population {
                                 follower.retry_at = tick + 30;
                             }
                         } else {
-                            if stage.obstruction(next) == TileObstruction::DoorClosed
+                            if tick >= follower.door_wait_until && stage.obstruction(next) == TileObstruction::DoorClosed
                                 && here.manhattan_2d(next) <= 1
                             {
-                                stage.toggle_door(next);
-                            }
+                                if stage.open_scavenger_door(next) {
+                                    follower.door_wait_until = tick + 20;
+                                    follower.door_to_close = Some(next);
+                                    self.door_events.push(next);
+                                } else {
+                                    follower.route.clear();
+                                    follower.retry_at = tick + 30;
+                                }
+                            } else if tick >= follower.door_wait_until {
                             let delta = next.center() - follower.pose.position;
                             let mut position = follower.pose.position;
                             stage.move_body(
@@ -431,6 +465,7 @@ impl Population {
                                 && !follower.route.is_empty()
                             {
                                 follower.route.remove(0);
+                            }
                             }
                         }
                     }
@@ -491,6 +526,16 @@ impl Population {
                                 follower.route.remove(0);
                             }
                         } else if here.manhattan_2d(next) <= 1 {
+                            if tick >= follower.door_wait_until && stage.contains_world_tile(next.pos()) && stage.obstruction(next) == TileObstruction::DoorClosed {
+                                if stage.open_scavenger_door(next) {
+                                    follower.door_wait_until = tick + 20;
+                                    follower.door_to_close = Some(next);
+                                    self.door_events.push(next);
+                                } else {
+                                    follower.route.clear();
+                                    follower.retry_at = tick + 30;
+                                }
+                            } else if tick >= follower.door_wait_until {
                             let passable = !stage.scavenger_changed_chunks.contains(&chunk)
                                 || (stage.contains_world_tile(next.pos())
                                     && stage.is_walkable_world(next, false));
@@ -522,6 +567,7 @@ impl Population {
                                 {
                                     follower.route.remove(0);
                                 }
+                            }
                             }
                         }
                     }
@@ -623,7 +669,7 @@ impl Population {
                                 group.scouting_site = None;
                                 home_route.reverse();
                                 group.routes.insert(found_id, home_route);
-                                group.searched_sites.insert(site_key);
+                                group.site_progress.insert(site_key, group.search_index);
                                 group.target = Some((found_id, found_tile));
                                 continue;
                             }
@@ -652,6 +698,7 @@ impl Population {
                             } else {
                                 group.scouting_site = None;
                                 group.searched_sites.insert(site_key);
+                                group.site_progress.remove(&site_key);
                                 group.returning = true;
                                 human.route = route_to_home(
                                     world,
@@ -751,12 +798,20 @@ impl Population {
                     continue;
                 }
                 let next_local = stage.contains_world_tile(next.pos());
-                if local
-                    && next_local
+                if tick < human.door_wait_until { continue; }
+                if next_local
                     && stage.obstruction(next) == TileObstruction::DoorClosed
                     && at.manhattan_2d(next) <= 1
                 {
-                    stage.toggle_door(next);
+                    if stage.open_scavenger_door(next) {
+                        human.door_wait_until = tick + 20;
+                        human.door_to_close = Some(next);
+                        self.door_events.push(next);
+                    } else {
+                        human.route.clear();
+                        human.retry_at = tick + 30;
+                    }
+                    continue;
                 }
                 let delta = next.center() - human.pose.position;
                 let movement = delta.clamp_length(MOVE_SPEED * DT);
@@ -895,6 +950,26 @@ fn local_stair_transition(stage: &CountyStage, pose: &mut Pose, next: Tile3D) ->
 }
 
 impl CountyStage {
+    /// Open an operable door using the live world state. Garage segments form
+    /// one opening, just as in the player's interaction path.
+    fn open_scavenger_door(&mut self, tile: Tile3D) -> bool {
+        if self.obstruction(tile) != TileObstruction::DoorClosed { return false; }
+        let mut parts = vec![tile];
+        if matches!(self.tile_kind(tile), crate::action::TileKind::GarageDoor { .. }) {
+            let center = [tile, Tile3D::new(tile.x - 1, tile.y, tile.floor), Tile3D::new(tile.x + 1, tile.y, tile.floor), Tile3D::new(tile.x, tile.y - 1, tile.floor), Tile3D::new(tile.x, tile.y + 1, tile.floor)]
+                .into_iter().find(|t| matches!(self.tile_kind(*t), crate::action::TileKind::GarageDoor { segment: 1, .. }));
+            if let Some(center) = center {
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    let group: Vec<_> = (-1..=1).map(|i| Tile3D::new(center.x + i*dx, center.y + i*dy, center.floor)).collect();
+                    if group.iter().all(|t| matches!(self.tile_kind(*t), crate::action::TileKind::GarageDoor { open: false, .. })) { parts = group; break; }
+                }
+            }
+        }
+        let mut opened = false;
+        for part in parts { opened |= self.toggle_door(part) == Some(true); }
+        opened
+    }
+
     fn materialize_scavenger_doors(&mut self) {
         let doors: Vec<_> = self
             .scavenger_remote_doors
@@ -929,7 +1004,7 @@ impl CountyStage {
     }
     #[cfg(test)]
     fn step_scavengers(&mut self, world: &World, focus: Position, tick: u64) {
-        self.step_scavengers_avoiding(world, focus, tick, &BTreeSet::new());
+        let _ = self.step_scavengers_avoiding(world, focus, tick, &BTreeSet::new());
     }
     pub(in crate::action) fn step_scavengers_avoiding(
         &mut self,
@@ -937,12 +1012,15 @@ impl CountyStage {
         focus: Position,
         tick: u64,
         hazards: &BTreeSet<Tile3D>,
-    ) {
+    ) -> (Vec<Tile3D>, Vec<Tile3D>) {
         self.materialize_scavenger_doors();
         if let Some(mut population) = self.scavengers.take() {
             population.step(self, world, focus, tick, hazards);
+            let events = std::mem::take(&mut population.door_events);
+            let close = std::mem::take(&mut population.door_close_requests);
             self.scavengers = Some(population);
-        }
+            (events, close)
+        } else { (Vec::new(), Vec::new()) }
     }
     pub(in crate::action) fn local_scavengers(&self, _listener: Vec2) -> Vec<ScavengerTarget> {
         let Some(population) = &self.scavengers else {
@@ -1412,3 +1490,7 @@ mod integration_tests {
 #[cfg(test)]
 #[path = "scavengers/combat_tests.rs"]
 mod combat_tests;
+
+#[cfg(test)]
+#[path = "scavengers/door_tests.rs"]
+mod door_tests;

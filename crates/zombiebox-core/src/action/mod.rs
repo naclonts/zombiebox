@@ -1477,7 +1477,29 @@ impl ActionGame {
 
         if let Stage::County(county) = &mut self.stage {
             let scavenger_hazards = self.elements.heated_tiles(140).into_iter().map(|(tile, _)| tile).collect();
-            county.step_scavengers_avoiding(&self.world, focus, self.tick, &scavenger_hazards);
+            let (doors, close_requests) = county.step_scavengers_avoiding(&self.world, focus, self.tick, &scavenger_hazards);
+            for at in doors {
+                let (z, _, _) = resolve_tile_support(county.as_ref(), at);
+                self.events.push(ActionEvent::ScavengerDoorToggled { at, pos: at.center().extend(z), opened: true });
+                self.noises.push(NoiseEvent { origin: at.center(), origin_z: z, floor: at.floor, radius: 3.0, priority: 2, kind: NoiseKind::DoorToggle });
+            }
+            for at in close_requests {
+                let group = self.door_group_tiles(at);
+                let blocked = group.iter().any(|tile| {
+                    self.actor_overlaps_tile(self.player.position, self.player.floor, PLAYER_RADIUS, *tile)
+                        || self.monsters.iter().any(|m| m.is_alive() && self.actor_overlaps_tile(m.pos, m.floor, m.radius(), *tile))
+                        || self.robot.view().active && self.actor_overlaps_tile(self.robot.view().pose.position, self.robot.view().pose.floor, PLAYER_RADIUS, *tile)
+                        || match &self.stage {
+                            Stage::County(county) => county.local_scavengers(self.player.position).iter().any(|person| person.pose.floor == tile.floor && person.pose.position.distance(tile.center()) < 2.0),
+                            _ => false,
+                        }
+                });
+                if blocked || !matches!(self.stage.tile_kind(at), TileKind::Door { open: true, .. } | TileKind::GarageDoor { open: true, .. }) { continue; }
+                for part in group { self.stage.toggle_door(part); }
+                let (z, _, _) = resolve_tile_support(&self.stage, at);
+                self.events.push(ActionEvent::ScavengerDoorToggled { at, pos: at.center().extend(z), opened: false });
+                self.noises.push(NoiseEvent { origin: at.center(), origin_z: z, floor: at.floor, radius: 3.0, priority: 2, kind: NoiseKind::DoorToggle });
+            }
         }
 
         let ev_combat_start = self.events.len();
@@ -2911,7 +2933,12 @@ impl ActionGame {
                                     m.radius(),
                                     occupied_tile,
                                 )
-                        }) {
+                        }) || match &self.stage {
+                            Stage::County(county) => county.local_scavengers(self.player.position).iter().any(|person| {
+                                self.actor_overlaps_tile(person.pose.position, person.pose.floor, PLAYER_RADIUS, occupied_tile)
+                            }),
+                            _ => false,
+                        } {
                             return;
                         }
                     }

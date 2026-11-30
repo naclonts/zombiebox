@@ -487,7 +487,7 @@ impl Presentation {
             doors.extend(door_leaves(&delta.snapshot).map(|leaf| {
                 let matching = previous.iter().find(|door| door.leaf.tile == leaf.tile);
                 let toggled = frame.events.iter().any(
-                    |event| matches!(event, ActionEvent::DoorToggled { at, .. } if *at == leaf.tile),
+                    |event| matches!(event, ActionEvent::DoorToggled { at, .. } | ActionEvent::ScavengerDoorToggled { at, .. } if *at == leaf.tile),
                 );
                 AnimatedDoor::new(leaf, matching, toggled)
             }));

@@ -1034,6 +1034,11 @@ pub enum ActionEvent {
         pos: Vec3,
         opened: bool,
     },
+    ScavengerDoorToggled {
+        at: Tile3D,
+        pos: Vec3,
+        opened: bool,
+    },
     WindowClimbed {
         at: Tile3D,
         from: Vec3,

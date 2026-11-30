@@ -125,6 +125,7 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
         },
         ActionEvent::StructuralCollapse { .. } => mask |= SFX_STRUCTURAL_BREACH,
         ActionEvent::DoorToggled { .. } => mask |= SFX_DOOR_TOGGLE,
+        ActionEvent::ScavengerDoorToggled { .. } => {}
         ActionEvent::WindowClimbed { .. } => mask |= SFX_WINDOW_CLIMB,
         ActionEvent::Footstep { .. } | ActionEvent::ActorLanded { .. } => {}
         ActionEvent::WeaponSwitched { .. } => mask |= SFX_WEAPON_SWITCH,

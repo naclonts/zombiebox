@@ -365,3 +365,204 @@ fn unavailable_first_crate_does_not_hide_a_reachable_crate() {
         "an unreachable earlier candidate must not mask a reachable one"
     );
 }
+
+#[test]
+fn squad_resumes_building_after_first_pickup() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let home = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .values()
+        .next()
+        .unwrap()
+        .home
+        .shelter_slots[0];
+    stage.sync_active_window(&world, home.pos(), &mut monsters);
+    let mut previous = BTreeMap::new();
+    let mut picked = BTreeMap::<(RegionKey, SiteKey), usize>::new();
+    for tick in 1..60001 {
+        stage.step_scavengers(&world, home.pos(), tick);
+        for (&region, group) in &stage.scavengers.as_ref().unwrap().groups {
+            let count = group.successes.len();
+            let old = previous.insert(region, count).unwrap_or(0);
+            if count > old {
+                for &site in group.site_progress.keys() {
+                    let entry = picked.entry((region, site)).or_default();
+                    *entry += 1;
+                    if *entry >= 2 {
+                        let entrance = group.sites[&site].entrance;
+                        let cx = entrance.x.div_euclid(CHUNK_SIZE);
+                        let cy = entrance.y.div_euclid(CHUNK_SIZE);
+                        let kind = world.chunk_sites(cx, cy).and_then(|chunk| {
+                            chunk
+                                .buildings
+                                .into_iter()
+                                .find(|b| b.entry == entrance.pos())
+                                .map(|b| b.kind)
+                        });
+                        assert_eq!(kind, Some(crate::world::BuildingKind::Precinct));
+                        let positions: Vec<_> = group
+                            .successes
+                            .keys()
+                            .filter_map(|id| {
+                                let cx = ((id >> 39) as i32) - (1 << 23);
+                                let cy = (((id >> 15) & 0xff_ffff) as i32) - (1 << 23);
+                                super::super::county_cache_specs(&world, cx, cy)
+                                    .into_iter()
+                                    .find(|spec| spec.id == *id)
+                                    .map(|spec| spec.pos)
+                            })
+                            .collect();
+                        eprintln!(
+                            "seed 42 precinct entrance {entrance:?}, picked caches {positions:?}, tick {tick}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    panic!(
+        "seed 42 squads should collect two caches from the same explored building on repeat trips"
+    );
+}
+
+#[test]
+fn scavenger_executes_live_generated_stairs() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let candidate = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .find_map(|(&region, group)| {
+            group.sites.values().find_map(|site| {
+                site.search_points
+                    .iter()
+                    .filter(|p| p.floor > 0)
+                    .find_map(|point| {
+                        let route = site_route(site, site.entrance, *point)?;
+                        route
+                            .waypoints
+                            .windows(2)
+                            .find(|pair| pair[0].floor != pair[1].floor)
+                            .map(|pair| (region, pair[0], pair[1]))
+                    })
+            })
+        })
+        .expect("seed 42 has an upstairs route");
+    let (region, lower, upper) = candidate;
+    stage.sync_active_window(&world, lower.pos(), &mut monsters);
+    let (links, count) = stage.stair_links(lower);
+    assert!(
+        links
+            .into_iter()
+            .take(count)
+            .flatten()
+            .any(|(to, _)| to == upper)
+    );
+    let group = stage
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .get_mut(&region)
+        .unwrap();
+    let id = GroupMemberId {
+        group: GroupId::Scavengers(region),
+        slot: group.collector_slot,
+    };
+    let human = group.roster.get_mut(id).unwrap();
+    human.pose.position = lower.center();
+    human.pose.floor = lower.floor;
+    human.route = vec![upper];
+    human.goal = Some(upper);
+    group.target = Some((0, upper));
+    group.returning = false;
+    stage.step_scavengers(&world, lower.pos(), 1);
+    let human = stage.scavengers.as_ref().unwrap().groups[&region]
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .unwrap()
+        .1;
+    assert_eq!(
+        human.pose.floor, upper.floor,
+        "collector must traverse the live generated stair link"
+    );
+    eprintln!("seed 42 scavenger stair transition: {lower:?} -> {upper:?}");
+}
+
+#[test]
+fn scavenger_walks_from_room_to_upper_floor() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let (region, start, goal, route) = stage
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .find_map(|(&region, group)| {
+            group.sites.values().find_map(|site| {
+                let start = site.shelter_slots[0];
+                site.search_points
+                    .iter()
+                    .filter(|point| point.floor > 0)
+                    .find_map(|goal| {
+                        let route = site_route(site, start, *goal)?;
+                        (route.waypoints.len() > 3).then_some((
+                            region,
+                            start,
+                            *goal,
+                            route.waypoints,
+                        ))
+                    })
+            })
+        })
+        .expect("seed 42 has a reachable upstairs search point");
+    stage.sync_active_window(&world, start.pos(), &mut monsters);
+    let group = stage
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .get_mut(&region)
+        .unwrap();
+    let id = GroupMemberId {
+        group: GroupId::Scavengers(region),
+        slot: group.collector_slot,
+    };
+    let human = group.roster.get_mut(id).unwrap();
+    human.pose.position = start.center();
+    human.pose.floor = start.floor;
+    human.route = route.into_iter().skip(1).collect();
+    human.goal = Some(goal);
+    group.target = Some((0, goal));
+    group.returning = false;
+    for tick in 1..3001 {
+        stage.step_scavengers(&world, start.pos(), tick);
+        let human = stage.scavengers.as_ref().unwrap().groups[&region]
+            .roster
+            .iter()
+            .find(|(member, _)| *member == id)
+            .unwrap()
+            .1;
+        if human.pose.floor == goal.floor {
+            eprintln!(
+                "seed 42 human walked from {start:?} to floor {} at tick {tick}",
+                goal.floor
+            );
+            return;
+        }
+    }
+    panic!("collector did not walk from its room onto the upper floor");
+}
