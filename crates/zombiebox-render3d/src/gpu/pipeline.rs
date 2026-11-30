@@ -1,13 +1,14 @@
 //! GpuRenderer pipeline, static chunk pool drawing, instancing, and nearest-neighbor upscale pass (`T03`).
 
-use glam::{UVec2, Vec3};
+use glam::{Mat4, UVec2, Vec3};
 
 use super::buffers::{
-    ChunkMeshPool, GpuMesh, InstanceBatch, InstanceRaw, PrototypeMeshId, SkinnedActorDraw,
-    SkinnedGpuMesh, SkinnedPrototypeMeshId, instance_raw_layout, skinned_vertex_layout,
-    world_vertex_layout,
+    ChunkMeshPool, GpuMesh, InstanceBatch, InstanceRaw, PreparedInstanceBatch, PrototypeMeshId,
+    SkinnedActorDraw, SkinnedGpuMesh, SkinnedPrototypeMeshId, instance_raw_layout,
+    skinned_vertex_layout, world_vertex_layout,
 };
 use super::instance_buffer::DynamicInstanceBuffer;
+use super::offscreen::download_texture_rgba8;
 use super::sun_shadow::SunShadow;
 use super::uniforms::{SceneLightingUniforms, UpscaleUniforms, shading_flags};
 use super::{GpuContext, GpuError, OffscreenTarget};
@@ -156,67 +157,6 @@ impl UpscaleReadbackTarget {
             color_texture,
             color_view,
             staging_buffer,
-        }
-    }
-
-    fn download(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<RgbaImage, GpuError> {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("upscale_download_encoder"),
-        });
-        let unpadded = self.width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = unpadded.div_ceil(align) * align;
-
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-
-        let slice = self.staging_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = sender.send(res);
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|_| GpuError::ReadbackFailed)?;
-
-        match receiver.recv() {
-            Ok(Ok(())) => {
-                let data = slice.get_mapped_range().map_err(|_| GpuError::BufferMap)?;
-                let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
-                if padded == unpadded {
-                    pixels.extend_from_slice(&data);
-                } else {
-                    for r in 0..self.height {
-                        let start = (r * padded) as usize;
-                        let end = start + (self.width * 4) as usize;
-                        pixels.extend_from_slice(&data[start..end]);
-                    }
-                }
-                drop(data);
-                self.staging_buffer.unmap();
-                Ok(RgbaImage::new(self.width, self.height, pixels))
-            }
-            _ => Err(GpuError::ReadbackNotReady),
         }
     }
 }
@@ -740,15 +680,27 @@ impl GpuRenderer {
             0,
             bytemuck::cast_slice(&instances),
         );
+        let Some(mut upload) = ctx.queue.write_buffer_with(
+            self.skinned_palette_buffer.as_ref().unwrap(),
+            0,
+            wgpu::BufferSize::new(palette_required as u64).unwrap(),
+        ) else {
+            return;
+        };
+        let identities = [Mat4::IDENTITY; SKIN_PALETTE_JOINTS];
         for (index, draw) in draws.iter().enumerate() {
-            let mut palette = [glam::Mat4::IDENTITY; SKIN_PALETTE_JOINTS];
+            let start = index * palette_stride;
             let count = draw.palette.len().min(SKIN_PALETTE_JOINTS);
-            palette[..count].copy_from_slice(&draw.palette[..count]);
-            ctx.queue.write_buffer(
-                self.skinned_palette_buffer.as_ref().unwrap(),
-                (index * palette_stride) as u64,
-                bytemuck::cast_slice(&palette),
-            );
+            let matrices = bytemuck::cast_slice(&draw.palette[..count]);
+            upload
+                .slice(start..start + matrices.len())
+                .copy_from_slice(matrices);
+            upload
+                .slice(start + matrices.len()..start + SKIN_PALETTE_BYTES as usize)
+                .copy_from_slice(bytemuck::cast_slice(&identities[count..]));
+            upload
+                .slice(start + SKIN_PALETTE_BYTES as usize..start + palette_stride)
+                .fill(0);
         }
     }
 
@@ -866,6 +818,77 @@ impl GpuRenderer {
         (internal_size, output_size)
     }
 
+    fn prepare_instance_batches(
+        &mut self,
+        ctx: &GpuContext,
+        camera: &CameraFrame,
+        batches: &[InstanceBatch<'_>],
+    ) -> Vec<PreparedInstanceBatch> {
+        self.dynamic_instance_buffer.prepare_filtered_batches(
+            &ctx.device,
+            &ctx.queue,
+            batches,
+            "instance_buffer",
+            |id, instance| {
+                let Some(proto) = self.prototypes.get(id.0 as usize) else {
+                    return false;
+                };
+                let model = Mat4::from_cols_array_2d(&[
+                    instance.model_col0,
+                    instance.model_col1,
+                    instance.model_col2,
+                    instance.model_col3,
+                ]);
+                // First-person held meshes use a reserved depth slice in the
+                // vertex shader, so their ordinary world bounds cannot cull them.
+                let held = (instance.instance_meta[0] >> 16)
+                    & u32::from(crate::mesh::MaterialFlags::FIRST_PERSON_HELD.0)
+                    != 0;
+                held || camera
+                    .frustum
+                    .intersects_aabb(crate::lod::transformed_actor_bounds(model, proto.mesh.aabb))
+            },
+        )
+    }
+
+    fn draw_chunks(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &CameraFrame,
+    ) -> (u32, u32, u64) {
+        let mut drawn = 0;
+        let mut culled = 0;
+        let mut triangles = 0;
+        for coord in self.chunk_pool.sorted_coords() {
+            let Some(slot) = self.chunk_pool.get(coord) else {
+                continue;
+            };
+            if self.config.frustum_cull_chunks && !camera.frustum.intersects_aabb(slot.aabb) {
+                culled += 1;
+                continue;
+            }
+            let Some(mesh) = &slot.gpu_mesh else {
+                continue;
+            };
+            let ranges =
+                slot.visible_ranges(self.config.frustum_cull_chunks.then_some(&camera.frustum));
+            let mut bound = false;
+            for range in ranges {
+                if !bound {
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, slot.instance_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    bound = true;
+                }
+                triangles += u64::from((range.end - range.start) / 3);
+                pass.draw_indexed(range, 0, 0..1);
+            }
+            drawn += u32::from(bound);
+            culled += u32::from(!bound);
+        }
+        (drawn, culled, triangles)
+    }
+
     pub fn render_offscreen_rgba8(
         &mut self,
         ctx: &GpuContext,
@@ -941,7 +964,6 @@ impl GpuRenderer {
         );
 
         self.prepare_skinned_buffers(ctx, skinned_draws);
-        let target = self.internal_target.as_ref().unwrap();
         let clear_color = self.config.clear_color_rgba;
         let mut encoder = ctx
             .device
@@ -954,18 +976,14 @@ impl GpuRenderer {
         // Pack every instanced batch into one upload up front. Each draw call
         // below gets its own stable range, because command encoding does not
         // snapshot the buffer contents.
-        let prepared_batches = self.dynamic_instance_buffer.prepare_batches(
-            &ctx.device,
-            &ctx.queue,
-            instances,
-            "instance_buffer",
-        );
+        let prepared_batches = self.prepare_instance_batches(ctx, camera, instances);
+        let target = self.internal_target.as_ref().unwrap();
 
-        let mut chunks_drawn = 0_u32;
-        let mut chunks_culled = 0_u32;
+        let chunks_drawn;
+        let chunks_culled;
         let mut prototype_batches_drawn = 0_u32;
         let mut instances_drawn = 0_u32;
-        let mut triangles_submitted = 0_u64;
+        let mut triangles_submitted;
         let chunks_resident = self.chunk_pool.len() as u32;
 
         {
@@ -1006,29 +1024,8 @@ impl GpuRenderer {
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
-            // Draw chunks
-            let sorted_coords = self.chunk_pool.sorted_coords();
-
-            for coord in sorted_coords {
-                if let Some(slot) = self.chunk_pool.get(coord) {
-                    if self.config.frustum_cull_chunks && !camera.frustum.intersects_aabb(slot.aabb)
-                    {
-                        chunks_culled += 1;
-                        continue;
-                    }
-                    if let Some(mesh) = &slot.gpu_mesh {
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_vertex_buffer(1, slot.instance_buffer.slice(..));
-                        pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                        chunks_drawn += 1;
-                        triangles_submitted += (mesh.index_count / 3) as u64;
-                    }
-                }
-            }
+            (chunks_drawn, chunks_culled, triangles_submitted) =
+                self.draw_chunks(&mut pass, camera);
 
             // Draw transient mesh if present
             if let Some(tm) = transient_mesh {
@@ -1139,11 +1136,23 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
             drop(pass);
 
-            ctx.queue.submit(Some(encoder.finish()));
-            upscale_target.download(&ctx.device, &ctx.queue)
+            download_texture_rgba8(
+                &ctx.device,
+                &ctx.queue,
+                encoder,
+                &upscale_target.color_texture,
+                &upscale_target.staging_buffer,
+                [upscale_target.width, upscale_target.height],
+            )
         } else {
-            ctx.queue.submit(Some(encoder.finish()));
-            target.download_rgba8(&ctx.device, &ctx.queue)
+            download_texture_rgba8(
+                &ctx.device,
+                &ctx.queue,
+                encoder,
+                &target.color_texture,
+                &target.staging_buffer,
+                [target.width, target.height],
+            )
         }
     }
 
@@ -1225,7 +1234,6 @@ impl GpuRenderer {
         );
 
         self.prepare_skinned_buffers(ctx, skinned_draws);
-        let target = self.internal_target.as_ref().unwrap();
         let clear_color = self.config.clear_color_rgba;
         let mut encoder = ctx
             .device
@@ -1237,18 +1245,14 @@ impl GpuRenderer {
 
         // Same single-upload scheme as the offscreen path: every batch draws from
         // its own range of the shared instance buffer.
-        let prepared_batches = self.dynamic_instance_buffer.prepare_batches(
-            &ctx.device,
-            &ctx.queue,
-            instances,
-            "instance_buffer",
-        );
+        let prepared_batches = self.prepare_instance_batches(ctx, camera, instances);
+        let target = self.internal_target.as_ref().unwrap();
 
-        let mut chunks_drawn = 0_u32;
-        let mut chunks_culled = 0_u32;
+        let chunks_drawn;
+        let chunks_culled;
         let mut prototype_batches_drawn = 0_u32;
         let mut instances_drawn = 0_u32;
-        let mut triangles_submitted = 0_u64;
+        let mut triangles_submitted;
         let chunks_resident = self.chunk_pool.len() as u32;
 
         {
@@ -1289,28 +1293,8 @@ impl GpuRenderer {
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
-            let sorted_coords = self.chunk_pool.sorted_coords();
-
-            for coord in sorted_coords {
-                if let Some(slot) = self.chunk_pool.get(coord) {
-                    if self.config.frustum_cull_chunks && !camera.frustum.intersects_aabb(slot.aabb)
-                    {
-                        chunks_culled += 1;
-                        continue;
-                    }
-                    if let Some(mesh) = &slot.gpu_mesh {
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_vertex_buffer(1, slot.instance_buffer.slice(..));
-                        pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                        chunks_drawn += 1;
-                        triangles_submitted += (mesh.index_count / 3) as u64;
-                    }
-                }
-            }
+            (chunks_drawn, chunks_culled, triangles_submitted) =
+                self.draw_chunks(&mut pass, camera);
 
             if let Some(tm) = transient_mesh {
                 if !tm.is_empty() {
@@ -1499,6 +1483,23 @@ mod tests {
         };
         assert!(at(&direct, 2.0).saturating_sub(at(&shaded, 2.0)) > 45);
         assert_eq!(at(&direct, -2.0), at(&shaded, -2.0));
+
+        // Replacing a caster while the camera and sun stand still must refresh
+        // the cached depth map on the very next frame.
+        let mut ground_only = mesh.build();
+        ground_only.vertices.truncate(4);
+        ground_only.indices.truncate(6);
+        renderer.upload_chunk(
+            &ctx,
+            ChunkCoord::new(2, 3),
+            2,
+            ground_only.compute_aabb().unwrap(),
+            &ground_only,
+        );
+        let after = renderer
+            .render_offscreen_rgba8(&ctx, &camera, &lighting, &[], None)
+            .unwrap();
+        assert_eq!(at(&direct, 2.0), at(&after, 2.0));
     }
 
     #[test]

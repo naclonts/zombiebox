@@ -205,7 +205,8 @@ impl SceneLightingUniforms {
         result.counts_and_flags[2] = u32::from(scene.active_floor);
         let mut candidates = Vec::with_capacity(scene.lights.len() + scene.dynamic_flashes.len());
         for light in &scene.lights {
-            if !light.view.active {
+            let outdoor_lamp = matches!(light.view.kind, LightKind::Streetlight | LightKind::Porch);
+            if !light.view.active || (outdoor_lamp && lamp_scale == 0.0) {
                 continue;
             }
             let color = match light.view.kind {
@@ -218,11 +219,7 @@ impl SceneLightingUniforms {
                 light.view.radius,
                 color,
                 f32::from(light.view.intensity) / 72.0
-                    * if matches!(light.view.kind, LightKind::Streetlight | LightKind::Porch) {
-                        lamp_scale
-                    } else {
-                        1.0
-                    },
+                    * if outdoor_lamp { lamp_scale } else { 1.0 },
             );
             if light.view.kind != LightKind::Streetlight {
                 point.color_and_floor[3] = f32::from(light.view.floor);

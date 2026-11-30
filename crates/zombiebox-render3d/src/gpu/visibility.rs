@@ -11,6 +11,9 @@ pub(super) struct VisibilityTexture {
     pub view: wgpu::TextureView,
     cutaways: Vec<u8>,
     cells: Vec<u8>,
+    cutaway_scratch: Vec<u8>,
+    cell_scratch: Vec<u8>,
+    grid_size: (u32, u32),
 }
 
 impl VisibilityTexture {
@@ -33,34 +36,44 @@ impl VisibilityTexture {
         Self {
             texture,
             view,
-            cutaways: vec![255; (PAGE_SIDE * CUTAWAY_ROWS) as usize],
+            cutaways: Vec::new(),
             cells: Vec::new(),
+            cutaway_scratch: vec![255; (PAGE_SIDE * CUTAWAY_ROWS) as usize],
+            cell_scratch: Vec::new(),
+            grid_size: (0, 0),
         }
     }
 
     pub fn update(&mut self, queue: &wgpu::Queue, scene: &DynamicSceneState) {
-        self.cutaways.fill(255);
+        self.cutaway_scratch
+            .resize((PAGE_SIDE * CUTAWAY_ROWS) as usize, 255);
+        self.cutaway_scratch.fill(255);
         for building in &scene.building_cutaways {
-            self.cutaways[usize::from(building.building_id)] = building.dither_opacity_u8;
+            self.cutaway_scratch[usize::from(building.building_id)] = building.dither_opacity_u8;
         }
-        self.write(queue, 0, PAGE_SIDE, CUTAWAY_ROWS, &self.cutaways);
+        if self.cutaways != self.cutaway_scratch {
+            std::mem::swap(&mut self.cutaways, &mut self.cutaway_scratch);
+            self.write(queue, 0, PAGE_SIDE, CUTAWAY_ROWS, &self.cutaways);
+        }
 
         let grid = &scene.local_visibility;
         debug_assert!(grid.side <= PAGE_SIDE as usize);
-        self.cells.clear();
-        self.cells
+        self.cell_scratch.clear();
+        self.cell_scratch
             .extend(grid.cells.iter().map(|cell| match cell.visibility {
                 TileVisibility::Hidden => 0,
                 TileVisibility::Explored => 1,
                 TileVisibility::Visible => 2,
             }));
-        self.write(
-            queue,
-            CUTAWAY_ROWS,
-            grid.side as u32,
-            grid.side as u32 * u32::from(grid.floor_count),
-            &self.cells,
-        );
+        let width = grid.side as u32;
+        let size = (width, width * u32::from(grid.floor_count));
+        if self.grid_size != size || self.cells != self.cell_scratch {
+            self.grid_size = size;
+            std::mem::swap(&mut self.cells, &mut self.cell_scratch);
+            if size.0 != 0 && size.1 != 0 {
+                self.write(queue, CUTAWAY_ROWS, size.0, size.1, &self.cells);
+            }
+        }
     }
 
     fn write(&self, queue: &wgpu::Queue, row: u32, width: u32, height: u32, data: &[u8]) {

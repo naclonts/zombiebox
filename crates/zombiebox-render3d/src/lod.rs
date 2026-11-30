@@ -39,23 +39,15 @@ pub fn projected_actor_height_px(
     Some((top.px.y - bottom.px.y).abs())
 }
 
-/// Conservative world-space AABB obtained by transforming all eight corners of a local actor
-/// bound. Use this for frustum rejection before interpreting an unprojectable height as a near
-/// plane crossing.
+/// Conservative world-space AABB of an affine-transformed local bound.
 #[must_use]
 pub fn transformed_actor_bounds(root: Mat4, bounds: RenderAabb) -> RenderAabb {
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for x in [bounds.min.x, bounds.max.x] {
-        for y in [bounds.min.y, bounds.max.y] {
-            for z in [bounds.min.z, bounds.max.z] {
-                let point = root.transform_point3(Vec3::new(x, y, z));
-                min = min.min(point);
-                max = max.max(point);
-            }
-        }
-    }
-    RenderAabb::new(min, max)
+    let center = root.transform_point3(bounds.center());
+    let half = bounds.half_extents();
+    let extent = root.x_axis.truncate().abs() * half.x
+        + root.y_axis.truncate().abs() * half.y
+        + root.z_axis.truncate().abs() * half.z;
+    RenderAabb::new(center - extent, center + extent)
 }
 
 #[cfg(test)]

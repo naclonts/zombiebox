@@ -990,6 +990,7 @@
     if (!state.runId || state.inFlight) return;
     state.inFlight = true;
     const requestedCameraMode = state.cameraMode;
+    const startedAt = performance.now();
 
     const { w, h } = computeRenderSize();
     const tNs = getMonotonicNs();
@@ -1133,6 +1134,10 @@
       state.inFlight = false;
       if (requestedCameraMode !== state.cameraMode && state.runId && !state.playing) {
         requestFrame(false);
+      } else if (advance && state.playing && !document.hidden && performance.now() - startedAt >= 1000 / 60) {
+        // A slow host response has already missed a 60 Hz refresh. Start
+        // the next request now so it doesn't also wait for a display tick.
+        requestFrame(true);
       }
     }
   }

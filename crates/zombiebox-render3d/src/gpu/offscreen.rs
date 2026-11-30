@@ -82,67 +82,86 @@ impl OffscreenTarget {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<RgbaImage, GpuError> {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("offscreen_download_encoder"),
         });
 
-        let unpadded_bytes_per_row = self.width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        download_texture_rgba8(
+            device,
+            queue,
+            encoder,
+            &self.color_texture,
+            &self.staging_buffer,
+            [self.width, self.height],
+        )
+    }
+}
 
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+/// Append the readback copy to the render encoder so the GPU receives both in one submission.
+pub(super) fn download_texture_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    staging_buffer: &wgpu::Buffer,
+    [width, height]: [u32; 2],
+) -> Result<RgbaImage, GpuError> {
+    let unpadded_bytes_per_row = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
             },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        },
+        wgpu::Extent3d {
+            width: width,
+            height: height,
+            depth_or_array_layers: 1,
+        },
+    );
 
-        queue.submit(Some(encoder.finish()));
+    queue.submit(Some(encoder.finish()));
 
-        let buffer_slice = self.staging_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|_| GpuError::ReadbackFailed)?;
+    let buffer_slice = staging_buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|_| GpuError::ReadbackFailed)?;
 
-        match receiver.recv() {
-            Ok(Ok(())) => {
-                let data = buffer_slice
-                    .get_mapped_range()
-                    .map_err(|_| GpuError::BufferMap)?;
-                let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
-                if padded_bytes_per_row == unpadded_bytes_per_row {
-                    pixels.extend_from_slice(&data);
-                } else {
-                    for row in 0..self.height {
-                        let start = (row * padded_bytes_per_row) as usize;
-                        let end = start + (self.width * 4) as usize;
-                        pixels.extend_from_slice(&data[start..end]);
-                    }
+    match receiver.recv() {
+        Ok(Ok(())) => {
+            let data = buffer_slice
+                .get_mapped_range()
+                .map_err(|_| GpuError::BufferMap)?;
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            if padded_bytes_per_row == unpadded_bytes_per_row {
+                pixels.extend_from_slice(&data);
+            } else {
+                for row in 0..height {
+                    let start = (row * padded_bytes_per_row) as usize;
+                    let end = start + (width * 4) as usize;
+                    pixels.extend_from_slice(&data[start..end]);
                 }
-                drop(data);
-                self.staging_buffer.unmap();
-                Ok(RgbaImage::new(self.width, self.height, pixels))
             }
-            _ => Err(GpuError::ReadbackNotReady),
+            drop(data);
+            staging_buffer.unmap();
+            Ok(RgbaImage::new(width, height, pixels))
         }
+        _ => Err(GpuError::ReadbackNotReady),
     }
 }

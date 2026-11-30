@@ -1,6 +1,6 @@
 //! Growable GPU instance buffer shared by every instanced draw in a frame (`T03`).
 
-use crate::gpu::buffers::{InstanceBatch, InstanceRaw, PreparedInstanceBatch};
+use crate::gpu::buffers::{InstanceBatch, InstanceRaw, PreparedInstanceBatch, PrototypeMeshId};
 
 #[derive(Debug, Default)]
 pub struct DynamicInstanceBuffer {
@@ -47,19 +47,35 @@ impl DynamicInstanceBuffer {
         batches: &[InstanceBatch<'_>],
         label: &str,
     ) -> Vec<PreparedInstanceBatch> {
+        self.prepare_filtered_batches(device, queue, batches, label, |_, _| true)
+    }
+
+    pub(super) fn prepare_filtered_batches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batches: &[InstanceBatch<'_>],
+        label: &str,
+        visible: impl Fn(PrototypeMeshId, &InstanceRaw) -> bool,
+    ) -> Vec<PreparedInstanceBatch> {
         self.scratch.clear();
         let mut prepared = Vec::with_capacity(batches.len());
         for batch in batches {
-            if batch.instances.is_empty() {
-                continue;
-            }
             let start = self.scratch.len() as u32;
-            self.scratch.extend_from_slice(batch.instances);
+            self.scratch.extend(
+                batch
+                    .instances
+                    .iter()
+                    .filter(|instance| visible(batch.mesh, instance))
+                    .copied(),
+            );
             let end = self.scratch.len() as u32;
-            prepared.push(PreparedInstanceBatch {
-                mesh: batch.mesh,
-                instance_range: start..end,
-            });
+            if start != end {
+                prepared.push(PreparedInstanceBatch {
+                    mesh: batch.mesh,
+                    instance_range: start..end,
+                });
+            }
         }
         if self.scratch.is_empty() {
             return prepared;

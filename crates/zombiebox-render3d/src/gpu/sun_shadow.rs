@@ -18,6 +18,15 @@ pub(super) struct SunShadow {
     uniforms: wgpu::Buffer,
     caster_bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    cached: Option<CachedShadow>,
+}
+
+struct CachedShadow {
+    player: Vec3,
+    light: Vec3,
+    render_origin: Vec3,
+    chunk_generation: u64,
+    view_proj: Mat4,
 }
 
 impl SunShadow {
@@ -144,6 +153,7 @@ impl SunShadow {
             uniforms,
             caster_bind_group,
             pipeline,
+            cached: None,
         }
     }
 
@@ -165,7 +175,7 @@ impl SunShadow {
     }
 
     pub(super) fn draw(
-        &self,
+        &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         camera: &CameraFrame,
@@ -178,13 +188,36 @@ impl SunShadow {
         let [x, y, z, _] = lighting.sun_dir_and_intensity;
         let light = Vec3::new(x, y, z);
         let [x, y, z, _] = lighting.player_position;
+        let player = Vec3::new(x, y, z);
+        let render_origin = camera.render_origin();
+        let chunk_generation = chunks.generation();
+        // Static casters only need a refresh when the geometry changes, the
+        // player moves half a metre, or the sun moves about a tenth of a degree.
+        // When the camera's floating origin moves, rebase the receiver matrix
+        // against the existing texture.
+        if let Some(cached) = &mut self.cached
+            && cached.chunk_generation == chunk_generation
+            && cached.player.distance_squared(player) < 0.5_f32.powi(2)
+            && cached.light.distance_squared(light) < 0.00175_f32.powi(2)
+        {
+            if cached.render_origin != render_origin {
+                let relative_view_proj = cached.view_proj * Mat4::from_translation(render_origin);
+                ctx.queue.write_buffer(
+                    &self.uniforms,
+                    0,
+                    bytemuck::bytes_of(&relative_view_proj.to_cols_array()),
+                );
+                cached.render_origin = render_origin;
+            }
+            return;
+        }
         let up = if light.dot(Vec3::Y).abs() > 0.98 {
             Vec3::Z
         } else {
             Vec3::Y
         };
         let light_view = Mat4::look_to_rh(Vec3::ZERO, -light, up);
-        let center = light_view.transform_point3(Vec3::new(x, y, z));
+        let center = light_view.transform_point3(player);
         let texel_size = 2.0 * HALF_WIDTH / MAP_SIZE as f32;
         let center_x = (center.x / texel_size).round() * texel_size;
         let center_y = (center.y / texel_size).round() * texel_size;
@@ -196,7 +229,7 @@ impl SunShadow {
             -center.z - DEPTH_RANGE / 2.0,
             -center.z + DEPTH_RANGE / 2.0,
         ) * light_view;
-        let relative_view_proj = sun_view_proj * Mat4::from_translation(camera.render_origin());
+        let relative_view_proj = sun_view_proj * Mat4::from_translation(render_origin);
         let matrices = [
             relative_view_proj.to_cols_array(),
             sun_view_proj.to_cols_array(),
@@ -204,6 +237,13 @@ impl SunShadow {
         ctx.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&matrices));
 
+        self.cached = Some(CachedShadow {
+            player,
+            light,
+            render_origin,
+            chunk_generation,
+            view_proj: sun_view_proj,
+        });
         let frustum = Frustum::from_view_proj(sun_view_proj);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sun_shadow_pass"),
@@ -232,10 +272,16 @@ impl SunShadow {
             let Some(mesh) = &slot.gpu_mesh else {
                 continue;
             };
+            let mut ranges = slot.visible_ranges(Some(&frustum)).peekable();
+            if ranges.peek().is_none() {
+                continue;
+            }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, slot.instance_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            for range in ranges {
+                pass.draw_indexed(range, 0, 0..1);
+            }
         }
     }
 }

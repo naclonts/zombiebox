@@ -325,12 +325,78 @@ pub struct ChunkGpuSlot {
     pub revision: u64,
     pub aabb: RenderAabb,
     pub gpu_mesh: Option<GpuMesh>,
+    pub(super) sections: Vec<ChunkMeshSection>,
     pub instance_buffer: wgpu::Buffer,
+}
+
+impl ChunkGpuSlot {
+    pub(super) fn visible_ranges<'a>(
+        &'a self,
+        frustum: Option<&'a crate::camera::Frustum>,
+    ) -> impl Iterator<Item = Range<u32>> + 'a {
+        let mut sections = self.sections.iter().peekable();
+        std::iter::from_fn(move || {
+            let visible = |section: &ChunkMeshSection| {
+                frustum.is_none_or(|f| f.intersects_aabb(section.bounds))
+            };
+            let mut range = sections.find(|section| visible(section))?.indices.clone();
+            while let Some(section) = sections.next_if(|section| visible(section)) {
+                range.end = section.indices.end;
+            }
+            Some(range)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ChunkMeshSection {
+    pub bounds: RenderAabb,
+    pub indices: Range<u32>,
+}
+
+fn partition_chunk_mesh(mesh: &mut MeshBuffer, anchor: Vec3) -> Vec<ChunkMeshSection> {
+    // Smaller bounds let the view and light frusta reject off-screen geometry
+    // in a chunk that straddles a frustum plane. Keep one GPU buffer per chunk.
+    const SECTIONS_PER_AXIS: usize = 4;
+    const SECTION_SIZE: f32 = zombiebox_core::CHUNK_SIZE as f32 / SECTIONS_PER_AXIS as f32;
+    let mut bins: [_; SECTIONS_PER_AXIS * SECTIONS_PER_AXIS] = std::array::from_fn(|_| {
+        (
+            Vec::new(),
+            Vec3::splat(f32::INFINITY),
+            Vec3::splat(f32::NEG_INFINITY),
+        )
+    });
+    let section_at = |v: f32| (((v + 0.5) / SECTION_SIZE) as usize).min(SECTIONS_PER_AXIS - 1);
+    for triangle in mesh.indices.chunks_exact(3) {
+        let [a, b, c] =
+            std::array::from_fn(|i| Vec3::from(mesh.vertices[triangle[i] as usize].position));
+        let center = (a + b + c) / 3.0;
+        let (indices, min, max) =
+            &mut bins[section_at(center.z) * SECTIONS_PER_AXIS + section_at(center.x)];
+        indices.extend_from_slice(triangle);
+        *min = min.min(a.min(b).min(c));
+        *max = max.max(a.max(b).max(c));
+    }
+    mesh.indices.clear();
+    let mut sections = Vec::new();
+    for (indices, min, max) in bins {
+        if indices.is_empty() {
+            continue;
+        }
+        let start = mesh.indices.len() as u32;
+        mesh.indices.extend(indices);
+        sections.push(ChunkMeshSection {
+            bounds: RenderAabb::new(min + anchor, max + anchor),
+            indices: start..mesh.indices.len() as u32,
+        });
+    }
+    sections
 }
 
 #[derive(Debug, Default)]
 pub struct ChunkMeshPool {
     slots: HashMap<ChunkCoord, ChunkGpuSlot>,
+    generation: u64,
 }
 
 impl ChunkMeshPool {
@@ -379,17 +445,15 @@ impl ChunkMeshPool {
             vertex.position[0] -= anchor.x as f32;
             vertex.position[2] -= anchor.y as f32;
         }
+        let anchor = Vec3::new(anchor.x as f32, 0.0, anchor.y as f32);
+        let sections = partition_chunk_mesh(&mut local_mesh, anchor);
         let gpu_mesh = GpuMesh::upload(
             device,
             &format!("chunk_{}_{}", coord.cx, coord.cy),
             &local_mesh,
         );
         use wgpu::util::DeviceExt;
-        let instance = InstanceRaw::from_transform(Mat4::from_translation(Vec3::new(
-            anchor.x as f32,
-            0.0,
-            anchor.y as f32,
-        )));
+        let instance = InstanceRaw::from_transform(Mat4::from_translation(anchor));
         let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("chunk_anchor_instance"),
             contents: bytemuck::bytes_of(&instance),
@@ -402,21 +466,36 @@ impl ChunkMeshPool {
                 revision,
                 aabb,
                 gpu_mesh,
+                sections,
                 instance_buffer,
             },
         );
+        self.generation = self.generation.wrapping_add(1);
         true
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn remove_chunk(&mut self, coord: ChunkCoord) -> bool {
-        self.slots.remove(&coord).is_some()
+        let removed = self.slots.remove(&coord).is_some();
+        self.generation = self.generation.wrapping_add(u64::from(removed));
+        removed
     }
 
     pub fn retain_chunks(&mut self, mut keep: impl FnMut(ChunkCoord, &ChunkGpuSlot) -> bool) {
+        let count = self.slots.len();
         self.slots.retain(|&coord, slot| keep(coord, slot));
+        self.generation = self
+            .generation
+            .wrapping_add(u64::from(self.slots.len() != count));
     }
 
     pub fn clear(&mut self) {
+        self.generation = self
+            .generation
+            .wrapping_add(u64::from(!self.slots.is_empty()));
         self.slots.clear();
     }
 

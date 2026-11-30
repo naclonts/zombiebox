@@ -269,11 +269,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let pl_pos = pl.pos_and_radius.xyz;
             let pl_radius = pl.pos_and_radius.w;
             let light_vec = pl_pos - in.world_pos;
-            let dist = length(light_vec);
+            let dist_sq = dot(light_vec, light_vec);
             let light_floor = pl.color_and_floor.w;
-            if dist < pl_radius && (shading_floor == 255u || light_floor < 0.0 || f32(shading_floor) == light_floor) {
+            if dist_sq < pl_radius * pl_radius && (shading_floor == 255u || light_floor < 0.0 || f32(shading_floor) == light_floor) {
+                let dist = sqrt(dist_sq);
                 let L = light_vec / max(dist, 1e-4);
-                let att = pow(clamp(1.0 - dist / pl_radius, 0.0, 1.0), 2.0) * max(dot(N, L), 0.25);
+                let falloff = clamp(1.0 - dist / pl_radius, 0.0, 1.0);
+                let att = falloff * falloff * max(dot(N, L), 0.25);
                 point_sum = point_sum + pl.color_and_floor.rgb * att;
             }
         }
