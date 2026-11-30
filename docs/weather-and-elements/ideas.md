@@ -1,15 +1,8 @@
 # Weather and Elements product ideas
 
-Support a dynamic weather system, including:
+The county weather milestone starts on June 1 at 10:00, advances 24 hours every ten minutes of active play, and uses seven days per month. Seeded seasonal weather follows Seattle-inspired frequencies for sunny and partly cloudy skies, light and heavy rain, fog, and occasional cold-season snow. The weather view supplies ambient temperature and wind, with wind biasing outdoor fire spread. Rain streaks travel continuously and fade near the ground in the county and authored encounters. [Calendar and weather plan](calendar-and-weather-plan.md)
 
-- Day night cycle
-  - complete 24 hours every 10 minutes of game time or so
-- Temperature and humidity
-- Rain, sunshine, cloudy, snow, mist/fog
-  - use PNW ratios
-- Seasons
-  - time tracking; 365 days/year; adjust weather accordingly (snow in colder months)
-- Weather appropriate to elevation - high mountains = lower temp, more snow
+Humidity, colder and snowier high elevations, snow accumulation, and snowmelt remain later ideas.
 
 In addition, support elemental interactions. Think Tears of the Kingdom and other games with dynamic elements:
 

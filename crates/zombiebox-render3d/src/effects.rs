@@ -224,20 +224,40 @@ impl Effects {
         }
         for &(tile, pos) in &frame.dynamic.rain {
             if tile_visible(frame, pos, tile.floor) {
-                let phase = ((frame.dynamic.sim_tick as f32 * 0.17
+                let env = frame.dynamic.environment;
+                if env.weather == zombiebox_core::WeatherKind::LightRain
+                    && frame.dynamic.clear_day
+                    && (tile.x + tile.y).rem_euclid(4) != 0
+                {
+                    continue;
+                }
+                let snow =
+                    frame.dynamic.clear_day && env.weather == zombiebox_core::WeatherKind::Snow;
+                let phase = ((frame.dynamic.sim_tick as f32 * if snow { 0.025 } else { 0.17 }
                     + tile.x as f32 * 0.31
                     + tile.y as f32 * 0.53)
                     .sin()
                     * 437.0)
                     .fract()
                     .abs();
-                let top = pos + SimVec3::new(0.14, 0.08, 0.35 + phase * 1.5);
+                let top = pos + SimVec3::new(0.14, 0.08, 0.2 + phase * 6.0);
+                let wind = env.wind.direction;
+                let drift =
+                    f32::from(env.wind.speed_kmh) / 1000.0 * if snow { 0.008 } else { 0.003 };
                 streak(
                     &mut mesh,
                     top,
-                    top + SimVec3::new(-0.08, 0.0, -0.32),
-                    0.018,
-                    [0.58, 0.79, 0.92, 1.0],
+                    top + SimVec3::new(
+                        wind[0] as f32 * drift,
+                        wind[1] as f32 * drift,
+                        if snow { -0.07 } else { -0.24 },
+                    ),
+                    if snow { 0.025 } else { 0.012 },
+                    if snow {
+                        [0.88, 0.90, 0.91, 0.9]
+                    } else {
+                        [0.64, 0.67, 0.69, 0.8]
+                    },
                     tile.floor,
                 );
             }

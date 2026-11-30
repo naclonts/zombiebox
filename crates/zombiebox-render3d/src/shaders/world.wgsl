@@ -257,7 +257,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let wrap = lighting.sun_color.w;
         let ndotl = clamp((dot(N, lighting.sun_dir_and_intensity.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
         var sunlit = 1.0;
-        if (lighting.counts_and_flags.y & 16u) != 0u && ndotl > 0.0 {
+        if (lighting.counts_and_flags.y & 32u) != 0u && ndotl > 0.0 {
             sunlit = sun_visibility(in.world_pos, N);
         }
         let direct = lighting.sun_color.rgb * (lighting.sun_dir_and_intensity.w * ndotl * sunlit);

@@ -384,7 +384,7 @@ impl SceneManager {
             })
             .collect();
 
-        let rain = if game.rain_active() {
+        let rain = if game.precipitation_kind().is_some() {
             let center = game.player_tile();
             let key = (game.mode(), game.seed(), center, game.prop_revision());
             if !sync.dirty_chunks.is_empty() {
@@ -428,7 +428,8 @@ impl SceneManager {
             seed: game.seed(),
             outcome: game.outcome(),
             dusk_level: game.dusk_level(),
-            clear_day: game.is_county(),
+            clear_day: game.is_county() && !game.is_rain_trial(),
+            environment: game.environment(),
             district: game
                 .world()
                 .district_at(focus_pos)

@@ -16,6 +16,7 @@ pub mod shading_flags {
     pub const KEEP_INTERIORS: u32 = 1 << 3;
     /// Enables the procedural clear daytime sky and sun disc.
     pub const CLEAR_DAY_SKY: u32 = 1 << 4;
+    pub const SUN_SHADOW: u32 = 1 << 5;
 }
 
 /// 32-byte point light (streetlamp, porch lamp, survivor halo, muzzle/explosion flash).
@@ -112,20 +113,75 @@ impl SceneLightingUniforms {
         use zombiebox_core::LightKind;
 
         let mut result = Self::dusk_default();
+        let mut lamp_scale = 1.0;
         if scene.clear_day {
-            // Toward a late-morning sun in renderer coordinates. Warm direct light
-            // balances a cooler sky fill while retaining enough bounce for readability.
-            let sun_dir = Vec3::new(-0.621, 0.391, 0.681).normalize();
+            use zombiebox_core::WeatherKind;
+            let env = scene.environment;
+            let [east, south, up] = env.sun_direction;
+            let sun = Vec3::new(east, up, south).normalize_or_zero();
+            let smooth = |x: f32| {
+                let x = x.clamp(0.0, 1.0);
+                x * x * (3.0 - 2.0 * x)
+            };
+            let daylight = smooth((up + 0.12) / 0.32);
+            let direct = smooth(up / 0.20);
+            let profile = |kind| match kind {
+                WeatherKind::Sunny => (0.0, 0.0),
+                WeatherKind::PartlyCloudy => (0.45, 0.001),
+                WeatherKind::LightRain => (0.75, 0.008),
+                WeatherKind::HeavyRain => (0.95, 0.024),
+                WeatherKind::Fog => (0.9, 0.055),
+                WeatherKind::Snow => (0.85, 0.018),
+            };
+            let (old_cloud, old_fog) = profile(env.atmosphere.previous);
+            let (new_cloud, new_fog) = profile(env.atmosphere.current);
+            let blend = env.atmosphere.amount;
+            let cloud = old_cloud + (new_cloud - old_cloud) * blend;
+            let fog = old_fog + (new_fog - old_fog) * blend;
+            let sky = 0.48 + daylight * 0.14;
+            result.sky_ambient = [sky * 0.88, sky * 0.96, sky * 1.10, 0.78];
+            result.ground_ambient = [
+                0.29 + daylight * 0.05,
+                0.31 + daylight * 0.06,
+                0.34 + daylight * 0.02,
+                1.0,
+            ];
+            result.sun_dir_and_intensity = [sun.x, sun.y, sun.z, direct * (0.92 - cloud * 0.55)];
+            result.sun_color = [1.0, 0.68 + 0.23 * direct, 0.48 + 0.28 * direct, 0.10];
+            let day_fog = [
+                0.57 + cloud * 0.10,
+                0.76 - cloud * 0.08,
+                0.91 - cloud * 0.18,
+            ];
+            result.fog_color_and_density = [
+                day_fog[0] * daylight + 0.10 * (1.0 - daylight),
+                day_fog[1] * daylight + 0.12 * (1.0 - daylight),
+                day_fog[2] * daylight + 0.17 * (1.0 - daylight),
+                fog,
+            ];
+            // Sky shader reads cloud and daylight from unused uniform channels.
+            result.shroud_and_dim[3] = 0.62;
+            result.counts_and_flags[3] =
+                ((cloud * 255.0) as u32) | (((daylight * 255.0) as u32) << 8);
+            result.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY;
+            if up > 0.04 && cloud < 0.9 {
+                result.counts_and_flags[1] |= shading_flags::SUN_SHADOW;
+            }
+            lamp_scale = 1.0 - daylight;
+        } else if scene.environment.lighting
+            == zombiebox_core::EnvironmentLighting::AuthoredDaylight
+        {
+            let sun = Vec3::new(-0.621, 0.391, 0.681).normalize();
             result.sky_ambient = [0.58, 0.70, 0.86, 0.78];
             result.ground_ambient = [0.34, 0.37, 0.36, 1.0];
-            result.sun_dir_and_intensity = [sun_dir.x, sun_dir.y, sun_dir.z, 0.92];
+            result.sun_dir_and_intensity = [sun.x, sun.y, sun.z, 0.92];
             result.sun_color = [1.0, 0.91, 0.76, 0.10];
             result.fog_color_and_density = [0.57, 0.76, 0.91, 0.0];
-            // Reserve a renderer flag for the clear sky background.
-            result.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY;
-        }
-        let daylight = 1.0 - scene.dusk_level.clamp(0.0, 1.0);
-        if !scene.clear_day {
+            result.counts_and_flags[3] = 255 << 8;
+            result.counts_and_flags[1] |= shading_flags::CLEAR_DAY_SKY | shading_flags::SUN_SHADOW;
+            lamp_scale = 0.0;
+        } else {
+            let daylight = 1.0 - scene.dusk_level.clamp(0.0, 1.0);
             result.sun_dir_and_intensity[3] += daylight * 0.18;
         }
         let grid = &scene.local_visibility;
@@ -149,10 +205,7 @@ impl SceneLightingUniforms {
         result.counts_and_flags[2] = u32::from(scene.active_floor);
         let mut candidates = Vec::with_capacity(scene.lights.len() + scene.dynamic_flashes.len());
         for light in &scene.lights {
-            if !light.view.active
-                || (scene.clear_day
-                    && matches!(light.view.kind, LightKind::Streetlight | LightKind::Porch))
-            {
+            if !light.view.active {
                 continue;
             }
             let color = match light.view.kind {
@@ -164,7 +217,12 @@ impl SceneLightingUniforms {
                 sim_to_render_point(light.position),
                 light.view.radius,
                 color,
-                f32::from(light.view.intensity) / 72.0,
+                f32::from(light.view.intensity) / 72.0
+                    * if matches!(light.view.kind, LightKind::Streetlight | LightKind::Porch) {
+                        lamp_scale
+                    } else {
+                        1.0
+                    },
             );
             if light.view.kind != LightKind::Streetlight {
                 point.color_and_floor[3] = f32::from(light.view.floor);

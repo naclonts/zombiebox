@@ -11,6 +11,7 @@ final class NativeGame {
 
     static native boolean robotCommand(long handle, int command);
     static native int robotStatus(long handle);
+    static native long environment(long handle);
     static native byte[] countySurvey(long seed);
     static native byte[] countySurveyPage(long seed, int originX, int originY, int width, int height);
 

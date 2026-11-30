@@ -16,6 +16,7 @@ mod thermal;
 pub mod types;
 pub mod vehicles;
 pub mod weapons;
+mod weather;
 
 pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
@@ -35,6 +36,10 @@ pub use vehicles::{
 };
 pub use weapons::{
     Inventory, Projectile, ReloadMode, WEAPON_MUZZLE_HEIGHT, WeaponSpec, weapon_spec,
+};
+pub use weather::{
+    AtmosphericBlend, CountyDate, EnvironmentLighting, EnvironmentView, WeatherKind, Wind,
+    sample_county_environment,
 };
 
 use crate::spatial::{
@@ -1349,7 +1354,7 @@ impl ActionGame {
                     self.deposit_water(tile, 96);
                 }
             }
-            if self.rain_active() {
+            if let Some((dose, cap)) = self.rain_parameters() {
                 let center = Tile3D::from_vec2(self.player.position, self.player.floor);
                 let phase = (self.tick / 6) as i32;
                 for dy in -6..=6 {
@@ -1360,8 +1365,8 @@ impl ActionGame {
                         }
                         let tile = Tile3D::new(center.x + dx, center.y + dy, center.floor);
                         let wet = self.element_sample(tile).wetness;
-                        if wet < 150 {
-                            self.deposit_rain(tile, (150 - wet).min(5));
+                        if wet < cap {
+                            self.deposit_rain(tile, (cap - wet).min(dose));
                         }
                     }
                 }

@@ -3,6 +3,8 @@ import type {CodegenTypes, HostComponent, ViewProps} from 'react-native';
 import {codegenNativeCommands, codegenNativeComponent} from 'react-native';
 
 type Hud = Readonly<{
+  environmentLow: CodegenTypes.Int32;
+  environmentHigh: CodegenTypes.Int32;
   robotHealth: CodegenTypes.Int32;
   robotMode: CodegenTypes.Int32;
   robotBehavior: CodegenTypes.Int32;

@@ -503,6 +503,14 @@ function Game() {
         ? `RAIN TRIAL · SEED ${seed}`
         : `${selectedScenario.title.toUpperCase()} · RESIDENTIAL BLOCK`;
 
+  const envLow = hud?.environmentLow ?? 0;
+  const envHigh = hud?.environmentHigh ?? 0;
+  const weatherCode = envLow & 255;
+  const minute = envHigh & 65535;
+  const temp = (envHigh << 8) >> 24;
+  const speed = envHigh >>> 24;
+  const weatherLine = weatherCode ? `${['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][(envLow >>> 8) & 255]} ${(envLow >>> 16) & 255} · ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')} · ${['', 'Sunny', 'Partly cloudy', 'Light rain', 'Heavy rain', 'Fog', 'Snow'][weatherCode]} · ${temp} °C · ${speed ? `${['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][(envLow >>> 24) & 255]} ${speed} km/h` : 'Calm'}` : '';
+
   return (
     <View style={styles.screen}>
       <GameSurface
@@ -703,6 +711,7 @@ function Game() {
             </View>
           </View>
 
+          {!!weatherLine && <View pointerEvents="none" style={{position: 'absolute', top: insets.top + (compact ? 40 : 48), alignSelf: 'center', backgroundColor: 'rgba(0,0,0,0.65)', paddingHorizontal: 6}}><Text style={{color: '#fff', fontSize: 11}}>{weatherLine}</Text></View>}
           <View pointerEvents="box-none" style={[styles.robotPanel, {top: insets.top + (compact ? 52 : 60)}]}>
             <Pressable accessibilityRole="button" accessibilityLabel="Robot commands"
               onPress={() => setRobotOpen(open => !open)} style={styles.robotButton}>

@@ -280,3 +280,13 @@ JNIEXPORT jint JNICALL Java_game_zombiebox_mobile_NativeGame_robotStatus(
     zb_action_robot_status((ZbAction *)(intptr_t)handle, status);
     return pack_u8x4(status[0], status[1], status[2], status[3]);
 }
+
+JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_environment(
+    JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    uint8_t b[8] = {0};
+    zb_action_environment((ZbAction *)(intptr_t)handle, b);
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= (uint64_t)b[i] << (8 * i);
+    return (jlong)value;
+}

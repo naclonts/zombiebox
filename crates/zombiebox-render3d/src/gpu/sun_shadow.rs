@@ -172,13 +172,18 @@ impl SunShadow {
         lighting: &SceneLightingUniforms,
         chunks: &ChunkMeshPool,
     ) {
-        if lighting.counts_and_flags[1] & shading_flags::CLEAR_DAY_SKY == 0 {
+        if lighting.counts_and_flags[1] & shading_flags::SUN_SHADOW == 0 {
             return;
         }
         let [x, y, z, _] = lighting.sun_dir_and_intensity;
         let light = Vec3::new(x, y, z);
         let [x, y, z, _] = lighting.player_position;
-        let light_view = Mat4::look_to_rh(Vec3::ZERO, -light, Vec3::Y);
+        let up = if light.dot(Vec3::Y).abs() > 0.98 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let light_view = Mat4::look_to_rh(Vec3::ZERO, -light, up);
         let center = light_view.transform_point3(Vec3::new(x, y, z));
         let texel_size = 2.0 * HALF_WIDTH / MAP_SIZE as f32;
         let center_x = (center.x / texel_size).round() * texel_size;

@@ -13,8 +13,9 @@ use std::{
 };
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome,
-    Command, Direction, Event, FloorTransition, Game, Ground, LookInput, Material, MotorcycleInput, Position,
-    ProjectileKind, RideInput, RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
+    Command, Direction, Event, FloorTransition, Game, Ground, LookInput, Material, MotorcycleInput,
+    Position, ProjectileKind, RideInput, RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon,
+    county_survey_json,
 };
 use zombiebox_render3d::{CameraFrame, CameraMode, GpuContext, Presentation};
 
@@ -534,7 +535,12 @@ fn static_route(path: &str) -> Vec<u8> {
 fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
     let (path, query) = path.split_once('?').map_or((path, ""), |(p, q)| (p, q));
     if path == "/api/scenarios" {
-        return response_conn(200, "application/json", zombiebox_core::scenario::SCENARIO_CATALOG_JSON.as_bytes(), keep_alive);
+        return response_conn(
+            200,
+            "application/json",
+            zombiebox_core::scenario::SCENARIO_CATALOG_JSON.as_bytes(),
+            keep_alive,
+        );
     }
     if let Some(id) = path
         .strip_prefix("/api/action/readable/")
@@ -556,9 +562,9 @@ fn static_route_conn(path: &str, keep_alive: bool) -> Vec<u8> {
                 let Some((ox, oy)) = ox.zip(oy) else {
                     return response_conn(400, "text/plain", b"invalid page origin\n", keep_alive);
                 };
-                let Some(page) = zombiebox_core::county_survey_page_json(
-                    seed, ox, oy, width, height,
-                ) else {
+                let Some(page) =
+                    zombiebox_core::county_survey_page_json(seed, ox, oy, width, height)
+                else {
                     return response_conn(422, "text/plain", b"page outside world\n", keep_alive);
                 };
                 return response_conn(200, "application/json", page.as_bytes(), keep_alive);
@@ -771,7 +777,9 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
         ScenarioBackend::Birch => ActionGame::residential(seed),
         ScenarioBackend::BirchEdited => match zombiebox_core::scenario::edited_birch(seed) {
             Ok(game) => game,
-            Err(message) => return response_conn(422, "text/plain", message.as_bytes(), keep_alive),
+            Err(message) => {
+                return response_conn(422, "text/plain", message.as_bytes(), keep_alive);
+            }
         },
         ScenarioBackend::Rain => match ActionGame::rain_trial(seed) {
             Ok((game, _)) => game,
@@ -967,6 +975,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 "3" => frame_version = 3,
                 "4" => frame_version = 4,
                 "5" => frame_version = 5,
+                "6" => frame_version = 6,
                 _ => {
                     return response_conn(
                         400,
@@ -1240,7 +1249,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 5 {
+    let payload = if session.frame_version == 6 {
+        encode_zbf6_frame(&session.game, w, h, audio_events, &pixels)
+    } else if session.frame_version == 5 {
         encode_zbf5_frame(&session.game, w, h, audio_events, &pixels)
     } else if session.frame_version == 4 {
         encode_zbf4_frame(&session.game, w, h, audio_events, &pixels)
@@ -1392,6 +1403,31 @@ fn encode_zbf5_frame(
     out[0..4].copy_from_slice(b"ZBF5");
     out.reserve(2 + pixels.len());
     out.extend_from_slice(&fuel.to_le_bytes());
+    out.extend_from_slice(pixels);
+    out
+}
+
+fn encode_zbf6_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio_events: u64,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf5_frame(game, w, h, audio_events, &[]);
+    out[0..4].copy_from_slice(b"ZBF6");
+    let env = game.environment();
+    let mut bytes = [0u8; 8];
+    if let Some(date) = env.date {
+        bytes[0] = env.weather as u8;
+        bytes[1] = date.month;
+        bytes[2] = date.day;
+        bytes[3] = env.wind.from_octant;
+        bytes[4..6].copy_from_slice(&date.minute_of_day.to_le_bytes());
+        bytes[6] = ((env.temperature_tenths_c as f32 / 10.0).round() as i8) as u8;
+        bytes[7] = env.wind.speed_kmh;
+    }
+    out.extend_from_slice(&bytes);
     out.extend_from_slice(pixels);
     out
 }
@@ -1684,6 +1720,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v6_environment_extends_v5_and_hides_authored_modes() {
+        let pixels = [1, 2, 3, 4];
+        let county = ActionGame::county(42);
+        let v5 = encode_zbf5_frame(&county, 1, 1, 0, &pixels);
+        let v6 = encode_zbf6_frame(&county, 1, 1, 0, &pixels);
+        assert_eq!(&v6[..4], b"ZBF6");
+        assert_eq!(&v6[4..78], &v5[4..78]);
+        assert_eq!(&v6[79..81], &[6, 1]);
+        assert_eq!(u16::from_le_bytes([v6[82], v6[83]]), 600);
+        assert_eq!(&v6[86..], &pixels);
+        let authored = ActionGame::residential(42);
+        let v6 = encode_zbf6_frame(&authored, 1, 1, 0, &pixels);
+        assert_eq!(&v6[78..86], &[0; 8]);
+    }
+
+    #[test]
     fn v4_status_extends_v3_without_changing_legacy_frames() {
         let mut game = ActionGame::residential(42);
         assert!(game.command_robot(RobotCommand::Offensive));
@@ -1893,7 +1945,12 @@ mod tests {
             let response = route("POST", "/api/action/runs", body.as_bytes(), &mut state);
             assert!(split_http_response(&response).0.contains("201"), "{id}");
         }
-        let response = route("POST", "/api/action/runs", b"mode=unknown&seed=42", &mut state);
+        let response = route(
+            "POST",
+            "/api/action/runs",
+            b"mode=unknown&seed=42",
+            &mut state,
+        );
         assert!(split_http_response(&response).0.contains("400"));
     }
 
@@ -2196,7 +2253,11 @@ mod tests {
     fn signed_county_page_route_preserves_legacy_full_route() {
         let full = static_route("/api/county/42");
         let (_, full_body) = split_http_response(&full);
-        assert!(std::str::from_utf8(full_body).unwrap().contains("\"size\":512"));
+        assert!(
+            std::str::from_utf8(full_body)
+                .unwrap()
+                .contains("\"size\":512")
+        );
 
         let page = static_route("/api/county/42?ox=-128&oy=-128&w=64&h=64");
         let (head, body) = split_http_response(&page);
