@@ -1,10 +1,10 @@
 use std::mem;
 
 #[cfg(test)]
-use zombiebox_core::{FloorTransition, Material, ProjectileKind};
+use zombiebox_core::{ActionEvent, FloorTransition, Material, ProjectileKind};
 
 use zombiebox_core::{
-    ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionInput, ActionOutcome, ControlMode,
+    ACTION_TICKS_PER_SECOND, ActionGame, ActionInput, ActionOutcome, ControlMode, FrameAudio,
     InteractPrompt, LookInput, MotorcycleInput, RideInput, RobotCommand, Tile3D, Vec2, Weapon,
 };
 
@@ -169,6 +169,7 @@ pub struct ZbActionLocation {
 
 pub struct ZbAction {
     game: ActionGame,
+    audio: FrameAudio,
     #[cfg(target_os = "android")]
     gpu: Option<action3d::SurfaceState>,
     last_frame: Option<u64>,
@@ -184,6 +185,7 @@ impl ZbAction {
     fn with_game(game: ActionGame) -> Self {
         Self {
             game,
+            audio: FrameAudio::default(),
             #[cfg(target_os = "android")]
             gpu: None,
             last_frame: None,
@@ -216,6 +218,7 @@ impl ZbAction {
     }
 
     fn reset_clock_and_latches(&mut self) {
+        self.audio.clear();
         self.last_frame = None;
         self.partial_tick = 0;
         self.clear_latches();
@@ -276,7 +279,14 @@ impl ZbAction {
         }
 
         let fire_hold = (action_flags & ZB_INPUT_FIRE_HOLD) != 0;
-        let mut frame_audio = 0u64;
+        self.audio.clear();
+        #[cfg(target_os = "android")]
+        let screen_right = self
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.presentation.camera().audio_screen_right());
+        #[cfg(not(target_os = "android"))]
+        let screen_right = None;
 
         while self.partial_tick >= TICK_UNIT {
             self.partial_tick -= TICK_UNIT;
@@ -311,18 +321,18 @@ impl ZbAction {
                 accept_input = false;
                 self.clear_latches();
             }
+            self.audio.collect(&self.game, screen_right);
             // A readable modal is an explicit frontend pause boundary. Do not
             // consume additional fixed ticks in the same render frame.
             if self.game.hud().read_open {
                 break;
             }
-            frame_audio |= events_to_sfx_mask(self.game.events());
             #[cfg(target_os = "android")]
             if let Some(gpu) = &mut self.gpu {
                 gpu.presentation.observe_tick(&self.game);
             }
         }
-        frame_audio
+        self.audio.legacy_mask()
     }
 
     fn output_base(&self, audio_events: u64) -> ZbActionFrameOutput {
@@ -443,6 +453,7 @@ fn parse_select_weapon(value: i32) -> Result<Option<Weapon>, ()> {
     Weapon::from_slot(slot).map(Some).ok_or(())
 }
 
+#[cfg(test)]
 fn events_to_sfx_mask(events: &[ActionEvent]) -> u64 {
     zombiebox_core::events_to_sfx_mask(events)
 }
@@ -559,6 +570,26 @@ pub unsafe extern "C" fn zb_action_rifle_ammo(run: *const ZbAction) -> u16 {
     };
     let hud = run.game.hud();
     hud.rifle_reserve.saturating_add(u16::from(hud.rifle_mag))
+}
+
+/// Copies up to `capacity` spatial cues from the latest frame and returns its centered mask.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_frame_audio(
+    run: *const ZbAction,
+    cues: *mut u32,
+    capacity: usize,
+    written: *mut usize,
+) -> u64 {
+    let (Some(run), Some(written)) = (unsafe { run.as_ref() }, unsafe { written.as_mut() }) else {
+        return 0;
+    };
+    *written = 0;
+    if !cues.is_null() {
+        let count = run.audio.spatial.len().min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(run.audio.spatial.as_ptr(), cues, count) };
+        *written = count;
+    }
+    run.audio.centered
 }
 
 /// Read the eight-byte county environment display payload; authored scenes return zeroes.

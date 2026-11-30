@@ -210,7 +210,25 @@
     }
   }
 
-  function playSample(ac, name) {
+  function connectSpatial(ac, node, pan, cutoff) {
+    if (cutoff) {
+      const lowpass = ac.createBiquadFilter();
+      lowpass.type = "lowpass";
+      lowpass.frequency.value = cutoff;
+      lowpass.Q.value = 0;
+      node.connect(lowpass);
+      node = lowpass;
+    }
+    if (pan !== null) {
+      const panner = ac.createStereoPanner();
+      panner.pan.value = pan;
+      node.connect(panner);
+      node = panner;
+    }
+    node.connect(ac.destination);
+  }
+
+  function playSample(ac, name, volume = 1, pan = null, cutoff = 0) {
     const generation = audioGeneration;
     const requestedAt = performance.now();
     const start = (buffer) => {
@@ -219,8 +237,9 @@
       const source = ac.createBufferSource();
       const gain = ac.createGain();
       source.buffer = buffer;
-      gain.gain.value = 0.55;
-      source.connect(gain).connect(ac.destination);
+      gain.gain.value = 0.55 * volume;
+      source.connect(gain);
+      connectSpatial(ac, gain, pan, cutoff);
       activeSamples.add(source);
       source.onended = () => { activeSamples.delete(source); source.disconnect(); gain.disconnect(); };
       source.start();
@@ -250,7 +269,7 @@
     return audioCtx;
   }
 
-  function playTone(ac, { type = "triangle", f0, f1, dur, gain = 0.12, delay = 0 }) {
+  function playTone(ac, { type = "triangle", f0, f1, dur, gain = 0.12, delay = 0, pan = null, cutoff = 0 }) {
     const t0 = ac.currentTime + delay;
     const osc = ac.createOscillator();
     const g = ac.createGain();
@@ -258,8 +277,9 @@
     osc.frequency.setValueAtTime(Math.max(20, f0), t0);
     osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
     g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    osc.connect(g).connect(ac.destination);
+    g.gain.exponentialRampToValueAtTime(Math.min(gain * 0.1, 0.001), t0 + dur);
+    osc.connect(g);
+    connectSpatial(ac, g, pan, cutoff);
     osc.start(t0);
     osc.stop(t0 + dur + 0.01);
   }
@@ -279,6 +299,24 @@
     src.connect(filter).connect(g).connect(ac.destination);
     src.start(t0);
     src.stop(t0 + dur + 0.01);
+  }
+
+  function playSpatialSfx(cues) {
+    const ac = audioCtx;
+    if (!ac || ac.state !== "running" || state.muted || !state.playing) return;
+    for (let i = 0; i < cues.byteLength; i += 4) {
+      const id = cues.getUint8(i);
+      const volume = cues.getUint8(i + 1) / 255;
+      const pan = cues.getInt8(i + 2) / 127;
+      const cutoff = cues.getUint8(i + 3) * 10;
+      if (sampleNames[id]) {
+        playSample(ac, sampleNames[id], volume, pan, cutoff);
+      } else if (id === 24) {
+        playTone(ac, { type: "triangle", f0: 1080, f1: 180, dur: 0.13, gain: 0.22 * volume, pan, cutoff });
+      } else if (id === 23) {
+        playTone(ac, { type: "sawtooth", f0: 145, f1: 38, dur: 0.2, gain: 0.22 * volume, pan, cutoff });
+      }
+    }
   }
 
   function playSfxMask(lo, hi) {
@@ -928,14 +966,15 @@
       view.getUint8(0) !== 0x5a ||
       view.getUint8(1) !== 0x42 ||
       view.getUint8(2) !== 0x46 ||
-      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35 && view.getUint8(3) !== 0x36 && view.getUint8(3) !== 0x37)
+      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35 && view.getUint8(3) !== 0x36 && view.getUint8(3) !== 0x37 && view.getUint8(3) !== 0x38)
     ) {
       throw new Error("Invalid ZBF frame header");
     }
 
     const fw = view.getUint16(4, true);
     const fh = view.getUint16(6, true);
-    const isV7 = view.getUint8(3) === 0x37;
+    const isV8 = view.getUint8(3) === 0x38;
+    const isV7 = view.getUint8(3) === 0x37 || isV8;
     const isV6 = view.getUint8(3) === 0x36 || isV7;
     const isV5 = view.getUint8(3) === 0x35 || isV6;
     const isV4 = view.getUint8(3) === 0x34 || isV5;
@@ -943,7 +982,7 @@
     const headerSize = isV7 ? 88 : isV6 ? 86 : isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
     const needed = headerSize + fw * fh * 4;
     if (buf.byteLength < needed) {
-      throw new Error("Truncated ZBF2 pixel buffer");
+      throw new Error("Truncated ZBF pixel buffer");
     }
 
     if (canvas.width !== fw || canvas.height !== fh) {
@@ -975,6 +1014,9 @@
     const hud = {
       audioLo,
       audioHi: view.getUint32(12, true),
+      spatialAudio: isV8 && buf.byteLength > needed && (buf.byteLength - needed) % 4 === 0
+        ? new DataView(buf, needed)
+        : null,
       weatherCode: isV6 ? view.getUint8(78) : 0,
       weatherMonth: isV6 ? view.getUint8(79) : 0,
       weatherDay: isV6 ? view.getUint8(80) : 0,
@@ -1108,7 +1150,7 @@
       `&ax=${ax.toFixed(4)}&ay=${ay.toFixed(4)}` +
       `&lyaw=${lookYaw.toFixed(5)}&lpitch=${lookPitch.toFixed(5)}` +
       `&flags=${flags}&weapon=${selectWeapon}&advance=${advance ? 1 : 0}` +
-      `&camera=${state.cameraMode}&frame_version=7` +
+      `&camera=${state.cameraMode}&frame_version=8` +
       (advance && input.robotCommands.length ? `&robot_command=${input.robotCommands.shift()}` : "") +
       `&control_kind=${state.controlMode}` +
       `&steer=${state.controlMode ? mx.toFixed(4) : "0"}` +
@@ -1144,6 +1186,7 @@
         updateHud(hud);
         if (advance) {
           playSfxMask(hud.audioLo, hud.audioHi);
+          if (hud.spatialAudio) playSpatialSfx(hud.spatialAudio);
           const newlyWon = (hud.statusFlags & STATUS_WON) !== 0 && (prevFlags & STATUS_WON) === 0;
           const newlyDead = (hud.statusFlags & STATUS_DEAD) !== 0 && (prevFlags & STATUS_DEAD) === 0;
           if (newlyDead) {

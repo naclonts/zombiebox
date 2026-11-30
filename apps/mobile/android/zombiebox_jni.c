@@ -74,7 +74,18 @@ JNIEXPORT void JNICALL Java_game_zombiebox_mobile_NativeGame_resetClockV2(
 
 static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction *run, const ZbActionFrameOutputV3 *frame) {
     const ZbActionFrameOutput *out = &frame->base;
-    jint packed[14];
+    jint packed[15 + ZB_MAX_SPATIAL_SFX];
+    jsize length = (*env)->GetArrayLength(env, out_state);
+    uint64_t mask = out->audio_events;
+    size_t cue_count = 0;
+    if (length >= 15) {
+        uint32_t cues[ZB_MAX_SPATIAL_SFX];
+        size_t capacity = (size_t)(length - 15);
+        if (capacity > ZB_MAX_SPATIAL_SFX) capacity = ZB_MAX_SPATIAL_SFX;
+        mask = zb_action_frame_audio(run, cues, capacity, &cue_count);
+        packed[14] = (jint)cue_count;
+        for (size_t i = 0; i < cue_count; ++i) packed[15 + i] = (jint)cues[i];
+    }
     packed[0] = pack_u8x4(out->health, out->max_health, out->floor, out->equipped_weapon);
     packed[1] = pack_u8x4(out->owned_weapons_mask, out->active_mag, out->active_mag_cap,
                           out->reload_progress);
@@ -94,15 +105,15 @@ static void write_frame_output(JNIEnv *env, jintArray out_state, const ZbAction 
                        | (uy << 12)
                        | (((uint32_t)(loc.district & 0x0Fu)) << 24)
                        | (((uint32_t)(loc.mode & 0x0Fu)) << 28));
-    packed[9] = (jint)(uint32_t)(out->audio_events & UINT64_C(0xFFFFFFFF));
-    packed[10] = (jint)(uint32_t)(out->audio_events >> 32);
+    packed[9] = (jint)(uint32_t)(mask & UINT64_C(0xFFFFFFFF));
+    packed[10] = (jint)(uint32_t)(mask >> 32);
     packed[11] = pack_u8x4(frame->control_kind, frame->grip_use, frame->engine_load,
                            frame->riding_flags);
     packed[12] = pack_u16x2(frame->speed_mph_x10, frame->condition_pct)
                | ((jint)frame->reserved << 24);
 
     packed[13] = zb_action_rifle_ammo(run);
-    (*env)->SetIntArrayRegion(env, out_state, 0, (*env)->GetArrayLength(env, out_state) >= 14 ? 14 : 13, packed);
+    (*env)->SetIntArrayRegion(env, out_state, 0, length >= 15 ? 15 + (jsize)cue_count : length, packed);
 }
 
 JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_locationV2(

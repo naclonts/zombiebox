@@ -402,9 +402,13 @@ impl ActorAnimator {
                 0.6,
                 0.0,
                 0.0,
-                None,
+                Some(ActorPart::Pistol),
                 actor_meta(survivor.pose.floor),
-                CombatPose::Ready,
+                if survivor.firing {
+                    CombatPose::Recoil(0.7)
+                } else {
+                    CombatPose::Ready
+                },
                 false,
                 InteractionPose::default(),
                 0.0,

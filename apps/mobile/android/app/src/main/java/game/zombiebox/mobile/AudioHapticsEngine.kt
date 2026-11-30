@@ -14,9 +14,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLongArray
 import java.util.concurrent.locks.LockSupport
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Process-scoped zero-allocation audio & haptics engine for Zombiebox Android.
@@ -56,7 +60,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     private val trackLock = Any()
 
     // Lock-free 64-slot ring buffer (UI producer -> mixer consumer).
-    // Each packed Long: bits 0..7 = sfxId, bits 8..23 = gain (Q12), bits 24..39 = pitch (Q12).
+    // Each packed Long contains an ID, Q12 gain and pitch, signed pan, cutoff and spatial flag.
     private val ringData = AtomicLongArray(RING_CAPACITY)
     private val ringHead = AtomicInteger(0)
     private val ringTail = AtomicInteger(0)
@@ -151,11 +155,27 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         }
     }
 
-    private fun enqueueSfx(sfxId: Int, gain: Float, pitch: Float, nowMs: Long) {
+    fun triggerSpatialEvents(cues: IntArray, start: Int, count: Int) {
+        if (count == 0 || suspended.get()) return
+        val now = SystemClock.uptimeMillis()
+        for (i in start until start + count) {
+            val cue = cues[i]
+            val sfxId = cue and 0xff
+            if (sfxId !in 0 until RetroSynth.SFX_COUNT || sfxId == RetroSynth.SFX_UI_CLICK) continue
+            val gain = sfxBaseGain(sfxId) * (((cue ushr 8) and 0xff) / 255f)
+            val pitch = if (sfxAllowsPitchJitter(sfxId)) nextPitchJitter() else 1.0f
+            val spatial = (cue ushr 16).toLong() or 0x10000L
+            enqueueSfx(sfxId, gain, pitch, now, spatial)
+        }
+    }
+
+    private fun enqueueSfx(sfxId: Int, gain: Float, pitch: Float, nowMs: Long, spatial: Long = 0) {
         if (sfxMuted || sfxVolumePct <= 0) return
-        val cooldown = sfxCooldownMs(sfxId)
-        if (nowMs - lastTriggerMs[sfxId] < cooldown) return
-        lastTriggerMs[sfxId] = nowMs
+        if (spatial == 0L) {
+            val cooldown = sfxCooldownMs(sfxId)
+            if (nowMs - lastTriggerMs[sfxId] < cooldown) return
+            lastTriggerMs[sfxId] = nowMs
+        }
 
         val tail = ringTail.get()
         val head = ringHead.get()
@@ -165,7 +185,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         val pitchQ = (pitch.coerceIn(0.5f, 2f) * 4096f).roundToInt() and 0xFFFF
         val packed = (sfxId.toLong() and 0xFFL) or
             (gainQ.toLong() shl 8) or
-            (pitchQ.toLong() shl 24)
+            (pitchQ.toLong() shl 24) or (spatial shl 40)
         ringData.set(tail and RING_MASK, packed)
         ringTail.set(tail + 1)
         LockSupport.unpark(mixerThread)
@@ -225,11 +245,14 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         val voiceSfx = IntArray(MAX_VOICES) { -1 }
         val voicePosFP = IntArray(MAX_VOICES)
         val voiceStepFP = IntArray(MAX_VOICES)
-        val voiceGain = FloatArray(MAX_VOICES)
+        val voiceLeftGain = FloatArray(MAX_VOICES)
+        val voiceRightGain = FloatArray(MAX_VOICES)
+        val voiceFilter = FloatArray(MAX_VOICES)
+        val voiceFilteredSample = FloatArray(MAX_VOICES)
         val voiceAge = LongArray(MAX_VOICES)
         var voiceSeq = 0L
 
-        val outPcm = ShortArray(CHUNK_SAMPLES)
+        val outPcm = ShortArray(CHUNK_SAMPLES * 2)
         var currentMasterGain = if (sfxMuted) 0f else sfxVolumePct / 100f
         var silentSamples = 0
         var enginePhase = 0f
@@ -272,7 +295,20 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                     voiceSfx[slot] = sfxId
                     voicePosFP[slot] = 0
                     voiceStepFP[slot] = (pitch * 65536f).roundToInt().coerceIn(32768, 131072)
-                    voiceGain[slot] = gain
+                    if (packed ushr 56 != 0L) {
+                        val pan = (packed ushr 40).toByte().toFloat() / 127f
+                        val angle = (pan + 1f) * PI / 4
+                        val cutoff = ((packed ushr 48) and 0xffL).toInt() * 10
+                        voiceLeftGain[slot] = gain * cos(angle).toFloat()
+                        voiceRightGain[slot] = gain * sin(angle).toFloat()
+                        voiceFilter[slot] = if (cutoff == 0) 1f else
+                            (1 - exp(-2 * PI * cutoff / RetroSynth.SAMPLE_RATE)).toFloat()
+                    } else {
+                        voiceLeftGain[slot] = gain
+                        voiceRightGain[slot] = gain
+                        voiceFilter[slot] = 1f
+                    }
+                    voiceFilteredSample[slot] = 0f
                     voiceAge[slot] = ++voiceSeq
                     silentSamples = 0
                 }
@@ -327,6 +363,8 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                     tireNoise += (((noiseState and 0xff) / 127.5f - 1f) - tireNoise) * 0.25f
                     acc += tireNoise * tireGain
                 }
+                var left = acc
+                var right = acc
                 for (v in 0 until MAX_VOICES) {
                     val sfxId = voiceSfx[v]
                     if (sfxId < 0) continue
@@ -340,12 +378,15 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                     val s0 = buf[idx].toFloat()
                     val s1 = if (idx + 1 < buf.size) buf[idx + 1].toFloat() else 0f
                     val frac = (posFP and 0xFFFF) * INV_65536
-                    acc += (s0 + (s1 - s0) * frac) * INV_32768 * voiceGain[v]
+                    val sample = (s0 + (s1 - s0) * frac) * INV_32768
+                    val filtered = voiceFilteredSample[v] + (sample - voiceFilteredSample[v]) * voiceFilter[v]
+                    voiceFilteredSample[v] = filtered
+                    left += filtered * voiceLeftGain[v]
+                    right += filtered * voiceRightGain[v]
                     voicePosFP[v] = posFP + voiceStepFP[v]
                 }
-                val scaled = acc * currentMasterGain
-                val softClipped = scaled / (1f + abs(scaled) * 0.45f)
-                outPcm[i] = (softClipped * 32767f).roundToInt().coerceIn(-32767, 32767).toShort()
+                outPcm[i * 2] = pcmSample(left * currentMasterGain)
+                outPcm[i * 2 + 1] = pcmSample(right * currentMasterGain)
             }
 
             if (activeCount == 0) {
@@ -355,7 +396,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
             }
 
             val written = try {
-                track.write(outPcm, 0, CHUNK_SAMPLES, AudioTrack.WRITE_BLOCKING)
+                track.write(outPcm, 0, outPcm.size, AudioTrack.WRITE_BLOCKING)
             } catch (_: IllegalStateException) {
                 -1
             }
@@ -363,6 +404,11 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
                 resetBrokenTrack()
             }
         }
+    }
+
+    private fun pcmSample(scaled: Float): Short {
+        val softClipped = scaled / (1f + abs(scaled) * 0.45f)
+        return (softClipped * 32767f).roundToInt().coerceIn(-32767, 32767).toShort()
     }
 
     private fun allocateVoice(voiceSfx: IntArray, voiceAge: LongArray): Int {
@@ -432,11 +478,11 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     private fun createAudioTrack(): AudioTrack? {
         val minBytes = AudioTrack.getMinBufferSize(
             RetroSynth.SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBytes <= 0) return null
-        val bufferBytes = max(minBytes, CHUNK_SAMPLES * 2 * 2)
+        val bufferBytes = max(minBytes, CHUNK_SAMPLES * 2 * 2 * 2)
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -444,7 +490,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         val format = AudioFormat.Builder()
             .setSampleRate(RetroSynth.SAMPLE_RATE)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

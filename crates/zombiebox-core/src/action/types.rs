@@ -204,6 +204,7 @@ pub struct SurvivorView {
     pub variant: u8,
     /// Absolute support elevation used by the 3D actor renderer.
     pub base_z: f32,
+    pub firing: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -922,6 +923,10 @@ pub enum ActionEvent {
         floor: Floor,
         facing: Vec2,
         dir: Vec3,
+    },
+    SurvivorShot {
+        muzzle: Vec3,
+        floor: Floor,
     },
     BulletTrace {
         weapon: Weapon,

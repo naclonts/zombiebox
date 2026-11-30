@@ -78,6 +78,7 @@ struct ActionSession {
     pending_look_delta: Vec2,
     look_stick: Option<Vec2>,
     frame_version: u8,
+    audio: zombiebox_core::FrameAudio,
 }
 
 impl ActionSession {
@@ -97,10 +98,12 @@ impl ActionSession {
             pending_look_delta: Vec2::ZERO,
             look_stick: None,
             frame_version: 2,
+            audio: zombiebox_core::FrameAudio::default(),
         }
     }
 
     fn reset_clock_and_latches(&mut self) {
+        self.audio.clear();
         self.last_frame = None;
         self.partial_tick = 0;
         self.last_dt = 0.0;
@@ -158,7 +161,11 @@ impl ActionSession {
         }
 
         let mut fire_hold = (action_flags & ZB_INPUT_FIRE_HOLD) != 0;
-        let mut frame_audio = 0u64;
+        self.audio.clear();
+        let screen_right = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.camera().audio_screen_right());
 
         while self.partial_tick >= TICK_UNIT {
             self.partial_tick -= TICK_UNIT;
@@ -208,7 +215,7 @@ impl ActionSession {
                 fire_hold = false;
                 ride = None;
             }
-            frame_audio |= zombiebox_core::events_to_sfx_mask(self.game.events());
+            self.audio.collect(&self.game, screen_right);
             if let Some(renderer) = &mut self.renderer {
                 renderer.observe_tick(&self.game);
             }
@@ -216,7 +223,7 @@ impl ActionSession {
                 break;
             }
         }
-        frame_audio
+        self.audio.legacy_mask()
     }
 }
 
@@ -961,6 +968,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 "5" => frame_version = 5,
                 "6" => frame_version = 6,
                 "7" => frame_version = 7,
+                "8" => frame_version = 8,
                 _ => {
                     return response_conn(
                         400,
@@ -1234,7 +1242,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 7 {
+    let payload = if session.frame_version == 8 {
+        encode_zbf8_frame(&session.game, w, h, &session.audio, &pixels)
+    } else if session.frame_version == 7 {
         encode_zbf7_frame(&session.game, w, h, audio_events, &pixels)
     } else if session.frame_version == 6 {
         encode_zbf6_frame(&session.game, w, h, audio_events, &pixels)
@@ -1444,6 +1454,24 @@ fn encode_zbf7_frame(
     out
 }
 
+// Keep the v7 header and pixel offsets. Each trailing word is one spatial cue.
+fn encode_zbf8_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio: &zombiebox_core::FrameAudio,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf7_frame(game, w, h, audio.centered, &[]);
+    out[0..4].copy_from_slice(b"ZBF8");
+    out.reserve(pixels.len() + 4 * audio.spatial.len());
+    out.extend_from_slice(pixels);
+    for cue in &audio.spatial {
+        out.extend_from_slice(&cue.to_le_bytes());
+    }
+    out
+}
+
 fn action_run_json(id: u64, game: &ActionGame, preserved: bool, snapped: bool) -> String {
     let pose = game.player_tile();
     let mode = match game.mode() {
@@ -1647,6 +1675,22 @@ mod tests {
             hud.rifle_reserve + u16::from(hud.rifle_mag)
         );
         assert_eq!(&v7[88..], &pixels);
+    }
+
+    #[test]
+    fn v8_spatial_audio_follows_pixel_data() {
+        let game = ActionGame::residential(42);
+        let pixels = [1, 2, 3, 4];
+        let cue = [3, 130, (-80i8) as u8, 100];
+        let audio = zombiebox_core::FrameAudio {
+            centered: 1,
+            spatial: vec![u32::from_le_bytes(cue)],
+        };
+        let v7 = encode_zbf7_frame(&game, 1, 1, audio.centered, &pixels);
+        let v8 = encode_zbf8_frame(&game, 1, 1, &audio, &pixels);
+        assert_eq!(&v8[..4], b"ZBF8");
+        assert_eq!(&v8[4..v7.len()], &v7[4..]);
+        assert_eq!(&v8[v7.len()..], &cue);
     }
 
     #[test]

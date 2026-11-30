@@ -1441,8 +1441,9 @@ impl ActionGame {
                 self.sync_county_blueprint_readables();
             }
         }
+        let listener = self.player_eye_position();
         if let Stage::County(county) = &mut self.stage {
-            county.step_survivor_pack(self.tick, &mut self.monsters, &mut self.events);
+            county.step_survivor_pack(self.tick, listener, &mut self.monsters, &mut self.events);
         }
 
         self.sync_robot_region();

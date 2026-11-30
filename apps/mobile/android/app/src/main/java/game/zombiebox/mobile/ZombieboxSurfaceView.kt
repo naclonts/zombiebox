@@ -578,7 +578,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             pendingSelectWeapon = WEAPON_UNCHANGED
         }
         Runs.post {
-            val output = IntArray(14)
+            // HUD words, one cue-count word, and up to ZB_MAX_SPATIAL_SFX cue words.
+            val output = IntArray(15 + 32)
             val handle = Runs.handle(this)
             if (!advance && handle != 0L) NativeGame.resetClockV2(handle)
             val ok = handle != 0L && NativeGame.frameSurface(
@@ -591,7 +592,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             Runs.main.post {
                 framePending = false
                 if (token == generation && ok) {
-                    output.copyInto(frameOut)
+                    output.copyInto(frameOut, endIndex = frameOut.size)
                     currentRobotStatus = robotStatus
                     currentEnvironment = environment
                     currentInteractKind = (frameOut[6] ushr 16) and 0xff
@@ -607,6 +608,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
                         recordPresentedFrame(System.nanoTime())
                         val mask = (frameOut[9].toLong() and 0xFFFF_FFFFL) or (frameOut[10].toLong() shl 32)
                         if (mask != 0L) audioEngine.triggerSimEvents(mask)
+                        audioEngine.triggerSpatialEvents(output, 15, output[14])
                         audioEngine.setRiding(
                             frameOut[12] and 0xffff,
                             (ridingHud ushr 16) and 0xff,

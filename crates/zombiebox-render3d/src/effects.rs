@@ -77,7 +77,8 @@ impl Effects {
         self.traces.retain(|t| t.life > 0.0);
         for event in &frame.events {
             match *event {
-                ActionEvent::ShotFired { muzzle, floor, .. } => {
+                ActionEvent::ShotFired { muzzle, floor, .. }
+                | ActionEvent::SurvivorShot { muzzle, floor } => {
                     self.add(muzzle, floor, [1.0, 0.73, 0.25, 1.0], 0.08, 0.13)
                 }
                 ActionEvent::Flame { from, to, floor } => {

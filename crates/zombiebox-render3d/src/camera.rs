@@ -1101,6 +1101,20 @@ impl CameraRig {
         self.current_frame()
     }
 
+    /// Horizontal screen-right for panning world sounds. First-person audio
+    /// uses the current simulation heading, including look input on this tick.
+    pub fn audio_screen_right(&self) -> Option<SimVec2> {
+        let yaw = match self.mode {
+            CameraMode::Isometric => self.config.iso_yaw,
+            CameraMode::Overhead => self.config.overhead_yaw,
+            CameraMode::Orbit => self.orbit_yaw,
+            CameraMode::Chase => self.view_yaw,
+            CameraMode::FirstPerson => return None,
+        };
+        let (sin, cos) = yaw.sin_cos();
+        Some(SimVec2::new(sin, -cos))
+    }
+
     /// Recomputes `CameraFrame` at the current rig state without advancing `dt` (`dt = 0` snapshot).
     #[must_use]
     pub fn current_frame(&self) -> CameraFrame {

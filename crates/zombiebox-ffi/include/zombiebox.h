@@ -302,6 +302,10 @@ bool zb_action_v2_deploy(ZbAction *run, int32_t x, int32_t y, uint8_t floor,
 bool zb_action_robot_command(ZbAction *run, uint32_t command);
 bool zb_action_robot_status(const ZbAction *run, uint8_t out[4]);
 uint16_t zb_action_rifle_ammo(const ZbAction *run);
+/* Spatial cue word bytes: sound ID, gain, signed pan, low-pass cutoff in 10 Hz units. */
+#define ZB_MAX_SPATIAL_SFX 32
+uint64_t zb_action_frame_audio(const ZbAction *run, uint32_t *cues, size_t capacity, size_t *written);
+
 bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
 
 #ifdef __cplusplus

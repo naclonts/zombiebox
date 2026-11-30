@@ -8,7 +8,8 @@ pub use survey::{SURVEY_PAGE_MAX, county_survey_json, county_survey_page_json};
 mod world;
 
 pub use action::audio::{
-    SFX_ASSAULT_RIFLE_FIRE, SFX_FLAME_STREAM, SFX_FUEL_PUMP_BLAST, events_to_sfx_mask,
+    FrameAudio, MAX_SPATIAL_SFX, SFX_ASSAULT_RIFLE_FIRE, SFX_FLAME_STREAM, SFX_FUEL_PUMP_BLAST,
+    events_to_sfx_mask,
 };
 pub use action::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionHud, ActionInput, ActionMode,
