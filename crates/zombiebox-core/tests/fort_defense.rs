@@ -445,8 +445,8 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
         assert_eq!(inv0.medkits, 1);
     }
 
-    // Verify fort cache blueprint contents: 4 protected specialty weapons + 4 shared resupply caches.
-    assert_eq!(layout.caches.len(), 8);
+    // Verify the four protected weapons and the shared stock on both floors.
+    assert_eq!(layout.caches.len(), 20);
     let protected_weapons: HashSet<Weapon> = layout
         .caches
         .iter()
@@ -468,11 +468,43 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
             .iter()
             .filter(|c| !c.protected && c.loot.medkits > 0 && c.loot.pistol_ammo > 0)
             .count(),
-        4
+        16
+    );
+    let courtyard_rows: Vec<_> = layout.caches[8..].iter().map(|cache| cache.loot).collect();
+    assert_eq!(
+        courtyard_rows
+            .iter()
+            .map(|loot| loot.pistol_ammo)
+            .sum::<u16>(),
+        480
+    );
+    assert_eq!(
+        courtyard_rows
+            .iter()
+            .map(|loot| loot.shotgun_ammo)
+            .sum::<u16>(),
+        168
+    );
+    assert_eq!(
+        courtyard_rows
+            .iter()
+            .map(|loot| loot.rifle_ammo)
+            .sum::<u16>(),
+        864
+    );
+    assert_eq!(
+        courtyard_rows.iter().map(|loot| loot.rockets).sum::<u16>(),
+        36
+    );
+    assert_eq!(
+        courtyard_rows
+            .iter()
+            .map(|loot| loot.flame_fuel)
+            .sum::<u16>(),
+        1200
     );
 
-    // Walk on foot inside the fort (Keep F0 -> Courtyard N -> Courtyard S -> Keep stairs F0->F1 -> F1 -> F0)
-    // and interact with every single fort cache!
+    // Walk through the courtyard and up the Keep stairs to search every fort cache.
     let loot_at = |game: &mut ActionGame, target: Tile3D| {
         walk_until(game, target, 400, |game| {
             let player = game.player_render_state();
@@ -497,13 +529,37 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 6, 0), 200);
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 10, 0), 200);
 
-    // Walk out South Keep door (starts open) to Courtyard S cache, then back into Keep
+    // Walk out South Keep door (starts open) to Courtyard S cache and the courtyard racks.
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 12, 0), 200);
     loot_at(&mut game, Tile3D::new(ox + 9, oy + 15, 0)); // Courtyard S Mixed
-    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 12, 0), 200);
+    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 13, 0), 200);
+    for (x, approach_x, rows) in [
+        (2, 3, [[13, 14, 15], [5, 4, 3]]),
+        (16, 15, [[3, 4, 5], [13, 14, 15]]),
+    ] {
+        for row in rows {
+            for y in row {
+                let approach = Tile3D::new(ox + approach_x, oy + y, 0);
+                walk_to_tile(&mut game, approach, 350);
+                loot_at(&mut game, Tile3D::new(ox + x, oy + y, 0));
+                walk_to_tile(&mut game, approach, 150);
+            }
+        }
+        // Cross the north courtyard between racks, and reach the Keep via the south door.
+        let cross_y = if x == 2 { 5 } else { 13 };
+        walk_to_tile(
+            &mut game,
+            Tile3D::new(ox + approach_x, oy + cross_y, 0),
+            200,
+        );
+        if x == 2 {
+            walk_to_tile(&mut game, Tile3D::new(ox + 15, oy + cross_y, 0), 400);
+        }
+    }
+    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 13, 0), 350);
+    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 10, 0), 200);
     walk_to_tile(&mut game, Tile3D::new(ox + 7, oy + 9, 0), 250);
 
-    // Climb Keep interior stairs from West approach (ox+7, oy+8, 0) East onto F1 (ox+9, oy+8, 1)
     // Climb Keep interior stairs from West approach (ox+7, oy+8, 0) East onto F1 (ox+9, oy+8, 1).
     let bottom_approach = Tile3D::new(ox + 7, oy + 8, 0);
     let top_landing = Tile3D::new(ox + 9, oy + 8, 1);
@@ -552,10 +608,10 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
         game.player_body().position
     );
 
-    // Verify all 8 caches were opened and player acquired all 6 weapons, ammo, and medkits.
+    // Verify all caches were opened and the player acquired all six weapons, ammo, and medkits.
     let hud = game.hud();
-    assert_eq!(hud.caches_total, 8);
-    assert_eq!(hud.caches_found, 8);
+    assert_eq!(hud.caches_total, 20);
+    assert_eq!(hud.caches_found, 20);
     let inv = game.inventory();
     for weapon in Weapon::ALL {
         assert!(inv.has_weapon(weapon), "expected player to own {weapon:?}");

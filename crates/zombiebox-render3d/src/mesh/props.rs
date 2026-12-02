@@ -6,7 +6,8 @@ use crate::mesh::library::PropMeshLibrary;
 use crate::scene::snapshot::{CacheSnapshot, ChunkSnapshot};
 use glam::{Mat4, Quat, Vec3};
 use zombiebox_core::{
-    CHUNK_SIZE, CacheId, PropKind, TileKind, TileVisibility, WallOrientation, sample_quad_00_11,
+    CHUNK_SIZE, CacheId, CacheKind, PropKind, TileKind, TileVisibility, WallOrientation,
+    sample_quad_00_11,
 };
 
 const WOOD: [f32; 4] = [0.47, 0.30, 0.18, 1.];
@@ -502,19 +503,26 @@ pub fn cache_instances(caches: &[CacheSnapshot]) -> Vec<CacheInstance> {
     caches
         .iter()
         .filter(|c| c.visibility != TileVisibility::Hidden)
-        .map(|c| CacheInstance {
-            id: c.view.id,
-            opened: c.view.opened,
-            transform: Mat4::from_translation(Vec3::new(
-                c.world_pos.x,
-                c.world_pos.z,
-                c.world_pos.y,
-            )) * Mat4::from_quat(ground_align_quat(c.ground_normal)),
-            tint: if c.visibility == TileVisibility::Explored {
-                [0.55, 0.55, 0.55, 1.]
-            } else {
-                [1.; 4]
-            },
+        .map(|c| {
+            let mut transform =
+                Mat4::from_translation(Vec3::new(c.world_pos.x, c.world_pos.z, c.world_pos.y))
+                    * Mat4::from_quat(ground_align_quat(c.ground_normal));
+            let mut tint = [1.; 4];
+            if c.view.kind == CacheKind::DroppedAmmo {
+                transform *= Mat4::from_scale(Vec3::new(0.44, 0.35, 0.48));
+                tint = [1.65, 1.30, 0.70, 1.];
+            }
+            if c.visibility == TileVisibility::Explored {
+                for channel in &mut tint[..3] {
+                    *channel *= 0.55;
+                }
+            }
+            CacheInstance {
+                id: c.view.id,
+                opened: c.view.opened,
+                transform,
+                tint,
+            }
         })
         .collect()
 }

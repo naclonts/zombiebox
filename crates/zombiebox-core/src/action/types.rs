@@ -690,6 +690,7 @@ pub enum CacheKind {
     Ammo,
     Medkit,
     Mixed,
+    DroppedAmmo,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

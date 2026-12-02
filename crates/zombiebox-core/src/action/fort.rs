@@ -474,7 +474,7 @@ impl FortBlueprint {
             },
         ];
 
-        let caches = vec![
+        let mut caches = vec![
             // 4 protected player specialty weapon caches
             FortCacheSpec {
                 id: FORT_CACHE_ID_BASE | 1,
@@ -575,6 +575,29 @@ impl FortBlueprint {
                 protected: false,
             },
         ];
+
+        // Two rows along each courtyard flank, with a gap on the gate axis.
+        for (index, (x, y)) in [2, 16]
+            .into_iter()
+            .flat_map(|x| [3, 4, 5, 13, 14, 15].map(|y| (x, y)))
+            .enumerate()
+        {
+            caches.push(FortCacheSpec {
+                id: FORT_CACHE_ID_BASE | (9 + index as u64),
+                tile: Tile3D::new(ox + x, oy + y, 0),
+                kind: CacheKind::Mixed,
+                loot: CacheLoot {
+                    pistol_ammo: 40,
+                    shotgun_ammo: 14,
+                    rifle_ammo: 72,
+                    rockets: 3,
+                    flame_fuel: 100,
+                    medkits: 1,
+                    ..CacheLoot::default()
+                },
+                protected: false,
+            });
+        }
 
         for cache in &caches {
             stage.add_custom_cache(
@@ -1288,12 +1311,12 @@ mod tests {
                 assert_bilateral_door_sweep(&mut game, door, axis, base, false, seed);
             }
 
-            // 4. 8 fort caches (4 protected + 4 shared), zero ambient monsters.
-            assert_eq!(layout.caches.len(), 8);
+            // 4. 20 fort caches (4 protected + 16 shared), zero ambient monsters.
+            assert_eq!(layout.caches.len(), 20);
             assert_eq!(layout.caches.iter().filter(|c| c.protected).count(), 4);
-            assert_eq!(layout.shared_resupply_cache_ids().len(), 4);
+            assert_eq!(layout.shared_resupply_cache_ids().len(), 16);
             let hud = game.hud();
-            assert_eq!(hud.caches_total, 8, "seed {seed}");
+            assert_eq!(hud.caches_total, 20, "seed {seed}");
             assert_eq!(hud.caches_found, 0, "seed {seed}");
             assert_eq!(hud.zombie_count, 0, "seed {seed}");
             assert_eq!(

@@ -1,5 +1,7 @@
 # Fort Defense Scenario — Architecture & Implementation Plan
 
+The current Fort Defense supply layout, defender behavior, and completion checks are tracked with the product decisions. [Fort Defense checklist](../product-decisions.md#current-build)
+
 ## 1. Goals & Architectural Principles
 
 **Fort Defense** (`fort-defense`) is a new selectable preset scenario alongside Procedural County, Birch Street, and Rain Trial. Rather than building a one-off minigame, every subsystem is designed as a **reusable testing ground for upcoming procedural scenarios** (fortified county compounds, compound defense events, multi-floor allied gunfights, and directional horde sieges):

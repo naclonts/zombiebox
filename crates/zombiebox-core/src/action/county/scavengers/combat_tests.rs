@@ -689,6 +689,215 @@ fn defender_resupplies_from_shared_cache_and_leaves_protected_caches_untouched()
     }
 }
 
+fn isolate_empty_fort_defender(game: &mut ActionGame, caches: Vec<CacheId>) -> GroupMemberId {
+    game.siege = None;
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    let group = county
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .values_mut()
+        .next()
+        .unwrap();
+    let GroupDuty::Defend(config) = &mut group.duty else {
+        panic!("fort defenders");
+    };
+    config.resupply_caches = caches;
+    config.breather_active = false;
+    let id = group.roster.iter().next().unwrap().0;
+    group.roster.retain_mut(|member, human| {
+        human.inventory.mag.fill(0);
+        human.inventory.reserve.fill(0);
+        member == id
+    });
+    id
+}
+
+#[test]
+fn empty_ground_defender_skips_unreachable_ammo_and_resupplies_upstairs() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().unwrap().clone();
+    let upper = layout
+        .caches
+        .iter()
+        .find(|cache| !cache.protected && cache.tile.floor == 1 && cache.loot.pistol_ammo > 0)
+        .unwrap();
+    let sealed = layout
+        .caches
+        .iter()
+        .find(|cache| !cache.protected && cache.tile.y == layout.origin.y + 15)
+        .unwrap();
+    let id = isolate_empty_fort_defender(&mut game, vec![sealed.id, upper.id]);
+    let hazards = CARDINAL_STEPS
+        .into_iter()
+        .map(|(dx, dy)| Tile3D::new(sealed.tile.x + dx, sealed.tile.y + dy, sealed.tile.floor))
+        .collect();
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+
+    let mut went_upstairs = false;
+    for tick in 1..=840 {
+        county.step_scavengers_avoiding(&game.world, layout.center, tick, &hazards);
+        let defender = county
+            .local_scavengers(layout.player_spawn.center())
+            .remove(0);
+        assert_eq!(defender.id, id);
+        went_upstairs |= defender.pose.floor == 1;
+    }
+    let defender = county
+        .local_scavengers(layout.player_spawn.center())
+        .remove(0);
+    let post = layout.defender_posts[0].tile;
+    assert!(
+        went_upstairs,
+        "a ground defender must climb the Keep stairs"
+    );
+    assert!(county.opened_cache_ids.contains(&upper.id));
+    assert!(!county.opened_cache_ids.contains(&sealed.id));
+    assert!(has_firearm_ammo(&defender.inventory));
+    assert_eq!(defender.pose.floor, post.floor);
+    assert!(defender.pose.position.distance(post.center()) < 0.5);
+}
+
+#[test]
+fn empty_defender_takes_cover_then_attacks_when_gate_opens() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().unwrap().clone();
+    let id = isolate_empty_fort_defender(&mut game, Vec::new());
+    let north_gate = layout.gates[0].door;
+    let x = layout.origin.x + 4;
+    let y = layout.origin.y;
+    let exposed = Tile3D::new(x, y + 4, 0);
+    let threat = Tile3D::new(x, y - 3, 0);
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    county.clear_outdoor_rect(
+        &game.world,
+        Position::new(x, y - 4),
+        Position::new(x, y - 1),
+        Some(crate::action::Surface::Gravel),
+    );
+    county
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .values_mut()
+        .next()
+        .unwrap()
+        .roster
+        .get_mut(id)
+        .unwrap()
+        .pose
+        .position = exposed.center();
+    county.update_fort_defense_context(false, &[threat]);
+    let mut shooter = crate::action::Monster::new_in_world(
+        MonsterId(50100),
+        MonsterKind::Shooter,
+        0,
+        threat,
+        &game.stage,
+    );
+    let shooter_hp = shooter.hp;
+    shooter.hitstun_ticks = u8::MAX;
+    let muzzle = shooter.muzzle_pos();
+    let has_cover = |world: &dyn SpatialWorld, position: Vec2| {
+        let (z, _, _) = resolve_actor_support(world, position, 0);
+        let chest = position.extend(z + crate::action::WEAPON_MUZZLE_HEIGHT);
+        let (ray, distance) = Ray3::from_points(muzzle, chest).unwrap();
+        world
+            .raycast_filtered(ray, distance, QueryFilter::LINE_OF_SIGHT)
+            .is_some()
+    };
+    assert!(!has_cover(&game.stage, exposed.center()));
+    game.monsters = vec![shooter];
+
+    for _ in 0..90 {
+        game.step(crate::action::ActionInput::default());
+    }
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    let defender = county
+        .local_scavengers(layout.player_spawn.center())
+        .remove(0);
+    let covered = Tile3D::from_vec2(defender.pose.position, defender.pose.floor);
+    assert_ne!(
+        covered, exposed,
+        "the defender should leave the open window sightline"
+    );
+    assert!(has_cover(county.as_ref(), defender.pose.position));
+    assert!(layout.contains(covered.pos()));
+    assert_eq!(county.obstruction(north_gate), TileObstruction::DoorClosed);
+    assert_eq!(county.toggle_door(north_gate), Some(true));
+
+    game.monsters[0].hitstun_ticks = u8::MAX;
+    for _ in 0..300 {
+        game.step(crate::action::ActionInput::default());
+        if game.monsters[0].hp < shooter_hp {
+            return;
+        }
+    }
+    panic!("the defender should approach and hit the shooter after the gate opens");
+}
+
+#[test]
+fn empty_local_county_scavenger_advances_with_axe_and_returns_home() {
+    let (mut game, id, origin, _) = setup();
+    let target = Tile3D::from_vec2(origin + Vec2::new(4.0, 0.0), 0);
+    let mut shooter = crate::action::Monster::new_in_world(
+        MonsterId(50101),
+        MonsterKind::Shooter,
+        0,
+        target,
+        &game.stage,
+    );
+    shooter.hitstun_ticks = u8::MAX;
+    let shooter_hp = shooter.hp;
+    game.monsters = vec![shooter];
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    let population = county.scavengers.as_mut().unwrap();
+    population.auto_activate_regions = false;
+    for group in population.groups.values_mut() {
+        group.roster.retain_mut(|member, human| {
+            human.inventory = Inventory::new();
+            human.inventory.accept_loot(CacheLoot {
+                weapon: Some(Weapon::Axe),
+                ..CacheLoot::default()
+            });
+            member == id
+        });
+    }
+
+    for _ in 0..150 {
+        game.step(crate::action::ActionInput::default());
+        if game.monsters[0].hp < shooter_hp {
+            break;
+        }
+    }
+    assert!(
+        game.monsters[0].hp < shooter_hp,
+        "the county scavenger should close the gap and attack"
+    );
+    game.monsters.clear();
+    for _ in 0..120 {
+        game.step(crate::action::ActionInput::default());
+    }
+    let Stage::County(county) = &game.stage else {
+        panic!("county");
+    };
+    let defender = county.local_scavengers(game.player.position).remove(0);
+    assert_eq!(defender.id, id);
+    assert!(defender.pose.position.distance(origin) < 0.1);
+}
+
 #[test]
 fn ground_defender_responds_to_courtyard_breach_and_returns_to_post() {
     let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");

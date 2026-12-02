@@ -1057,6 +1057,7 @@ impl ActionGame {
         let defense_config = DefenseConfig {
             fort_min: layout.bounds.0,
             fort_max: layout.bounds.1,
+            gates: layout.gates.each_ref().map(|gate| gate.door),
             posts: layout
                 .defender_posts
                 .iter()
@@ -1813,7 +1814,7 @@ impl ActionGame {
                 .collect();
             let fixtures = FixtureColliders { anchors: &self.prop_anchors, hp: &self.prop_hp };
             let (doors, close_requests) = county.step_scavengers_with_bodies(
-                &self.world, focus, self.tick, &scavenger_hazards, &scavenger_bodies, Some(fixtures),
+                &self.world, focus, self.tick, &scavenger_hazards, &scavenger_bodies, &self.monsters, Some(fixtures),
             );
             for at in doors {
                 let (z, _, _) = resolve_tile_support(county.as_ref(), at);
@@ -2074,6 +2075,19 @@ impl ActionGame {
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
         if let Stage::County(county) = &mut self.stage {
             county.record_road_pack_losses(&self.monsters);
+            if self.fort_layout.is_some() {
+                for monster in self
+                    .monsters
+                    .iter()
+                    .filter(|m| !m.is_alive() && !m.is_swelling())
+                {
+                    county.drop_fort_ammo(self.seed, monster, |tile| {
+                        self.prop_tile_index
+                            .get(&tile)
+                            .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
+                    });
+                }
+            }
         }
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
 
@@ -3331,6 +3345,25 @@ impl ActionGame {
             let d = p.distance(c.pos.center());
             if d <= INTERACT_CACHE_RADIUS && best_cache.is_none_or(|(bd, _, _)| d < bd) {
                 best_cache = Some((d, c.id, c.pos));
+            }
+        }
+        if let Stage::County(county) = &self.stage {
+            for drop in county.ammo_drops().filter(|drop| drop.pos.floor == floor) {
+                let d = p.distance(drop.pos.center());
+                if d > INTERACT_CACHE_RADIUS || best_cache.is_some_and(|(bd, _, _)| d >= bd) {
+                    continue;
+                }
+                let (z, _, _) = resolve_tile_support(county.as_ref(), drop.pos);
+                let pickup = drop.pos.center().extend(z + 0.14);
+                if let Some((ray, dist)) = Ray3::from_points(self.player_eye_position(), pickup)
+                    && self
+                        .spatial()
+                        .raycast(ray, (dist - 0.04).max(0.0))
+                        .is_some()
+                {
+                    continue;
+                }
+                best_cache = Some((d, drop.id, drop.pos));
             }
         }
         if let Some((_, id, pos)) = best_cache {

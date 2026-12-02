@@ -60,6 +60,9 @@ pub(crate) enum CacheClaimant {
     Scavenger,
 }
 
+const FORT_DROP_ID_PREFIX: u64 = 0x8001_0000_0000_0000;
+const MAX_FORT_AMMO_DROPS: usize = 48;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CountyCacheSpec {
     pub id: CacheId,
@@ -280,6 +283,7 @@ pub struct CountyStage {
     window_max_floors: u8,
     window_buildings: Vec<BuildingInfo>,
     caches: Vec<SupplyCache>,
+    ammo_drops: VecDeque<SupplyCache>,
     flashes: Vec<DynamicFlash>,
     light_cache: RefCell<WindowLightCache>,
     window_rooms: Vec<u16>,
@@ -345,6 +349,7 @@ impl CountyStage {
             window_max_floors: 1,
             window_buildings: Vec::new(),
             caches: Vec::new(),
+            ammo_drops: VecDeque::new(),
             flashes: Vec::new(),
             light_cache: RefCell::new(WindowLightCache {
                 version: u64::MAX,
@@ -1764,7 +1769,58 @@ impl CountyStage {
     }
 
     pub fn take_cache(&mut self, id: CacheId) -> Option<CacheLoot> {
+        if id >> 48 == FORT_DROP_ID_PREFIX >> 48 {
+            let index = self.ammo_drops.iter().position(|drop| drop.id == id)?;
+            return self.ammo_drops.remove(index).map(|drop| drop.loot);
+        }
         self.try_take_county_cache(id, CacheClaimant::Player, 0)
+    }
+
+    fn valid_ammo_drop_tile(&self, tile: Tile3D) -> bool {
+        matches!(self.tile_kind(tile), TileKind::Empty | TileKind::Rubble)
+            && self.is_walkable(tile, false)
+            && !self.has_supply_crate(tile)
+    }
+
+    pub(super) fn ammo_drops(&self) -> impl Iterator<Item = &SupplyCache> {
+        self.ammo_drops
+            .iter()
+            .filter(|drop| self.has_floor(drop.pos))
+    }
+
+    pub(super) fn drop_fort_ammo(
+        &mut self,
+        seed: u64,
+        monster: &Monster,
+        occupied_by_prop: impl Fn(Tile3D) -> bool,
+    ) {
+        let Some(loot) = roll_fort_ammo_drop(seed, monster.id) else {
+            return;
+        };
+        let origin = Tile3D::from_vec2(monster.pos, monster.floor);
+        let candidates = [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)];
+        let Some(tile) = candidates.into_iter().find_map(|(dx, dy)| {
+            let tile = Tile3D::new(origin.x + dx, origin.y + dy, origin.floor);
+            (self.valid_ammo_drop_tile(tile)
+                && !occupied_by_prop(tile)
+                && !self.ammo_drops.iter().any(|drop| drop.pos == tile))
+            .then_some(tile)
+        }) else {
+            return;
+        };
+        if self.ammo_drops.len() == MAX_FORT_AMMO_DROPS {
+            self.ammo_drops.pop_front();
+        }
+        // Fort Defense allocates sequential runtime monster IDs. Keep drops out of both
+        // the procedural cache IDs and the fort's authored cache IDs.
+        let id = FORT_DROP_ID_PREFIX | (monster.id.0 & ((1 << 48) - 1));
+        self.ammo_drops.push_back(SupplyCache {
+            id,
+            pos: tile,
+            kind: CacheKind::DroppedAmmo,
+            loot,
+            opened: false,
+        });
     }
 
     /// Inspect the same immutable payload used by the subsequent atomic claim.
@@ -1831,6 +1887,7 @@ impl CountyStage {
         self.caches
             .iter()
             .filter(|c| self.in_window(c.pos.pos()))
+            .chain(self.ammo_drops())
             .map(|c| {
                 let (z, _, _) = resolve_tile_support(self, c.pos);
                 CacheView {
@@ -3433,6 +3490,35 @@ fn compute_stair_dir(b: &Building, p: Position, floor: Floor) -> (i8, i8) {
     (1, 0)
 }
 
+fn roll_fort_ammo_drop(seed: u64, id: MonsterId) -> Option<CacheLoot> {
+    let roll = mix64(seed ^ id.0 ^ 0x4452_4f50_5045_4441);
+    if !roll.is_multiple_of(5) {
+        return None;
+    }
+    Some(match (roll >> 32) % 10 {
+        0..=2 => CacheLoot {
+            pistol_ammo: 20,
+            ..CacheLoot::default()
+        },
+        3..=4 => CacheLoot {
+            shotgun_ammo: 12,
+            ..CacheLoot::default()
+        },
+        5..=7 => CacheLoot {
+            rifle_ammo: 48,
+            ..CacheLoot::default()
+        },
+        8 => CacheLoot {
+            rockets: 3,
+            ..CacheLoot::default()
+        },
+        _ => CacheLoot {
+            flame_fuel: 120,
+            ..CacheLoot::default()
+        },
+    })
+}
+
 fn roll_cache_loot(
     seed: u64,
     pos: Position,
@@ -3601,6 +3687,111 @@ fn roll_cache_loot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::{ActionEvent, ActionGame, ActionInput, InteractPrompt, MonsterKind, Stage};
+
+    #[test]
+    fn fort_infected_drop_can_be_searched_once_without_a_crate_collider() {
+        let seed = 42;
+        let mut game = ActionGame::fort_defense(seed).expect("Fort Defense");
+        let origin = game.fort_layout().unwrap().origin;
+        let player_tile = Tile3D::new(origin.x + 3, origin.y + 6, 0);
+        let tile = Tile3D::new(player_tile.x + 1, player_tile.y, 0);
+        assert_eq!(game.teleport(player_tile), Some(player_tile));
+        let id = (1..100)
+            .map(|i| MonsterId((1 << 63) | i))
+            .find(|&id| roll_fort_ammo_drop(seed, id).is_some())
+            .unwrap();
+        let loot = roll_fort_ammo_drop(seed, id).unwrap();
+        let mut monster = Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, &game.stage);
+        monster.hp = 1;
+        game.monsters.push(monster);
+
+        let before = game.hud();
+        game.step(ActionInput {
+            select_weapon: Some(Weapon::Pistol),
+            aim: Some(Vec2::new(1.0, 0.0)),
+            fire: true,
+            ..ActionInput::default()
+        });
+        assert!(game.events().iter().any(|event| matches!(event,
+            ActionEvent::MonsterDown { id: killed, .. } if *killed == id
+        )));
+        let drops: Vec<_> = game
+            .caches()
+            .into_iter()
+            .filter(|cache| cache.kind == CacheKind::DroppedAmmo)
+            .collect();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].pos, tile);
+        assert_eq!(drops[0].loot, loot);
+        assert!(!game.has_supply_crate(tile));
+        assert_eq!(game.teleport(tile), Some(tile));
+        assert_eq!(game.hud().interact_prompt, InteractPrompt::Search);
+
+        let reserve_before = game.inventory().reserve.iter().copied().sum::<u16>();
+        let interact = ActionInput {
+            interact: true,
+            ..ActionInput::default()
+        };
+        game.step(interact);
+        assert!(game.events().iter().any(|event| matches!(event,
+            ActionEvent::Looted { at, loot: found, .. } if *at == tile && *found == loot
+        )));
+        let ammo =
+            loot.pistol_ammo + loot.shotgun_ammo + loot.rockets + loot.flame_fuel + loot.rifle_ammo;
+        assert_eq!(
+            game.inventory().reserve.iter().copied().sum::<u16>(),
+            reserve_before + ammo
+        );
+        assert!(!game.caches().iter().any(|cache| cache.id == drops[0].id));
+        assert_eq!(game.hud().caches_total, before.caches_total);
+        assert_eq!(game.hud().caches_found, before.caches_found);
+        game.step(interact);
+        assert!(
+            !game
+                .events()
+                .iter()
+                .any(|event| matches!(event, ActionEvent::Looted { .. }))
+        );
+    }
+
+    #[test]
+    fn fort_ammo_rolls_are_seeded_and_unclaimed_drops_are_bounded() {
+        let mut game = ActionGame::fort_defense(42).expect("Fort Defense");
+        let origin = game.fort_layout().unwrap().origin;
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!()
+        };
+        let ids: Vec<_> = (0..500).map(|i| MonsterId((1 << 63) | i)).collect();
+        let rolls = |seed| {
+            ids.iter()
+                .map(|&id| roll_fort_ammo_drop(seed, id))
+                .collect::<Vec<_>>()
+        };
+        let first = rolls(42);
+        let dropped = first.iter().flatten().count();
+        assert!((75..=125).contains(&dropped));
+        assert_eq!(first, rolls(42));
+        assert_ne!(first, rolls(7));
+
+        let tiles: Vec<_> = (1..=17)
+            .flat_map(|dy| (1..=5).map(move |dx| Tile3D::new(origin.x + dx, origin.y + dy, 0)))
+            .filter(|&tile| county.valid_ammo_drop_tile(tile))
+            .collect();
+        let winning_ids = ids
+            .into_iter()
+            .zip(first)
+            .filter_map(|(id, roll)| roll.map(|_| id));
+        let count = MAX_FORT_AMMO_DROPS + 1;
+        for (id, tile) in winning_ids.zip(tiles).take(count) {
+            let monster =
+                Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, county.as_ref());
+            county.drop_fort_ammo(42, &monster, |_| false);
+        }
+        assert_eq!(county.ammo_drops.len(), MAX_FORT_AMMO_DROPS);
+        let occupied_tiles: HashSet<_> = county.ammo_drops().map(|drop| drop.pos).collect();
+        assert_eq!(occupied_tiles.len(), MAX_FORT_AMMO_DROPS);
+    }
 
     #[test]
     fn signed_generated_site_keeps_door_cache_and_infected_on_revisit() {

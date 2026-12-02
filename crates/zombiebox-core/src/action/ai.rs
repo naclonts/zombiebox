@@ -1131,10 +1131,10 @@ fn can_see_via_stair_glimpse(
 
 /// Zero-allocation generation-stamped 3D A* pathfinder (reuses buffers across calls).
 #[derive(Clone, Copy)]
-enum NavigationProfile {
+enum NavigationProfile<'a> {
     Infected { vault_windows: bool },
     OpenPassages,
-    Human,
+    Human { blocked: &'a [Tile3D] },
 }
 
 pub struct Pathfinder {
@@ -1262,7 +1262,7 @@ impl Pathfinder {
         self.find_path_for(
             world,
             start,
-            goal,
+            &[goal],
             NavigationProfile::Infected {
                 vault_windows: can_vault_f0,
             },
@@ -1280,7 +1280,7 @@ impl Pathfinder {
         self.find_path_for(
             world,
             start,
-            goal,
+            &[goal],
             NavigationProfile::OpenPassages,
             out_path,
         )
@@ -1299,29 +1299,70 @@ impl Pathfinder {
         goal: Tile3D,
         out_path: &mut Vec<Tile3D>,
     ) -> bool {
-        let found = self.find_path_for(world, start, goal, NavigationProfile::Human, out_path);
+        let found = self.find_path_for(
+            world,
+            start,
+            &[goal],
+            NavigationProfile::Human { blocked: &[] },
+            out_path,
+        );
         // Human movement consumes waypoints from the front. Infected consume
         // the same search result in reverse from the end.
         out_path.reverse();
         found
     }
 
+    /// Find a complete human route to the cheapest reachable endpoint.
+    pub(super) fn find_human_path_to_any(
+        &mut self,
+        world: &dyn CombatWorld,
+        start: Tile3D,
+        goals: &[Tile3D],
+        blocked: &[Tile3D],
+        out_path: &mut Vec<Tile3D>,
+    ) -> Option<Tile3D> {
+        self.find_path_for(
+            world,
+            start,
+            goals,
+            NavigationProfile::Human { blocked },
+            out_path,
+        );
+        let end = out_path.first().copied().unwrap_or(start);
+        if !goals.contains(&end) {
+            out_path.clear();
+            return None;
+        }
+        out_path.reverse();
+        Some(end)
+    }
+
     fn find_path_for(
         &mut self,
         world: &dyn CombatWorld,
         start: Tile3D,
-        goal: Tile3D,
-        profile: NavigationProfile,
+        goals: &[Tile3D],
+        profile: NavigationProfile<'_>,
         out_path: &mut Vec<Tile3D>,
     ) -> bool {
         out_path.clear();
-        if start == goal {
+        if goals.is_empty() || goals.contains(&start) {
             return false;
         }
 
         self.ensure_capacity(world);
-        let (Some(start_idx), Some(goal_idx)) = (self.encode(start), self.encode(goal)) else {
+        let Some(start_idx) = self.encode(start) else {
             return false;
+        };
+        if !goals.iter().any(|&goal| self.encode(goal).is_some()) {
+            return false;
+        }
+        let heuristic = |tile| {
+            goals
+                .iter()
+                .map(|&goal| Self::heuristic(tile, goal))
+                .min()
+                .unwrap_or(0)
         };
 
         self.generation = self.generation.wrapping_add(1);
@@ -1333,7 +1374,7 @@ impl Pathfinder {
         let cur_gen = self.generation;
         self.open.clear();
 
-        let start_h = Self::heuristic(start, goal);
+        let start_h = heuristic(start);
         self.visited_gen[start_idx as usize] = cur_gen;
         self.g_score[start_idx as usize] = 0;
         self.parent[start_idx as usize] = start_idx;
@@ -1365,8 +1406,8 @@ impl Pathfinder {
                 best_node = cur_idx;
             }
 
-            if cur_idx == goal_idx {
-                best_node = goal_idx;
+            if cur_h == 0 {
+                best_node = cur_idx;
                 break;
             }
 
@@ -1381,13 +1422,14 @@ impl Pathfinder {
             for (dx, dy, diagonal) in DIRS {
                 // Human route following validates cardinal steps and live door
                 // transitions; do not produce diagonal waypoints it cannot execute.
-                if diagonal && matches!(profile, NavigationProfile::Human) {
+                if diagonal && matches!(profile, NavigationProfile::Human { .. }) {
                     continue;
                 }
                 let next_tile = Tile3D::new(cur_tile.x + dx, cur_tile.y + dy, cur_tile.floor);
-                if matches!(profile, NavigationProfile::Human)
+                if let NavigationProfile::Human { blocked } = profile
                     && (self.human_hazards.contains(&next_tile)
-                        || (next_tile != goal && world.has_supply_crate(next_tile)))
+                        || blocked.contains(&next_tile)
+                        || (!goals.contains(&next_tile) && world.has_supply_crate(next_tile)))
                 {
                     continue;
                 }
@@ -1441,7 +1483,8 @@ impl Pathfinder {
                         if diagonal
                             || !matches!(
                                 profile,
-                                NavigationProfile::Infected { .. } | NavigationProfile::Human
+                                NavigationProfile::Infected { .. }
+                                    | NavigationProfile::Human { .. }
                             )
                             || !world.has_floor(next_tile)
                         {
@@ -1481,7 +1524,7 @@ impl Pathfinder {
                     self.visited_gen[next_idx as usize] = cur_gen;
                     self.g_score[next_idx as usize] = tentative_g;
                     self.parent[next_idx as usize] = cur_idx;
-                    let h = Self::heuristic(next_tile, goal);
+                    let h = heuristic(next_tile);
                     let f = tentative_g.saturating_add(h);
                     self.open.push(Reverse((f, h, next_idx)));
                 }
@@ -1490,8 +1533,10 @@ impl Pathfinder {
             // Cross-floor stair edges (supports 2-floor and 3-floor StairsBoth shafts).
             let (links, count) = world.stair_links(cur_tile);
             for (paired, _) in links.into_iter().take(count).flatten() {
-                if matches!(profile, NavigationProfile::Human)
-                    && self.human_hazards.contains(&paired)
+                if let NavigationProfile::Human { blocked } = profile
+                    && (self.human_hazards.contains(&paired)
+                        || blocked.contains(&paired)
+                        || (!goals.contains(&paired) && world.has_supply_crate(paired)))
                 {
                     continue;
                 }
@@ -1506,7 +1551,7 @@ impl Pathfinder {
                             self.visited_gen[next_idx as usize] = cur_gen;
                             self.g_score[next_idx as usize] = tentative_g;
                             self.parent[next_idx as usize] = cur_idx;
-                            let h = Self::heuristic(paired, goal);
+                            let h = heuristic(paired);
                             let f = tentative_g.saturating_add(h);
                             self.open.push(Reverse((f, h, next_idx)));
                         }
