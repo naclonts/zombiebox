@@ -102,7 +102,9 @@ enum ZbObjectiveKind {
     ZB_OBJECTIVE_DEAD = 3,
     ZB_OBJECTIVE_EXPLORE = 4,
     ZB_OBJECTIVE_READ_DIRECTORY = 5,
-    ZB_OBJECTIVE_REACH_STATION = 6
+    ZB_OBJECTIVE_REACH_STATION = 6,
+    ZB_OBJECTIVE_DEFEND_FORT = 7,
+    ZB_OBJECTIVE_FORT_BREATHER = 8
 };
 
 enum ZbActionMode {
@@ -257,6 +259,7 @@ ZbAction *zb_action_v2_create_scenario(uint64_t seed, const char *id);
 ZbAction *zb_action_v2_create(uint64_t seed);
 ZbAction *zb_action_v2_create_county(uint64_t seed);
 ZbAction *zb_action_v2_create_rain_trial(uint64_t seed);
+ZbAction *zb_action_v2_create_fort_defense(uint64_t seed);
 void zb_action_v2_destroy(ZbAction *run);
 /* Suspend the run between display callbacks and discard all latched input. */
 void zb_action_v2_reset_clock(ZbAction *run);
@@ -309,6 +312,9 @@ uint16_t zb_action_rifle_ammo(const ZbAction *run);
 uint64_t zb_action_frame_audio(const ZbAction *run, uint32_t *cues, size_t capacity, size_t *written);
 
 bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
+/* Siege status bytes: wave, total_waves, breather_secs, defenders_alive,
+ * defenders_total, flags (bit 0: active wave, bit 1: siege active, bit 2: victory). */
+bool zb_action_siege_status(const ZbAction *run, uint8_t out[6]);
 
 #ifdef __cplusplus
 }

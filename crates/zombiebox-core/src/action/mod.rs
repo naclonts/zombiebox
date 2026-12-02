@@ -7,6 +7,7 @@ pub mod audio;
 pub mod block;
 pub mod county;
 mod elements;
+pub mod fort;
 pub mod groups;
 mod objectives;
 mod precipitation;
@@ -14,6 +15,7 @@ pub mod prop_catalog;
 pub mod props;
 pub mod readables;
 mod robot;
+pub mod siege;
 mod thermal;
 pub mod types;
 pub mod vehicles;
@@ -26,11 +28,18 @@ pub use elements::{
     ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE,
     ROCKET_HEAT_PULSE, ThermalProfile,
 };
+pub use fort::{
+    CardinalSide, FORT_CACHE_ID_BASE, FORT_SIZE, FortBlueprint, FortCacheSpec, FortGate,
+    FortLayout, FortPostRole, FortPostSpec, KEEP_OFFSET, KEEP_SIZE,
+};
 pub use precipitation::RainTrial;
 pub use prop_catalog::{PropCover, PropDef, PropId};
 pub use props::{CellAttachment, PropAnchor, PropFacing, PropSpan, PropState, PropView};
 pub use readables::{ReadableId, readable_text};
 pub use robot::{RobotBehavior, RobotCommand, RobotMode, RobotView};
+pub use siege::{
+    FORT_DEFENSE_WAVES, MAX_CONCURRENT_SIEGE_MONSTERS, SiegeController, SiegePhase, WaveSpec,
+};
 pub use types::*;
 pub use vehicles::{
     ControlMode, MotorcycleCrashKind, MotorcycleInput, MotorcyclePhase, MotorcycleView, MountedHud,
@@ -49,11 +58,13 @@ use crate::spatial::{
     TerrainSample, move_kinematic_with_horizontal_vel, resolve_actor_support, resolve_tile_support,
     select_grounded_support, semantic_floor_for_body, support_normal_at,
 };
-use crate::{District, House, Position, World};
+use crate::world::scavengers::{SiteKey, SitePlan};
+use crate::{CHUNK_SIZE, District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 pub(crate) use block::BirchContent;
 use block::{ResidentialBlock, SupplyCache};
-use county::CountyStage;
+use county::{CountyStage, DefenderSpec, DefenseConfig};
+use groups::RegionKey;
 use objectives::Objective;
 #[cfg(test)]
 use objectives::ObjectiveDef;
@@ -749,6 +760,7 @@ pub struct ActionGame {
     vehicles: Vehicles,
     ai: AiSystem,
     robot: Robot,
+    robot_enabled: bool,
     events: Vec<ActionEvent>,
     noises: Vec<NoiseEvent>,
     outcome: ActionOutcome,
@@ -765,9 +777,96 @@ pub struct ActionGame {
     readable_id: ReadableId,
     read_open: bool,
     objective: Option<Objective>,
+    fort_layout: Option<FortLayout>,
+    siege: Option<SiegeController>,
     rain_trial: bool,
     sprinkler_active: bool,
     sprinkler_route: Vec<Tile3D>,
+}
+
+fn fort_defender_specs(layout: &FortLayout) -> Vec<DefenderSpec> {
+    layout
+        .defender_posts
+        .iter()
+        .enumerate()
+        .map(|(slot, post)| {
+            let initial_loot = match slot {
+                // F0 North & South Gate: Shotgun (4/16) + Pistol (8/24) + Axe + 1 medkit
+                0 | 1 => vec![
+                    CacheLoot {
+                        weapon: Some(Weapon::Shotgun),
+                        shotgun_ammo: 20,
+                        medkits: 1,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Pistol),
+                        pistol_ammo: 32,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Axe),
+                        ..CacheLoot::default()
+                    },
+                ],
+                // F0 Courtyard Flex: Assault Rifle (24/72) + Axe + 1 medkit
+                2 => vec![
+                    CacheLoot {
+                        weapon: Some(Weapon::AssaultRifle),
+                        rifle_ammo: 96,
+                        medkits: 1,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Axe),
+                        ..CacheLoot::default()
+                    },
+                ],
+                // F1 North & East Overlook: Assault Rifle (24/72) + Pistol (8/24) + Axe + 1 medkit
+                3 | 4 => vec![
+                    CacheLoot {
+                        weapon: Some(Weapon::AssaultRifle),
+                        rifle_ammo: 96,
+                        medkits: 1,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Pistol),
+                        pistol_ammo: 32,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Axe),
+                        ..CacheLoot::default()
+                    },
+                ],
+                // F1 South/West Overlook (and any extra slot): Pistol (8/40) + Shotgun (4/16) + Axe + 1 medkit
+                _ => vec![
+                    CacheLoot {
+                        weapon: Some(Weapon::Pistol),
+                        pistol_ammo: 48,
+                        medkits: 1,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Shotgun),
+                        shotgun_ammo: 20,
+                        ..CacheLoot::default()
+                    },
+                    CacheLoot {
+                        weapon: Some(Weapon::Axe),
+                        ..CacheLoot::default()
+                    },
+                ],
+            };
+            DefenderSpec {
+                post: post.tile,
+                facing: post.facing,
+                floor_role: post.floor_role,
+                initial_loot,
+            }
+        })
+        .collect()
 }
 
 impl ActionGame {
@@ -876,6 +975,7 @@ impl ActionGame {
             vehicles,
             ai: AiSystem::new(),
             robot,
+            robot_enabled: true,
             events: Vec::new(),
             noises: Vec::new(),
             outcome: ActionOutcome::Playing,
@@ -892,6 +992,8 @@ impl ActionGame {
             readable_id: ReadableId::CountyDirectory,
             read_open: false,
             objective: None,
+            fort_layout: None,
+            siege: None,
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route: Vec::new(),
@@ -899,6 +1001,145 @@ impl ActionGame {
         game.sync_county_blueprint_props();
         game.sync_county_blueprint_readables();
         game
+    }
+
+    /// Launch the Fort Defense scenario on a seed-driven procedural county.
+    pub fn fort_defense(seed: u64) -> Result<Self, &'static str> {
+        Self::fort_defense_with_world(World::new(seed))
+    }
+
+    /// Launch the Fort Defense scenario using a prebuilt county `World`.
+    pub fn fort_defense_with_world(world: World) -> Result<Self, &'static str> {
+        let seed = world.seed();
+        let (mut county, wake_spawn, mut monsters) = CountyStage::new_with_options(&world, seed, true);
+        let (origin, foundation_z) = fort::find_fort_site(&world, &county, wake_spawn.pos())?;
+        let fort_center = Position::new(origin.x + fort::FORT_SIZE / 2, origin.y + fort::FORT_SIZE / 2);
+        county.sync_active_window(&world, fort_center, &mut monsters);
+        monsters.clear();
+
+        let initial_player_spawn = Tile3D::new(origin.x + 9, origin.y + 10, 0);
+        let layout = fort::stamp_fort(
+            &mut county,
+            &world,
+            origin,
+            foundation_z,
+            initial_player_spawn.center(),
+            initial_player_spawn.floor,
+        );
+
+        let defender_specs = fort_defender_specs(&layout);
+        let fort_region = RegionKey::from_chunk(
+            layout.center.x.div_euclid(CHUNK_SIZE),
+            layout.center.y.div_euclid(CHUNK_SIZE),
+        );
+        let fort_home = SitePlan::custom(
+            SiteKey::Legacy(BuildingUid::from_coords(layout.origin.x, layout.origin.y, 0)),
+            layout.keep_doors[0],
+            layout.defender_posts.iter().map(|p| p.tile).collect(),
+        );
+        let defense_config = DefenseConfig {
+            fort_min: layout.bounds.0,
+            fort_max: layout.bounds.1,
+            posts: layout
+                .defender_posts
+                .iter()
+                .map(|p| (p.tile, p.facing, p.floor_role))
+                .collect(),
+            resupply_caches: layout.shared_resupply_cache_ids(),
+            breather_active: true,
+            active_threats: Vec::new(),
+        };
+        county.install_fort_defenders(
+            fort_region,
+            fort_home,
+            &defender_specs,
+            defense_config,
+            false,
+        );
+
+        let player = Pose {
+            position: layout.player_spawn.center(),
+            facing: Vec2::new(0.0, -1.0),
+            floor: layout.player_spawn.floor,
+        };
+        let (pz, psup, _) = resolve_tile_support(&county, layout.player_spawn);
+        let player_body = BodyState::from_pose_2d(player.position, player.facing, pz, psup);
+        county.update_visibility(player.position, player.floor);
+
+        let mut inventory = Inventory::for_new_run();
+        if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") != Some("1") {
+            inventory.owned_mask |= Weapon::Axe.bit() | Weapon::Pistol.bit();
+            let pistol_slot = Weapon::Pistol.slot();
+            inventory.mag[pistol_slot] = weapon_spec(Weapon::Pistol).mag_capacity;
+            inventory.reserve[pistol_slot] = 24;
+            inventory.equipped = Some(Weapon::Pistol);
+            inventory.medkits = 1;
+        } else {
+            inventory.medkits = inventory.medkits.max(1);
+        }
+
+        let siege = SiegeController::fort_defense(seed, &layout, &county);
+        let stage = Stage::County(Box::new(county));
+        let robot = Robot::disabled(player, player_body);
+        let mut game = Self {
+            seed,
+            world,
+            stage,
+            tick: 0,
+            elements: Default::default(),
+            player,
+            player_body,
+            fall_peak_z: None,
+            player_knockback: Vec2::ZERO,
+            health: PLAYER_MAX_HEALTH,
+            max_health: PLAYER_MAX_HEALTH,
+            hurt_iframes: 0,
+            footstep_timer: 0,
+            drop_recovery_ticks: 0,
+            stair_cooldown: 0,
+            must_leave_stair: None,
+            last_stair_travel_up: false,
+            quiet_walking: false,
+            aim_explicit: false,
+            view_pitch: 0.0,
+            view_direct: false,
+            inventory,
+            monsters: Vec::new(),
+            zombies_total: siege.active_wave_total(),
+            next_monster_id: 1u64 << 63,
+            projectiles: Vec::new(),
+            next_proj_id: 1,
+            active_blasts: Vec::new(),
+            next_blast_id: 1,
+            vehicles: Vehicles::default(),
+            ai: AiSystem::new(),
+            robot,
+            robot_enabled: false,
+            events: Vec::new(),
+            noises: Vec::new(),
+            outcome: ActionOutcome::Playing,
+            prop_anchors: Vec::new(),
+            prop_opened: Default::default(),
+            prop_hp: Default::default(),
+            prop_tile_index: Default::default(),
+            prop_revision: 0,
+            blueprint_prop_cursor: 0,
+            blueprint_readable_cursor: 0,
+            pending_blueprint_props: Vec::new(),
+            pending_blueprint_readables: Vec::new(),
+            readable_fixtures: Vec::new(),
+            readable_id: ReadableId::CountyDirectory,
+            read_open: false,
+            objective: None,
+            fort_layout: Some(layout),
+            siege: Some(siege),
+            rain_trial: false,
+            sprinkler_active: false,
+            sprinkler_route: Vec::new(),
+        };
+        game.sync_county_blueprint_props();
+        game.sync_county_blueprint_readables();
+        Ok(game)
     }
 
     pub fn residential(seed: u64) -> Self {
@@ -1042,6 +1283,7 @@ impl ActionGame {
             vehicles: Vehicles::default(),
             ai: AiSystem::new(),
             robot,
+            robot_enabled: true,
             events: Vec::new(),
             noises: Vec::new(),
             outcome: ActionOutcome::Playing,
@@ -1058,6 +1300,8 @@ impl ActionGame {
             readable_id: ReadableId::BirchDirectory,
             read_open: false,
             objective: Some(objective),
+            fort_layout: None,
+            siege: None,
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route,
@@ -1124,7 +1368,7 @@ impl ActionGame {
 
     pub fn command_robot(&mut self, command: RobotCommand) -> bool {
         let robot = self.robot();
-        if self.outcome != ActionOutcome::Playing || robot.health == 0 {
+        if !self.robot_enabled || self.outcome != ActionOutcome::Playing || robot.health == 0 {
             return false;
         }
         let on_foot = self.control_mode() == ControlMode::OnFoot;
@@ -1177,6 +1421,10 @@ impl ActionGame {
     }
 
     fn sync_robot_region(&mut self) {
+        if !self.robot_enabled {
+            self.robot.set_active(false);
+            return;
+        }
         let view = self.robot();
         let tile = Tile3D::from_vec2(view.pose.position, view.pose.floor);
         let active = match &self.stage {
@@ -1184,6 +1432,56 @@ impl ActionGame {
             Stage::Residential(_) => true,
         };
         self.robot.set_active(active);
+    }
+
+    pub fn is_fort_defense(&self) -> bool {
+        self.fort_layout.is_some()
+    }
+
+    pub fn fort_layout(&self) -> Option<&FortLayout> {
+        self.fort_layout.as_ref()
+    }
+
+    pub fn siege(&self) -> Option<&SiegeController> {
+        self.siege.as_ref()
+    }
+
+    /// Living and total fort defender counts (`(alive, total)`).
+    pub fn fort_defender_counts(&self) -> (u8, u8) {
+        match &self.stage {
+            Stage::County(county) => county.fort_defender_counts(),
+            Stage::Residential(_) => (0, 0),
+        }
+    }
+
+    /// Current siege / wave-defense HUD snapshot (`None` outside siege scenarios).
+    pub fn siege_hud(&self) -> Option<SiegeHud> {
+        let siege = self.siege.as_ref()?;
+        let (defenders_alive, defenders_total) = self.fort_defender_counts();
+        Some(siege.hud(defenders_alive, defenders_total))
+    }
+
+    /// Compact 6-byte siege HUD status shared by `ZBF9` and `zb_action_siege_status`:
+    /// `[wave, total_waves, breather_secs, defenders_alive, defenders_total, flags]`.
+    pub fn siege_status(&self) -> [u8; 6] {
+        let Some(hud) = self.siege_hud() else {
+            return [0; 6];
+        };
+        let mut flags = 0x02u8; // bit 1: siege scenario active
+        if hud.active_wave {
+            flags |= 0x01; // bit 0: active wave
+        }
+        if self.outcome == ActionOutcome::Won {
+            flags |= 0x04; // bit 2: victory
+        }
+        [
+            hud.wave,
+            hud.total_waves,
+            hud.breather_secs,
+            hud.defenders_alive,
+            hud.defenders_total,
+            flags,
+        ]
     }
 
     pub fn mode(&self) -> ActionMode {
@@ -1287,7 +1585,9 @@ impl ActionGame {
             return None;
         }
         let destination = self.teleport(target)?;
-        self.robot = Self::spawn_robot(&self.stage, self.player, self.player_body);
+        if self.robot_enabled {
+            self.robot = Self::spawn_robot(&self.stage, self.player, self.player_body);
+        }
         Some(destination)
     }
 
@@ -1562,7 +1862,7 @@ impl ActionGame {
             &mut self.monsters,
             &mut self.events,
             &mut self.noises,
-            Some(&mut self.robot),
+            self.robot_enabled.then_some(&mut self.robot),
             &projectile_humans,
         );
         self.player_body.velocity += blast_impulse;
@@ -1598,19 +1898,21 @@ impl ActionGame {
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
-        if let Some(intent) = self.robot.step(
-            &combat,
-            &mut self.ai.pathfinder,
-            self.player,
-            self.player_body,
-            &self.monsters,
-            &self.noises,
-            self.seed,
-            self.tick,
-        ) && let Some(target) = self
-            .monsters
-            .iter_mut()
-            .find(|monster| monster.id == intent.target)
+        if self.robot_enabled
+            && let Some(intent) = self.robot.step(
+                &combat,
+                &mut self.ai.pathfinder,
+                self.player,
+                self.player_body,
+                &self.monsters,
+                &self.noises,
+                self.seed,
+                self.tick,
+            )
+            && let Some(target) = self
+                .monsters
+                .iter_mut()
+                .find(|monster| monster.id == intent.target)
         {
             damage_monster(
                 target,
@@ -1637,7 +1939,7 @@ impl ActionGame {
             self.tick,
             &mut self.events,
             &mut self.noises,
-            Some(&mut self.robot),
+            self.robot_enabled.then_some(&mut self.robot),
         );
 
         // Any collapses from monster/bloater destruction.
@@ -1731,22 +2033,27 @@ impl ActionGame {
             for (id, damage) in human_damage { county.damage_scavenger(id, damage); }
         }
 
-        // 11. Compact dead (non-swelling) monsters and check outcome.
+        // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
         if let Stage::County(county) = &mut self.stage {
             county.record_road_pack_losses(&self.monsters);
         }
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
+
+        if self.health > 0 {
+            self.step_siege();
+        }
 
         let objective_complete = self.objective.as_mut().is_some_and(|objective| {
             objective.settled(self.player, &self.monsters, |uid| {
                 self.prop_hp.get(&uid) == Some(&0)
             })
         });
+        let siege_victory = self.siege.as_ref().is_some_and(SiegeController::is_victory);
 
         if self.health == 0 {
             self.outcome = ActionOutcome::Dead;
             self.events.push(ActionEvent::Died);
-        } else if objective_complete {
+        } else if objective_complete || siege_victory {
             self.outcome = ActionOutcome::Won;
             self.events.push(ActionEvent::Won);
         }
@@ -1756,93 +2063,347 @@ impl ActionGame {
             .update_visibility(self.player.position, self.player.floor);
     }
 
+    fn step_siege(&mut self) {
+        let (Some(siege), Some(layout), Stage::County(county)) =
+            (&mut self.siege, &self.fort_layout, &mut self.stage)
+        else {
+            return;
+        };
+        siege.step(
+            layout,
+            county,
+            &mut self.monsters,
+            self.player,
+            self.tick,
+            &mut self.zombies_total,
+        );
+    }
+
     fn step_scavenger_combat(&mut self) {
         let people = match &self.stage {
             Stage::County(county) => county.local_scavengers(self.player.position),
             _ => return,
         };
+        const MAX_COMBAT_CANDIDATES: usize = 12;
+        const AXE_MAX_DZ: f32 = 0.78;
+        const FLAME_MAX_DZ: f32 = 0.90;
+        const WEAPON_PRIORITY: [Weapon; Weapon::COUNT] = [
+            Weapon::AssaultRifle,
+            Weapon::Pistol,
+            Weapon::Shotgun,
+            Weapon::Flamethrower,
+            Weapon::RocketLauncher,
+            Weapon::Axe,
+        ];
+        const FIREARM_RELOAD_ORDER: [Weapon; 5] = [
+            Weapon::AssaultRifle,
+            Weapon::Pistol,
+            Weapon::Shotgun,
+            Weapon::Flamethrower,
+            Weapon::RocketLauncher,
+        ];
+        let max_scan_range =
+            weapon_spec(Weapon::RocketLauncher).range + weapons::UPPER_WINDOW_EXTRA_RANGE + 0.6;
+        let max_scan_range_sq = max_scan_range * max_scan_range;
+
         for person in &people {
             let mut inventory = person.inventory.clone();
             let mut hp = person.hp;
             let mut local_events = Vec::new();
             inventory.tick_timers(&mut local_events);
-            inventory.try_use_medkit_3d(&mut hp, 6, person.pose.position.extend(person.base_z), person.pose.floor, &mut local_events, &mut self.noises);
-            weapons::append_scavenger_events(person.id, person.pose.position.extend(person.base_z), local_events, &mut self.events);
-            let target = self.monsters.iter().filter(|m| m.is_targetable() && m.floor == person.pose.floor)
-                .min_by(|a,b| a.pos.distance(person.pose.position).total_cmp(&b.pos.distance(person.pose.position)))
-                .map(|m| (m.pos, m.body.position.z + m.spec().height * 0.5));
-            if let Some((target, target_z)) = target {
-                let delta = target - person.pose.position;
-                let distance = delta.length();
-                let weapon = [Weapon::AssaultRifle, Weapon::Pistol, Weapon::Shotgun, Weapon::Flamethrower, Weapon::RocketLauncher, Weapon::Axe]
-                    .into_iter().find(|w| inventory.has_weapon(*w) && distance <= weapon_spec(*w).range
-                        && (*w == Weapon::Axe || inventory.mag[w.slot()] > 0 || inventory.reserve[w.slot()] > 0));
-                if let Some(w) = weapon {
-                    inventory.select_weapon(w, &mut Vec::new());
-                } else if inventory.equipped.is_some_and(|w| w != Weapon::Axe
-                    && inventory.mag[w.slot()] == 0 && inventory.reserve[w.slot()] == 0) {
-                    if inventory.has_weapon(Weapon::Axe) { inventory.select_weapon(Weapon::Axe, &mut Vec::new()); }
-                    else { inventory.equipped = None; inventory.reload = None; }
+            inventory.try_use_medkit_3d(
+                &mut hp,
+                6,
+                person.pose.position.extend(person.base_z),
+                person.pose.floor,
+                &mut local_events,
+                &mut self.noises,
+            );
+            weapons::append_scavenger_events(
+                person.id,
+                person.pose.position.extend(person.base_z),
+                local_events,
+                &mut self.events,
+            );
+
+            let mut neutrals = Vec::with_capacity(people.len() + 2);
+            neutrals.push(actors::CombatTarget::player(
+                self.player,
+                self.player_body.position,
+                PLAYER_SHAPE.radius,
+            ));
+            neutrals.extend(
+                people
+                    .iter()
+                    .filter(|other| other.id != person.id)
+                    .map(|other| {
+                        actors::CombatTarget::scavenger(
+                            other.id,
+                            other.pose,
+                            other.pose.position.extend(other.base_z),
+                        )
+                    }),
+            );
+            if let Some(robot) = actors::CombatTarget::robot(&self.robot) {
+                neutrals.push(robot);
+            }
+
+            let person_foot3 = person.pose.position.extend(person.base_z);
+            let scan_origin = person_foot3.with_z(person.base_z + WEAPON_MUZZLE_HEIGHT);
+            let mut candidates: Vec<(f32, usize)> = self
+                .monsters
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, m)| {
+                    if !m.is_targetable() {
+                        return None;
+                    }
+                    let target_point = m
+                        .body
+                        .position
+                        .with_z(m.body.position.z + m.spec().height * 0.5);
+                    let d_sq = (target_point - scan_origin).length_squared();
+                    (d_sq <= max_scan_range_sq).then_some((d_sq, idx))
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            candidates.truncate(MAX_COMBAT_CANDIDATES);
+
+            let mut chosen: Option<(Option<Weapon>, Vec2, f32, Vec3)> = None;
+            for &(_, idx) in &candidates {
+                let m = &self.monsters[idx];
+                let target_point = m
+                    .body
+                    .position
+                    .with_z(m.body.position.z + m.spec().height * 0.5);
+                let downward_from_upper =
+                    person.pose.floor > 0 && target_point.z < person.base_z - 0.30;
+                let muzzle_height = if downward_from_upper {
+                    weapons::UPPER_LEDGE_MUZZLE_HEIGHT
+                } else {
+                    WEAPON_MUZZLE_HEIGHT
+                };
+                let muzzle = person_foot3.with_z(person.base_z + muzzle_height);
+                let aim = target_point - muzzle;
+                let dist3 = aim.length();
+                if dist3 <= 0.01 {
+                    continue;
                 }
-                let reach = inventory.equipped.map_or(weapons::UNARMED_SHOVE_RANGE, |w| weapon_spec(w).range);
-                let direction = delta.normalized();
-                let muzzle = person.pose.position.extend(person.base_z + WEAPON_MUZZLE_HEIGHT);
-                let target_point = target.extend(target_z);
-                let mut neutrals = Vec::with_capacity(people.len() + 2);
-                neutrals.push(actors::CombatTarget::player(self.player, self.player_body.position, PLAYER_SHAPE.radius));
-                neutrals.extend(people.iter().filter(|other| other.id != person.id).map(|other| {
-                    actors::CombatTarget::scavenger(other.id, other.pose, other.pose.position.extend(other.base_z))
-                }));
-                if let Some(robot) = actors::CombatTarget::robot(&self.robot) { neutrals.push(robot); }
+                let aim_dir3 = aim * (1.0 / dist3);
+                let horiz = m.pos - person.pose.position;
+                let direction = if horiz.length_squared() > 1e-6 {
+                    horiz.normalized()
+                } else {
+                    person.pose.facing.normalized()
+                };
+                let dz_feet = (m.body.position.z - person.base_z).abs();
+                let check_dist = (dist3 - m.radius() - 0.04).max(0.02);
+
                 // Predict against the same supported 3D bodies used by shot resolution.
-                let mut neutral = weapons::human_segment_hit(&neutrals, muzzle, target_point, 0.0).is_some();
-                if inventory.equipped == Some(Weapon::Flamethrower) {
-                    // The stream heats an area beyond the chosen infected, so also
-                    // check its full reach and width before committing fuel.
-                    let direction_3d = (target_point - muzzle).normalized();
-                    let end = muzzle + direction_3d * reach;
-                    neutral |= weapons::human_segment_hit(&neutrals, muzzle, end, 0.8).is_some();
+                if weapons::human_segment_hit(&neutrals, muzzle, target_point, 0.0).is_some() {
+                    continue;
                 }
-                if inventory.equipped == Some(Weapon::RocketLauncher) {
-                    let blast = weapons::ROCKET_BLAST_RADIUS + 1.0;
-                    neutral |= person.pose.position.extend(person.base_z).distance(target_point) < blast
-                        || neutrals.iter().any(|other| {
-                            let closest_z = target_point.z.clamp(other.foot.z, other.foot.z + other.shape.height);
-                            let closest = other.foot.xy().extend(closest_z);
-                            closest.distance(target_point) < blast + other.shape.radius
-                        });
+
+                let mut los_clear: Option<bool> = None;
+                let mut default_clear: Option<bool> = None;
+                let check_los = |cache: &mut Option<bool>| -> bool {
+                    *cache.get_or_insert_with(|| {
+                        self.stage
+                            .raycast_filtered(
+                                Ray3::new(muzzle, aim_dir3),
+                                check_dist,
+                                QueryFilter::LINE_OF_SIGHT,
+                            )
+                            .is_none()
+                    })
+                };
+                let check_default = |cache: &mut Option<bool>| -> bool {
+                    *cache.get_or_insert_with(|| {
+                        self.stage
+                            .raycast(Ray3::new(muzzle, aim_dir3), check_dist)
+                            .is_none()
+                    })
+                };
+
+                let mut picked_weapon: Option<Weapon> = None;
+                for w in WEAPON_PRIORITY {
+                    if !inventory.has_weapon(w) {
+                        continue;
+                    }
+                    if w != Weapon::Axe
+                        && inventory.mag[w.slot()] == 0
+                        && inventory.reserve[w.slot()] == 0
+                    {
+                        continue;
+                    }
+                    let spec = weapon_spec(w);
+                    let extra_range = if downward_from_upper
+                        && matches!(
+                            w,
+                            Weapon::Pistol
+                                | Weapon::Shotgun
+                                | Weapon::AssaultRifle
+                                | Weapon::RocketLauncher
+                        ) {
+                        weapons::UPPER_WINDOW_EXTRA_RANGE
+                    } else {
+                        0.0
+                    };
+                    if dist3 > spec.range + extra_range {
+                        continue;
+                    }
+                    match w {
+                        Weapon::Axe => {
+                            if dz_feet > AXE_MAX_DZ || !check_default(&mut default_clear) {
+                                continue;
+                            }
+                        }
+                        Weapon::Flamethrower => {
+                            if dz_feet > FLAME_MAX_DZ {
+                                continue;
+                            }
+                            // The stream heats an area beyond the chosen infected, so also
+                            // check its full reach and width before committing fuel.
+                            let end = muzzle + aim_dir3 * spec.range;
+                            if weapons::human_segment_hit(&neutrals, muzzle, end, 0.8).is_some()
+                                || !check_default(&mut default_clear)
+                            {
+                                continue;
+                            }
+                        }
+                        Weapon::RocketLauncher => {
+                            let blast = weapons::ROCKET_BLAST_RADIUS + 1.0;
+                            let danger_close = person_foot3.distance(target_point) < blast
+                                || neutrals.iter().any(|other| {
+                                    let closest_z = target_point
+                                        .z
+                                        .clamp(other.foot.z, other.foot.z + other.shape.height);
+                                    let closest = other.foot.xy().extend(closest_z);
+                                    closest.distance(target_point) < blast + other.shape.radius
+                                });
+                            if danger_close || !check_default(&mut default_clear) {
+                                continue;
+                            }
+                        }
+                        Weapon::Pistol | Weapon::Shotgun | Weapon::AssaultRifle => {
+                            if !check_los(&mut los_clear) {
+                                continue;
+                            }
+                        }
+                    }
+                    picked_weapon = Some(w);
+                    break;
                 }
-                let aim = target.extend(target_z) - muzzle;
-                let blocked = self.stage.raycast(Ray3::new(muzzle, aim.normalized()), aim.length())
-                    .is_some_and(|hit| hit.distance < aim.length() - 0.1);
-                if distance <= reach && distance > 0.01 && !neutral && !blocked {
-                    let pose = Pose { facing: direction, ..person.pose };
-                    let (_, support, _) = resolve_actor_support(&self.stage, pose.position, pose.floor);
-                    let body = BodyState::from_pose_2d(pose.position, direction, person.base_z, support);
-                    let pitch = (target_z - muzzle.z).atan2(distance);
-                    let mut combat = StageWithProps { stage: &mut self.stage, anchors: &self.prop_anchors,
-                        tile_index: &self.prop_tile_index, hp: &mut self.prop_hp, terrain_version: &mut self.prop_revision };
-                    let cooldown_before = inventory.fire_cooldown;
-                    weapons::scavenger_fire_3d(person.id, &mut combat, &mut inventory, pose, body, pitch, &neutrals,
-                        &mut self.monsters, &mut self.projectiles, &mut self.next_proj_id, self.seed, self.tick,
-                        &mut self.events, &mut self.noises);
-                    if cooldown_before == 0 && inventory.fire_cooldown > 0 {
-                        if let Stage::County(county) = &mut self.stage {
-                            county.mark_scavenger_firing(person.id, self.tick, direction);
-                            if inventory.equipped == Some(Weapon::Flamethrower) { county.mark_scavenger_flame(person.id, self.tick); }
+
+                if let Some(w) = picked_weapon {
+                    chosen = Some((Some(w), direction, muzzle_height, aim_dir3));
+                    break;
+                }
+
+                if dist3 <= weapons::UNARMED_SHOVE_RANGE
+                    && dz_feet <= AXE_MAX_DZ
+                    && check_default(&mut default_clear)
+                {
+                    let no_usable_weapon = !WEAPON_PRIORITY.iter().any(|&w| {
+                        inventory.has_weapon(w)
+                            && (w == Weapon::Axe
+                                || inventory.mag[w.slot()] > 0
+                                || inventory.reserve[w.slot()] > 0)
+                    });
+                    if no_usable_weapon {
+                        chosen = Some((None, direction, muzzle_height, aim_dir3));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((weapon_opt, direction, muzzle_height, aim_dir3)) = chosen {
+                if let Some(w) = weapon_opt {
+                    inventory.select_weapon(w, &mut Vec::new());
+                } else {
+                    inventory.equipped = None;
+                    inventory.reload = None;
+                }
+                let pose = Pose {
+                    facing: direction,
+                    ..person.pose
+                };
+                let (_, support, _) =
+                    resolve_actor_support(&self.stage, pose.position, pose.floor);
+                let body =
+                    BodyState::from_pose_2d(pose.position, direction, person.base_z, support);
+                let mut combat = StageWithProps {
+                    stage: &mut self.stage,
+                    anchors: &self.prop_anchors,
+                    tile_index: &self.prop_tile_index,
+                    hp: &mut self.prop_hp,
+                    terrain_version: &mut self.prop_revision,
+                };
+                let cooldown_before = inventory.fire_cooldown;
+                weapons::scavenger_fire_3d(
+                    person.id,
+                    &mut combat,
+                    &mut inventory,
+                    pose,
+                    body,
+                    muzzle_height,
+                    aim_dir3,
+                    &neutrals,
+                    &mut self.monsters,
+                    &mut self.projectiles,
+                    &mut self.next_proj_id,
+                    self.seed,
+                    self.tick,
+                    &mut self.events,
+                    &mut self.noises,
+                );
+                if cooldown_before == 0 && inventory.fire_cooldown > 0 {
+                    if let Stage::County(county) = &mut self.stage {
+                        county.mark_scavenger_firing(person.id, self.tick, direction);
+                        if inventory.equipped == Some(Weapon::Flamethrower) {
+                            county.mark_scavenger_flame(person.id, self.tick);
                         }
                     }
                 }
-            } else if inventory.equipped.is_some_and(|weapon| {
-                weapon != Weapon::Axe && inventory.mag[weapon.slot()] == 0
-            }) {
-                // Reload between threats, using the same timer and cues.
-                let mut reload_events = Vec::new();
-                inventory.try_start_reload(&mut reload_events);
-                weapons::append_scavenger_events(person.id, person.pose.position.extend(person.base_z), reload_events, &mut self.events);
+            } else {
+                if inventory.equipped.is_some_and(|w| {
+                    w != Weapon::Axe
+                        && inventory.mag[w.slot()] == 0
+                        && inventory.reserve[w.slot()] == 0
+                }) {
+                    if inventory.has_weapon(Weapon::Axe) {
+                        inventory.select_weapon(Weapon::Axe, &mut Vec::new());
+                    } else {
+                        inventory.equipped = None;
+                        inventory.reload = None;
+                    }
+                }
+                // Top off any partially spent firearm with reserve ammo during lulls.
+                if inventory.reload.is_none() {
+                    let mut reload_events = Vec::new();
+                    if inventory.can_reload() {
+                        inventory.try_start_reload(&mut reload_events);
+                    } else if let Some(w) = FIREARM_RELOAD_ORDER.into_iter().find(|&w| {
+                        inventory.has_weapon(w)
+                            && inventory.mag[w.slot()] < weapon_spec(w).mag_capacity
+                            && inventory.reserve[w.slot()] > 0
+                    }) {
+                        inventory.select_weapon(w, &mut Vec::new());
+                        inventory.try_start_reload(&mut reload_events);
+                    }
+                    weapons::append_scavenger_events(
+                        person.id,
+                        person_foot3,
+                        reload_events,
+                        &mut self.events,
+                    );
+                }
             }
             if let Stage::County(county) = &mut self.stage {
-                county.with_scavenger_state(person.id, |health, held| { *health = hp; *held = inventory; });
+                county.with_scavenger_state(person.id, |health, held| {
+                    *health = hp;
+                    *held = inventory;
+                });
             }
         }
     }
@@ -3762,22 +4323,54 @@ impl ActionGame {
             }
             None => (0, 0, 0),
         };
-        let caches_total = self.stage.caches().len().min(u8::MAX as usize) as u8;
-        let caches_found = self
-            .stage
-            .caches()
-            .iter()
-            .filter(|c| c.opened)
-            .count()
-            .min(u8::MAX as usize) as u8;
+        let (caches_total, caches_found) = if let Some(layout) = &self.fort_layout {
+            let total = layout.caches.len().min(u8::MAX as usize) as u8;
+            let stage_caches = self.stage.caches();
+            let found = layout
+                .caches
+                .iter()
+                .filter(|spec| {
+                    stage_caches
+                        .iter()
+                        .find(|c| c.id == spec.id)
+                        .is_some_and(|c| c.opened)
+                })
+                .count()
+                .min(u8::MAX as usize) as u8;
+            (total, found)
+        } else {
+            let total = self.stage.caches().len().min(u8::MAX as usize) as u8;
+            let found = self
+                .stage
+                .caches()
+                .iter()
+                .filter(|c| c.opened)
+                .count()
+                .min(u8::MAX as usize) as u8;
+            (total, found)
+        };
+        let siege = self.siege_hud();
         let objective_kind = match self.outcome {
             ActionOutcome::Won => ObjectiveKind::Won,
             ActionOutcome::Dead => ObjectiveKind::Dead,
             ActionOutcome::Playing => match &self.objective {
                 Some(objective) => objective.hud(),
-                None if self.inventory.owned_mask == 0 => ObjectiveKind::Scavenge,
-                None => ObjectiveKind::Explore,
+                None => match &self.siege {
+                    Some(controller) => controller.objective_kind(),
+                    None if self.is_fort_defense() => ObjectiveKind::FortBreather,
+                    None if self.inventory.owned_mask == 0 => ObjectiveKind::Scavenge,
+                    None => ObjectiveKind::Explore,
+                },
             },
+        };
+        let alive_monsters = self
+            .monsters
+            .iter()
+            .filter(|m| m.is_alive() || m.is_swelling())
+            .count();
+        let zombie_count = match &self.siege {
+            Some(controller) => controller.remaining_wave_threats(alive_monsters),
+            None => self.monsters.iter().filter(|m| m.is_alive()).count(),
         };
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
 
@@ -3808,7 +4401,7 @@ impl ActionGame {
             reload_progress: self.inventory.reload_progress_pct(),
             medkits: self.inventory.medkits,
             can_heal: self.inventory.can_heal(self.health, self.max_health),
-            zombie_count: self.monsters.iter().filter(|m| m.is_alive()).count(),
+            zombie_count,
             zombies_total: self.zombies_total,
             caches_found,
             caches_total,
@@ -3833,6 +4426,7 @@ impl ActionGame {
             player_pos: p_tile.pos(),
             district: self.current_district(),
             mounted: self.vehicles.mounted_hud(),
+            siege,
         }
     }
 

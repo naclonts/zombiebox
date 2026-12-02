@@ -18,6 +18,19 @@ pub(crate) struct SitePlan {
     walkable: BTreeSet<Tile3D>,
     stairs: BTreeSet<(Tile3D, Tile3D)>,
 }
+
+impl SitePlan {
+    pub(crate) fn custom(key: SiteKey, entrance: Tile3D, shelter_slots: Vec<Tile3D>) -> Self {
+        Self {
+            key,
+            entrance,
+            shelter_slots,
+            search_points: Vec::new(),
+            walkable: BTreeSet::new(),
+            stairs: BTreeSet::new(),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct TripRoute {
     pub waypoints: Vec<Tile3D>,

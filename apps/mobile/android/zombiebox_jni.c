@@ -58,6 +58,13 @@ JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createRainTrialV2(
     return (jlong)(intptr_t)zb_action_v2_create_rain_trial((uint64_t)seed);
 }
 
+JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_createFortDefenseV2(
+    JNIEnv *env, jclass type, jlong seed) {
+    (void)env;
+    (void)type;
+    return (jlong)(intptr_t)zb_action_v2_create_fort_defense((uint64_t)seed);
+}
+
 JNIEXPORT void JNICALL Java_game_zombiebox_mobile_NativeGame_destroyV2(
     JNIEnv *env, jclass type, jlong handle) {
     (void)env;
@@ -312,5 +319,15 @@ JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_environment(
     zb_action_environment((ZbAction *)(intptr_t)handle, b);
     uint64_t value = 0;
     for (int i = 0; i < 8; ++i) value |= (uint64_t)b[i] << (8 * i);
+    return (jlong)value;
+}
+
+JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_siegeStatus(
+    JNIEnv *env, jclass type, jlong handle) {
+    (void)env; (void)type;
+    uint8_t b[6] = {0};
+    zb_action_siege_status((const ZbAction *)(intptr_t)handle, b);
+    uint64_t value = 0;
+    for (int i = 0; i < 6; ++i) value |= (uint64_t)b[i] << (8 * i);
     return (jlong)value;
 }

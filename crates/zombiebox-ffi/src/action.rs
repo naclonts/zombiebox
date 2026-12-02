@@ -476,6 +476,14 @@ pub extern "C" fn zb_action_v2_create_rain_trial(seed: u64) -> *mut ZbAction {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn zb_action_v2_create_fort_defense(seed: u64) -> *mut ZbAction {
+    match ActionGame::fort_defense(seed) {
+        Ok(game) => Box::into_raw(Box::new(ZbAction::with_game(game))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Return the embedded catalog as a process-lifetime UTF-8 C string.
 #[unsafe(no_mangle)]
 pub extern "C" fn zb_scenario_catalog_json() -> *const std::ffi::c_char {
@@ -508,6 +516,7 @@ pub unsafe extern "C" fn zb_action_v2_create_scenario(
             Err(_) => std::ptr::null_mut(),
         },
         Some(ScenarioBackend::Rain) => zb_action_v2_create_rain_trial(seed),
+        Some(ScenarioBackend::FortDefense) => zb_action_v2_create_fort_defense(seed),
         None => std::ptr::null_mut(),
     }
 }
@@ -614,6 +623,23 @@ pub unsafe extern "C" fn zb_action_environment(run: *const ZbAction, out: *mut u
     }
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 8);
+    }
+    true
+}
+
+/// Read the six-byte siege HUD status (`wave, total_waves, breather_secs,
+/// defenders_alive, defenders_total, flags`); non-siege runs return zeroes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_siege_status(run: *const ZbAction, out: *mut u8) -> bool {
+    let Some(run) = (unsafe { run.as_ref() }) else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    let status = run.game.siege_status();
+    unsafe {
+        std::ptr::copy_nonoverlapping(status.as_ptr(), out, 6);
     }
     true
 }
@@ -905,6 +931,33 @@ mod tests {
     fn legacy_frame_output_size_stays_reserved_compatible() {
         assert_eq!(std::mem::size_of::<ZbActionFrameOutput>(), 40);
         assert_eq!(std::mem::size_of::<ZbActionFrameOutputV3>(), 48);
+    }
+
+    #[test]
+    fn fort_defense_scenario_and_siege_status_ffi() {
+        let id = std::ffi::CString::new("fort-defense").unwrap();
+        let fort = unsafe { zb_action_v2_create_scenario(42, id.as_ptr()) };
+        assert!(!fort.is_null());
+
+        let mut status = [0u8; 6];
+        assert!(unsafe { zb_action_siege_status(fort, status.as_mut_ptr()) });
+        assert_eq!(status[0], 1);
+        assert_eq!(status[1], 5);
+        assert!(status[2] > 0);
+        assert_eq!(status[3], 6);
+        assert_eq!(status[4], 6);
+        assert_eq!(status[5], 0x02);
+
+        assert!(!unsafe { zb_action_siege_status(std::ptr::null(), status.as_mut_ptr()) });
+        assert!(!unsafe { zb_action_siege_status(fort, std::ptr::null_mut()) });
+        unsafe { zb_action_v2_destroy(fort) };
+
+        let birch = zb_action_v2_create(42);
+        assert!(!birch.is_null());
+        status = [0xff; 6];
+        assert!(unsafe { zb_action_siege_status(birch, status.as_mut_ptr()) });
+        assert_eq!(status, [0; 6]);
+        unsafe { zb_action_v2_destroy(birch) };
     }
 }
 

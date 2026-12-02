@@ -6,10 +6,12 @@ mod schedule;
 
 use super::{CacheClaimant, CountyStage};
 use crate::action::ai::Pathfinder;
+use crate::action::fort::FortPostRole;
 use crate::action::groups::{GroupId, GroupMemberId, GroupRoster, RegionKey};
 use crate::action::weapons::Inventory;
 use crate::action::{
-    CacheId, CombatWorld, DT, Pose, SurvivorView, Tile3D, TileObstruction, Vec2, Weapon,
+    BuildingId, CacheId, CacheLoot, CombatWorld, DT, Pose, SurvivorView, Tile3D, TileObstruction,
+    Vec2, Weapon,
 };
 use crate::spatial::resolve_actor_support;
 use crate::world::scavengers::{
@@ -21,10 +23,35 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MOVE_SPEED: f32 = 4.16;
 const SEARCH_TICKS: u64 = 120;
+const RESUPPLY_SEARCH_TICKS: u64 = SEARCH_TICKS / 4;
+const DEFEND_SEARCH_BUDGET: usize = 2;
 const DECISION_TICKS: u64 = 300;
 const DETAIL_ENTER_DISTANCE: f32 = 40.0;
 const DETAIL_EXIT_DISTANCE: f32 = 52.0;
 const DETAIL_LIMIT: usize = 24;
+
+#[derive(Clone, Debug)]
+pub(in crate::action) struct DefenderSpec {
+    pub post: Tile3D,
+    pub facing: Vec2,
+    pub floor_role: FortPostRole,
+    pub initial_loot: Vec<CacheLoot>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::action) struct DefenseConfig {
+    pub fort_min: Position,
+    pub fort_max: Position,
+    pub posts: Vec<(Tile3D, Vec2, FortPostRole)>,
+    pub resupply_caches: Vec<CacheId>,
+    pub breather_active: bool,
+    pub active_threats: Vec<Tile3D>,
+}
+
+pub(super) enum GroupDuty {
+    Scavenge,
+    Defend(DefenseConfig),
+}
 
 #[derive(Clone)]
 struct Human {
@@ -34,6 +61,7 @@ struct Human {
     cargo: Supplies,
     route: Vec<Tile3D>,
     goal: Option<Tile3D>,
+    resupply_cache: Option<CacheId>,
     retry_at: u64,
     search_at: Option<u64>,
     firing_until: u64,
@@ -45,6 +73,7 @@ struct Human {
 }
 
 struct Group {
+    duty: GroupDuty,
     home: SitePlan,
     sites: BTreeMap<SiteKey, SitePlan>,
     site_routes: BTreeMap<SiteKey, Vec<Tile3D>>,
@@ -67,9 +96,9 @@ struct Group {
     successes: BTreeMap<CacheId, u32>,
 }
 
-#[derive(Default)]
 pub(super) struct Population {
     now: u64,
+    auto_activate_regions: bool,
     groups: BTreeMap<RegionKey, Group>,
     activated: BTreeSet<RegionKey>,
     pathfinder: Pathfinder,
@@ -77,6 +106,12 @@ pub(super) struct Population {
     detailed: BTreeSet<GroupMemberId>,
     door_events: Vec<Tile3D>,
     door_close_requests: Vec<Tile3D>,
+}
+
+impl Default for Population {
+    fn default() -> Self {
+        Self::new(true)
+    }
 }
 
 #[derive(Clone)]
@@ -90,33 +125,138 @@ pub(in crate::action) struct ScavengerTarget {
 }
 
 impl Population {
+    pub(super) fn new(auto_activate_regions: bool) -> Self {
+        Self {
+            now: 0,
+            auto_activate_regions,
+            groups: BTreeMap::new(),
+            activated: BTreeSet::new(),
+            pathfinder: Pathfinder::default(),
+            schedule: schedule::Schedule::default(),
+            detailed: BTreeSet::new(),
+            door_events: Vec::new(),
+            door_close_requests: Vec::new(),
+        }
+    }
+
+    pub(super) fn install_fort_defenders(
+        &mut self,
+        region: RegionKey,
+        home: SitePlan,
+        specs: &[DefenderSpec],
+        mut config: DefenseConfig,
+    ) {
+        if config.posts.is_empty() {
+            config.posts = specs
+                .iter()
+                .map(|spec| (spec.post, spec.facing, spec.floor_role))
+                .collect();
+        }
+        let id = GroupId::Scavengers(region);
+        let tick = self.now;
+        let roster = GroupRoster::new(id, specs.len(), |member_id| {
+            let spec = &specs[member_id.slot as usize];
+            let mut inventory = Inventory::new();
+            for &loot in &spec.initial_loot {
+                let _ = inventory.accept_loot(loot);
+            }
+            let facing = if spec.facing.length_squared() > 1e-4 {
+                spec.facing.normalized()
+            } else {
+                Vec2::new(0.0, -1.0)
+            };
+            Human {
+                pose: Pose {
+                    position: spec.post.center(),
+                    facing,
+                    floor: spec.post.floor,
+                },
+                hp: 6,
+                inventory,
+                cargo: Supplies::default(),
+                route: Vec::new(),
+                goal: None,
+                resupply_cache: None,
+                retry_at: tick,
+                search_at: None,
+                firing_until: 0,
+                last_flame: None,
+                speed: 0.0,
+                last_tick: tick,
+                door_wait_until: 0,
+                door_to_close: None,
+            }
+        });
+        let focus = Position::new(
+            (config.fort_min.x + config.fort_max.x) / 2,
+            (config.fort_min.y + config.fort_max.y) / 2,
+        );
+        self.activated.insert(region);
+        self.groups.insert(
+            region,
+            Group {
+                duty: GroupDuty::Defend(config),
+                home,
+                sites: BTreeMap::new(),
+                site_routes: BTreeMap::new(),
+                searched_sites: BTreeSet::new(),
+                site_progress: BTreeMap::new(),
+                scouting_site: None,
+                search_index: 0,
+                routes: BTreeMap::new(),
+                roster,
+                stock: Supplies::default(),
+                lost: Supplies::default(),
+                target: None,
+                returning: false,
+                next_decision: tick.saturating_add(1),
+                depleted: BTreeSet::new(),
+                completed_trips: 0,
+                collector_slot: 0,
+                escort_slot: None,
+                fatigue: 0,
+                successes: BTreeMap::new(),
+            },
+        );
+        self.schedule.insert(schedule::Deadline {
+            tick: tick.saturating_add(1),
+            district: region,
+            member: GroupMemberId { group: id, slot: 0 },
+        });
+        self.select_detailed(focus);
+    }
+
     fn select_detailed(&mut self, focus: Position) {
         let focus = Vec2::new(focus.x as f32 + 0.5, focus.y as f32 + 0.5);
-        let mut candidates: Vec<_> = self
-            .groups
-            .values()
-            .flat_map(|group| {
-                group
-                    .roster
-                    .iter()
-                    .map(move |(id, human)| (group, id, human))
-            })
-            .filter_map(|(_group, id, human)| {
+        let mut detailed = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for group in self.groups.values() {
+            let is_defender = matches!(group.duty, GroupDuty::Defend(_));
+            for (id, human) in group.roster.iter() {
+                if human.hp == 0 {
+                    continue;
+                }
+                if is_defender {
+                    // Keep garrison defenders detailed regardless of player distance so they
+                    // keep fighting even if the player kites outside DETAIL_EXIT_DISTANCE.
+                    detailed.insert(id);
+                    continue;
+                }
                 let distance = human.pose.position.distance(focus);
                 let limit = if self.detailed.contains(&id) {
                     DETAIL_EXIT_DISTANCE
                 } else {
                     DETAIL_ENTER_DISTANCE
                 };
-                (human.hp > 0 && distance <= limit).then_some((distance, id))
-            })
-            .collect();
+                if distance <= limit {
+                    candidates.push((distance, id));
+                }
+            }
+        }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        self.detailed = candidates
-            .into_iter()
-            .take(DETAIL_LIMIT)
-            .map(|(_, id)| id)
-            .collect();
+        let remaining = DETAIL_LIMIT.saturating_sub(detailed.len());
+        detailed.extend(candidates.into_iter().take(remaining).map(|(_, id)| id));
+        self.detailed = detailed;
     }
     fn activate(&mut self, world: &World, focus: Position, tick: u64) {
         let side = CHUNK_SIZE * crate::action::groups::REGION_SIDE_CHUNKS;
@@ -178,6 +318,7 @@ impl Population {
                 cargo: Supplies::default(),
                 route: Vec::new(),
                 goal: None,
+                resupply_cache: None,
                 retry_at: tick,
                 search_at: None,
                 firing_until: 0,
@@ -204,6 +345,7 @@ impl Population {
         self.groups.insert(
             region,
             Group {
+                duty: GroupDuty::Scavenge,
                 home,
                 sites,
                 site_routes,
@@ -242,7 +384,9 @@ impl Population {
         hazards: &BTreeSet<Tile3D>,
     ) {
         self.now = tick;
-        self.activate(world, focus, tick);
+        if self.auto_activate_regions {
+            self.activate(world, focus, tick);
+        }
         self.select_detailed(focus);
         self.pathfinder.set_human_hazards(hazards);
         if !hazards.is_empty() {
@@ -262,7 +406,10 @@ impl Population {
             };
             let key = event.district;
             let group = self.groups.get(&key).expect("scheduled group exists");
-            let next = if group.target.is_none() && group.next_decision > event.tick {
+            let next = if matches!(group.duty, GroupDuty::Scavenge)
+                && group.target.is_none()
+                && group.next_decision > event.tick
+            {
                 group.next_decision
             } else {
                 event.tick.saturating_add(1)
@@ -315,6 +462,19 @@ impl Population {
                 }
                 true
             });
+            if matches!(group.duty, GroupDuty::Defend(_)) {
+                step_defend_group(
+                    stage,
+                    &mut self.pathfinder,
+                    &self.detailed,
+                    &mut self.door_events,
+                    group,
+                    tick,
+                    hazards,
+                    &fleeing,
+                );
+                continue;
+            }
             if group.target.is_none() && tick >= group.next_decision {
                 // Select from living members on each dispatch. Reserve the first
                 // survivor as a holder, including after casualties.
@@ -861,6 +1021,531 @@ impl Population {
     }
 }
 
+#[inline]
+fn low_ammo_threshold(weapon: Weapon) -> u16 {
+    match weapon {
+        Weapon::Axe => 0,
+        Weapon::Pistol => 16,
+        Weapon::Shotgun => 8,
+        Weapon::AssaultRifle => 48,
+        Weapon::Flamethrower => 60,
+        Weapon::RocketLauncher => 2,
+    }
+}
+
+#[inline]
+fn loot_ammo_for(loot: CacheLoot, weapon: Weapon) -> u16 {
+    match weapon {
+        Weapon::Axe => 0,
+        Weapon::Pistol => loot.pistol_ammo,
+        Weapon::Shotgun => loot.shotgun_ammo,
+        Weapon::RocketLauncher => loot.rockets,
+        Weapon::Flamethrower => loot.flame_fuel,
+        Weapon::AssaultRifle => loot.rifle_ammo,
+    }
+}
+
+fn critically_low(inventory: &Inventory, hp: u8) -> bool {
+    if hp <= 3 && inventory.medkits == 0 {
+        return true;
+    }
+    let mut owns_firearm = false;
+    let mut total_firearm_ammo = 0u32;
+    for weapon in Weapon::ALL {
+        if weapon == Weapon::Axe || !inventory.has_weapon(weapon) {
+            continue;
+        }
+        owns_firearm = true;
+        let slot = weapon.slot();
+        total_firearm_ammo += u32::from(inventory.mag[slot]) + u32::from(inventory.reserve[slot]);
+    }
+    owns_firearm && total_firearm_ammo == 0
+}
+
+fn needs_top_off(inventory: &Inventory) -> bool {
+    if inventory.medkits == 0 {
+        return true;
+    }
+    for weapon in Weapon::ALL {
+        if weapon == Weapon::Axe || !inventory.has_weapon(weapon) {
+            continue;
+        }
+        let slot = weapon.slot();
+        let total = u16::from(inventory.mag[slot]).saturating_add(inventory.reserve[slot]);
+        if total < low_ammo_threshold(weapon) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cache_helps_defender(loot: CacheLoot, inventory: &Inventory, hp: u8) -> bool {
+    if (hp < 6 || inventory.medkits == 0) && loot.medkits > 0 {
+        return true;
+    }
+    for weapon in Weapon::ALL {
+        if weapon == Weapon::Axe || !inventory.has_weapon(weapon) {
+            continue;
+        }
+        let slot = weapon.slot();
+        let total = u16::from(inventory.mag[slot]).saturating_add(inventory.reserve[slot]);
+        if total < low_ammo_threshold(weapon) && loot_ammo_for(loot, weapon) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn tile_inside_fort(config: &DefenseConfig, tile: Tile3D) -> bool {
+    tile.x >= config.fort_min.x
+        && tile.x <= config.fort_max.x
+        && tile.y >= config.fort_min.y
+        && tile.y <= config.fort_max.y
+}
+
+#[inline]
+fn tile_on_fort_perimeter(config: &DefenseConfig, tile: Tile3D) -> bool {
+    tile.floor == 0
+        && tile_inside_fort(config, tile)
+        && (tile.x == config.fort_min.x
+            || tile.x == config.fort_max.x
+            || tile.y == config.fort_min.y
+            || tile.y == config.fort_max.y)
+}
+
+fn pick_breach_rally_tile(
+    stage: &CountyStage,
+    config: &DefenseConfig,
+    from: Vec2,
+    threat: Tile3D,
+    hazards: &BTreeSet<Tile3D>,
+) -> Option<Tile3D> {
+    let min_x = config.fort_min.x + 1;
+    let max_x = config.fort_max.x - 1;
+    let min_y = config.fort_min.y + 1;
+    let max_y = config.fort_max.y - 1;
+    let threat_pos = threat.center();
+    let mut best: Option<(f32, Tile3D)> = None;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let tile = Tile3D::new(x, y, 0);
+            if hazards.contains(&tile)
+                || !stage.is_walkable(tile, false)
+                || stage.obstruction(tile) != TileObstruction::Open
+            {
+                continue;
+            }
+            let d_threat = tile.center().distance(threat_pos);
+            if !(2.5..=4.5).contains(&d_threat) {
+                continue;
+            }
+            let d_from = tile.center().distance(from);
+            if best.is_none_or(|(best_d, _)| d_from < best_d) {
+                best = Some((d_from, tile));
+            }
+        }
+    }
+    best.map(|(_, tile)| tile)
+}
+
+fn pick_keep_interior_rally_tile(
+    stage: &CountyStage,
+    config: &DefenseConfig,
+    keep_id: BuildingId,
+    from: Vec2,
+    threat: Tile3D,
+    hazards: &BTreeSet<Tile3D>,
+) -> Option<Tile3D> {
+    let min_x = config.fort_min.x + 1;
+    let max_x = config.fort_max.x - 1;
+    let min_y = config.fort_min.y + 1;
+    let max_y = config.fort_max.y - 1;
+    let threat_pos = threat.center();
+    let mut best: Option<(f32, Tile3D)> = None;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let tile = Tile3D::new(x, y, 0);
+            if hazards.contains(&tile)
+                || !stage.is_walkable(tile, false)
+                || stage.obstruction(tile) != TileObstruction::Open
+            {
+                continue;
+            }
+            if stage.building_id(tile) != keep_id {
+                continue;
+            }
+            let d_threat = tile.center().distance(threat_pos);
+            if !(1.5..=3.8).contains(&d_threat) {
+                continue;
+            }
+            let d_from = tile.center().distance(from);
+            if best.is_none_or(|(best_d, _)| d_from < best_d) {
+                best = Some((d_from, tile));
+            }
+        }
+    }
+    best.map(|(_, tile)| tile)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_defend_group(
+    stage: &mut CountyStage,
+    pathfinder: &mut Pathfinder,
+    detailed: &BTreeSet<GroupMemberId>,
+    door_events: &mut Vec<Tile3D>,
+    group: &mut Group,
+    tick: u64,
+    hazards: &BTreeSet<Tile3D>,
+    fleeing: &BTreeSet<GroupMemberId>,
+) {
+    let GroupDuty::Defend(ref config) = group.duty else {
+        return;
+    };
+
+    let mut search_budget = DEFEND_SEARCH_BUDGET;
+    let mut claimed_targets: BTreeSet<CacheId> = group
+        .roster
+        .iter()
+        .filter_map(|(_, human)| (human.hp > 0).then_some(human.resupply_cache).flatten())
+        .collect();
+
+    // Identify the Keep building ID (if any) from the first KeepRampart post so F1
+    // rampart defenders maintain elevated overwatch while courtyard/approach targets
+    // exist, and only send one responder downstairs if threats are exclusively trapped
+    // inside the Keep F0 beneath the floor slab.
+    let keep_id = config
+        .posts
+        .iter()
+        .find(|(_, _, role)| *role == FortPostRole::KeepRampart)
+        .map_or(0, |(tile, _, _)| stage.building_id(*tile));
+    let mut keep_f0_threat: Option<Tile3D> = None;
+    let mut has_overwatch_threat = false;
+    if !config.breather_active && keep_id != 0 {
+        for &threat in &config.active_threats {
+            if threat.floor > 0 {
+                has_overwatch_threat = true;
+                break;
+            }
+            let under_keep_slab = stage.building_id(Tile3D::new(threat.x, threat.y, 1)) == keep_id;
+            if under_keep_slab {
+                keep_f0_threat.get_or_insert(threat);
+            } else {
+                has_overwatch_threat = true;
+            }
+        }
+    }
+    let keep_breach_responder_slot: Option<u8> = if !has_overwatch_threat && keep_f0_threat.is_some()
+    {
+        group
+            .roster
+            .iter()
+            .filter_map(|(id, human)| {
+                if human.hp == 0 {
+                    return None;
+                }
+                let (_, _, role) = *config.posts.get(id.slot as usize)?;
+                (role == FortPostRole::KeepRampart).then_some(id.slot)
+            })
+            .max()
+    } else {
+        None
+    };
+
+    group.roster.retain_mut(|id, human| {
+        if human.hp == 0 {
+            return false;
+        }
+        if fleeing.contains(&id) {
+            return true;
+        }
+        human.speed = 0.0;
+        human.last_tick = tick;
+        let Some(&(post_tile, post_facing, floor_role)) = config.posts.get(id.slot as usize) else {
+            return true;
+        };
+        if !detailed.contains(&id) {
+            return true;
+        }
+
+        let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+
+        // Priority 1 — Resupply from pooled stock or unprotected shared fort caches.
+        let mut desired_goal: Option<Tile3D> = None;
+        let want_resupply = (config.breather_active && needs_top_off(&human.inventory))
+            || critically_low(&human.inventory, human.hp);
+        if want_resupply {
+            group.stock.equip(&mut human.inventory);
+            let still_needs = (config.breather_active && needs_top_off(&human.inventory))
+                || critically_low(&human.inventory, human.hp);
+            if still_needs {
+                if let Some(cid) = human.resupply_cache {
+                    let valid = stage
+                        .preview_scavenger_cache(cid)
+                        .is_some_and(|loot| cache_helps_defender(loot, &human.inventory, human.hp))
+                        && stage
+                            .cache_tile_by_id(cid)
+                            .is_some_and(|tile| !hazards.contains(&tile));
+                    if !valid {
+                        claimed_targets.remove(&cid);
+                        human.resupply_cache = None;
+                        human.search_at = None;
+                    }
+                }
+                if human.resupply_cache.is_none() {
+                    let best_cache = config
+                        .resupply_caches
+                        .iter()
+                        .copied()
+                        .filter_map(|cid| {
+                            let loot = stage.preview_scavenger_cache(cid)?;
+                            if !cache_helps_defender(loot, &human.inventory, human.hp) {
+                                return None;
+                            }
+                            let tile = stage.cache_tile_by_id(cid)?;
+                            if hazards.contains(&tile) {
+                                return None;
+                            }
+                            let taken_by_other = claimed_targets.contains(&cid);
+                            let different_floor = tile.floor != human.pose.floor;
+                            let dist = human.pose.position.distance(tile.center());
+                            Some((taken_by_other, different_floor, dist, cid))
+                        })
+                        .min_by(|a, b| {
+                            a.0.cmp(&b.0)
+                                .then(a.1.cmp(&b.1))
+                                .then(a.2.total_cmp(&b.2))
+                                .then(a.3.cmp(&b.3))
+                        })
+                        .map(|(_, _, _, cid)| cid);
+                    if let Some(cid) = best_cache {
+                        human.resupply_cache = Some(cid);
+                        claimed_targets.insert(cid);
+                    }
+                }
+                if let Some(cid) = human.resupply_cache
+                    && let Some(cache_tile) = stage.cache_tile_by_id(cid)
+                {
+                    if at.floor == cache_tile.floor
+                        && human.pose.position.distance(cache_tile.center()) < 0.35
+                    {
+                        human.goal = Some(cache_tile);
+                        human.route.clear();
+                        if let Some(start) = human.search_at {
+                            if tick >= start + RESUPPLY_SEARCH_TICKS {
+                                if let Some(loot) =
+                                    stage.try_take_county_cache(cid, CacheClaimant::Scavenger, tick)
+                                {
+                                    let rem = human.inventory.accept_loot(loot);
+                                    group.stock.add_loot(rem);
+                                }
+                                claimed_targets.remove(&cid);
+                                human.resupply_cache = None;
+                                human.search_at = None;
+                                human.goal = None;
+                            }
+                        } else {
+                            human.search_at = Some(tick);
+                        }
+                        return true;
+                    }
+                    human.search_at = None;
+                    desired_goal = Some(cache_tile);
+                }
+            } else {
+                if let Some(cid) = human.resupply_cache.take() {
+                    claimed_targets.remove(&cid);
+                }
+                human.search_at = None;
+            }
+        } else {
+            if let Some(cid) = human.resupply_cache.take() {
+                claimed_targets.remove(&cid);
+            }
+            human.search_at = None;
+        }
+
+        // Priority 2 — Breach response inside the fort.
+        if desired_goal.is_none() && !config.breather_active {
+            match floor_role {
+                FortPostRole::PerimeterGround => {
+                    let post_pos = post_tile.center();
+                    let threat_near_post = config.active_threats.iter().any(|&t| {
+                        t.floor == 0 && t.center().distance(post_pos) <= 5.0
+                    });
+                    if !threat_near_post {
+                        let interior_breach = config
+                            .active_threats
+                            .iter()
+                            .copied()
+                            .filter(|&t| t.floor == 0 && tile_inside_fort(config, t))
+                            .min_by(|a, b| {
+                                a.center()
+                                    .distance(human.pose.position)
+                                    .total_cmp(&b.center().distance(human.pose.position))
+                            });
+                        if let Some(breach) = interior_breach {
+                            desired_goal = pick_breach_rally_tile(
+                                stage,
+                                config,
+                                human.pose.position,
+                                breach,
+                                hazards,
+                            );
+                        }
+                    }
+                }
+                FortPostRole::KeepRampart => {
+                    if keep_breach_responder_slot == Some(id.slot)
+                        && let Some(breach) = keep_f0_threat
+                    {
+                        desired_goal = pick_keep_interior_rally_tile(
+                            stage,
+                            config,
+                            keep_id,
+                            human.pose.position,
+                            breach,
+                            hazards,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Priority 3 — Hold assigned post.
+        let goal = desired_goal.unwrap_or(post_tile);
+        if at == goal && human.pose.position.distance(goal.center()) <= 0.35 {
+            human.goal = None;
+            human.route.clear();
+            if goal == post_tile && human.firing_until <= tick && post_facing.length_squared() > 1e-4
+            {
+                human.pose.facing = post_facing.normalized();
+            }
+            return true;
+        }
+
+        if human.goal != Some(goal) {
+            human.goal = Some(goal);
+            human.route.clear();
+            human.retry_at = tick;
+        }
+
+        if at == goal {
+            // Settle onto the center of the goal tile without A* repathing.
+            let delta = goal.center() - human.pose.position;
+            let mut position = human.pose.position;
+            stage.move_body(
+                &mut position,
+                human.pose.floor,
+                delta.clamp_length(MOVE_SPEED * DT),
+                0.25,
+                false,
+                false,
+            );
+            if !hazard_at_position(hazards, position, human.pose.floor)
+                && position.distance(human.pose.position) >= 0.001
+            {
+                human.speed = position.distance(human.pose.position) / DT;
+                human.pose.position = position;
+                if human.firing_until <= tick {
+                    human.pose.facing = delta.normalized();
+                }
+            }
+            return true;
+        }
+
+        if human.route.is_empty()
+            && tick >= human.retry_at
+            && search_budget > 0
+            && stage.contains_world_tile(at.pos())
+            && stage.contains_world_tile(goal.pos())
+        {
+            search_budget -= 1;
+            pathfinder.find_human_path(stage, at, goal, &mut human.route);
+            human.retry_at = tick + 20;
+        }
+
+        if human
+            .route
+            .first()
+            .is_some_and(|next| hazards.contains(next))
+        {
+            human.route.clear();
+            human.retry_at = tick + 20;
+        }
+
+        if let Some(next) = human.route.first().copied() {
+            if at.manhattan_2d(next) > 1 {
+                human.route.clear();
+                human.retry_at = tick;
+                return true;
+            }
+            if next.floor != human.pose.floor {
+                if local_stair_transition(stage, &mut human.pose, next) {
+                    human.route.remove(0);
+                } else {
+                    human.route.clear();
+                    human.retry_at = tick + 20;
+                }
+                return true;
+            }
+            if tick < human.door_wait_until {
+                return true;
+            }
+            if stage.contains_world_tile(next.pos())
+                && stage.obstruction(next) == TileObstruction::DoorClosed
+                && at.manhattan_2d(next) <= 1
+            {
+                // Never open the fort's outer perimeter gates from inside.
+                if tile_on_fort_perimeter(config, next) {
+                    human.route.clear();
+                    human.retry_at = tick + 20;
+                    return true;
+                }
+                if stage.open_scavenger_door(next) {
+                    human.door_wait_until = tick + 20;
+                    human.door_to_close = Some(next);
+                    door_events.push(next);
+                } else {
+                    human.route.clear();
+                    human.retry_at = tick + 20;
+                }
+                return true;
+            }
+            let delta = next.center() - human.pose.position;
+            let movement = delta.clamp_length(MOVE_SPEED * DT);
+            let mut position = human.pose.position;
+            if stage.contains_world_tile(at.pos()) && stage.contains_world_tile(next.pos()) {
+                stage.move_body(
+                    &mut position,
+                    human.pose.floor,
+                    movement,
+                    0.25,
+                    false,
+                    false,
+                );
+            }
+            if hazard_at_position(hazards, position, human.pose.floor) {
+                position = human.pose.position;
+            }
+            if position.distance(human.pose.position) < 0.001 {
+                human.route.clear();
+                human.retry_at = tick + 20;
+            } else {
+                human.speed = position.distance(human.pose.position) / DT;
+                human.pose.position = position;
+                if human.firing_until <= tick {
+                    human.pose.facing = delta.normalized();
+                }
+            }
+            if human.pose.position.distance(next.center()) < 0.08 && !human.route.is_empty() {
+                human.route.remove(0);
+            }
+        }
+        true
+    });
+}
+
 fn select_discovered_cache(
     stage: &CountyStage,
     world: &World,
@@ -984,12 +1669,70 @@ impl CountyStage {
             self.scavenger_remote_doors.remove(&tile);
         }
     }
+    fn cache_tile_by_id(&self, id: CacheId) -> Option<Tile3D> {
+        self.cache_index_by_id
+            .get(&id)
+            .and_then(|&index| self.caches.get(index))
+            .map(|cache| cache.pos)
+    }
+
     pub(in crate::action) fn install_scavengers(&mut self, world: &World, focus: Position) {
         let mut population = Population::default();
         population.activate(world, focus, 0);
         population.select_detailed(focus);
         self.scavengers = Some(population);
     }
+
+    pub(in crate::action) fn install_fort_defenders(
+        &mut self,
+        region: RegionKey,
+        home: SitePlan,
+        specs: &[DefenderSpec],
+        config: DefenseConfig,
+        auto_activate_regions: bool,
+    ) {
+        let population = self
+            .scavengers
+            .get_or_insert_with(|| Population::new(auto_activate_regions));
+        population.auto_activate_regions = auto_activate_regions;
+        population.install_fort_defenders(region, home, specs, config);
+    }
+
+    pub(in crate::action) fn update_fort_defense_context(
+        &mut self,
+        breather_active: bool,
+        threats: &[Tile3D],
+    ) {
+        let Some(population) = &mut self.scavengers else {
+            return;
+        };
+        for group in population.groups.values_mut() {
+            if let GroupDuty::Defend(ref mut config) = group.duty {
+                config.breather_active = breather_active;
+                config.active_threats.clear();
+                config.active_threats.extend_from_slice(threats);
+            }
+        }
+    }
+
+    pub(in crate::action) fn fort_defender_counts(&self) -> (u8, u8) {
+        let Some(population) = &self.scavengers else {
+            return (0, 0);
+        };
+        let mut alive = 0usize;
+        let mut total = 0usize;
+        for group in population.groups.values() {
+            if matches!(group.duty, GroupDuty::Defend(_)) {
+                alive += group.roster.iter().filter(|(_, human)| human.hp > 0).count();
+                total += group.roster.total_slots();
+            }
+        }
+        (
+            alive.min(usize::from(u8::MAX)) as u8,
+            total.min(usize::from(u8::MAX)) as u8,
+        )
+    }
+
     pub(in crate::action) fn activate_scavengers(
         &mut self,
         world: &World,
@@ -998,7 +1741,9 @@ impl CountyStage {
     ) {
         self.materialize_scavenger_doors();
         if let Some(population) = &mut self.scavengers {
-            population.activate(world, focus, tick);
+            if population.auto_activate_regions {
+                population.activate(world, focus, tick);
+            }
             population.select_detailed(focus);
         }
     }
@@ -1021,6 +1766,35 @@ impl CountyStage {
             self.scavengers = Some(population);
             (events, close)
         } else { (Vec::new(), Vec::new()) }
+    }
+    pub(in crate::action) fn local_scavenger_poses(&self) -> Vec<Pose> {
+        let Some(population) = &self.scavengers else {
+            return Vec::new();
+        };
+        population
+            .groups
+            .values()
+            .flat_map(|group| {
+                let is_defender = matches!(group.duty, GroupDuty::Defend(_));
+                group
+                    .roster
+                    .iter()
+                    .map(move |(id, human)| (is_defender, id, human))
+            })
+            .filter_map(|(is_defender, id, human)| {
+                if human.hp == 0 || !population.detailed.contains(&id) {
+                    return None;
+                }
+                if !is_defender
+                    && !self.contains_world_tile(
+                        Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+                    )
+                {
+                    return None;
+                }
+                Some(human.pose)
+            })
+            .collect()
     }
     pub(in crate::action) fn local_scavengers(&self, _listener: Vec2) -> Vec<ScavengerTarget> {
         let Some(population) = &self.scavengers else {
@@ -1232,7 +2006,7 @@ impl CountyStage {
                         super::super::SurvivorActivity::Searching
                     } else if human.goal.is_some() {
                         super::super::SurvivorActivity::Traveling
-                    } else if group.target.is_some() {
+                    } else if matches!(group.duty, GroupDuty::Defend(_)) || group.target.is_some() {
                         super::super::SurvivorActivity::Holding
                     } else {
                         super::super::SurvivorActivity::Resting

@@ -129,10 +129,11 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
 
     // Zero-allocation frame output and HUD diff state.
     private val frameOut = IntArray(14)
-    private val lastHudOut = IntArray(15)
+    private val lastHudOut = IntArray(17)
     private var hasLastHud = false
     private var currentRobotStatus = 0
     private var currentEnvironment = 0L
+    private var currentSiegeStatus = 0L
     private var controlKind = CONTROL_ON_FOOT
     private var recovering = false
     private val riding get() = controlKind == CONTROL_MOTORCYCLE
@@ -591,12 +592,14 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             if (!advance && handle != 0L) NativeGame.resetClockV2(handle)
             val robotStatus = if (ok) NativeGame.robotStatus(handle) else 0
             val environment = if (ok) NativeGame.environment(handle) else 0L
+            val siegeStatus = if (ok) NativeGame.siegeStatus(handle) else 0L
             Runs.main.post {
                 framePending = false
                 if (token == generation && ok) {
                     output.copyInto(frameOut, endIndex = frameOut.size)
                     currentRobotStatus = robotStatus
                     currentEnvironment = environment
+                    currentSiegeStatus = siegeStatus
                     currentInteractKind = (frameOut[6] ushr 16) and 0xff
                     val ridingHud = frameOut[11]
                     val nextControl = ridingHud and 0xff
@@ -632,6 +635,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
             currentRobotStatus != lastHudOut[11] ||
             currentEnvironment.toInt() != lastHudOut[12] ||
             (currentEnvironment ushr 32).toInt() != lastHudOut[13] ||
+            currentSiegeStatus.toInt() != lastHudOut[15] ||
+            (currentSiegeStatus ushr 32).toInt() != lastHudOut[16] ||
             frameOut[11] != lastHudOut[9] ||
             frameOut[12] != lastHudOut[10] ||
             fpsValue != lastEmittedFps
@@ -652,6 +657,8 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         lastHudOut[12] = currentEnvironment.toInt()
         lastHudOut[13] = (currentEnvironment ushr 32).toInt()
         lastHudOut[14] = frameOut[13]
+        lastHudOut[15] = currentSiegeStatus.toInt()
+        lastHudOut[16] = (currentSiegeStatus ushr 32).toInt()
         hasLastHud = true
         lastEmittedFps = fpsValue
         dispatcher.dispatchEvent(
@@ -1358,6 +1365,14 @@ internal class HudChangedEvent(surfaceId: Int, viewId: Int, private val words: I
 
         putInt("environmentLow", words[12])
         putInt("environmentHigh", words[13])
+        val siegeLo = words[15]
+        val siegeHi = words[16]
+        putInt("siegeWave", siegeLo and 0xff)
+        putInt("siegeTotalWaves", (siegeLo ushr 8) and 0xff)
+        putInt("siegeBreatherSecs", (siegeLo ushr 16) and 0xff)
+        putInt("siegeDefendersAlive", (siegeLo ushr 24) and 0xff)
+        putInt("siegeDefendersTotal", siegeHi and 0xff)
+        putInt("siegeFlags", (siegeHi ushr 8) and 0xff)
         val robot = words[11]
         putInt("robotHealth", robot and 0xff)
         putInt("robotMode", (robot ushr 8) and 0xff)

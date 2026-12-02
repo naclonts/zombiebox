@@ -81,6 +81,7 @@
   const btnInteract = $("btn-interact");
   const btnHeal = $("btn-heal");
   const btnReload = $("btn-reload");
+  const robotPanel = document.querySelector(".robot-panel");
   const slotButtons = [0, 1, 2, 3, 4, 5].map((i) => $("slot-" + i));
 
   const toastEl = $("action-toast");
@@ -635,12 +636,15 @@
   }
 
   function objectiveTextFor(hud) {
+    const isSiege = state.runMode === "fort-defense" || (hud.siegeFlags & 2) !== 0;
     if (state.runMode === "rain" && hud.objectiveKind !== 3) {
       return "Compare wet and sheltered crates";
     }
     switch (hud.objectiveKind) {
       case 2:
-        return "Station reached";
+        return isSiege
+          ? `Fort held — all ${hud.siegeTotalWaves || 5} waves cleared`
+          : "Station reached";
       case 3:
         return "Survivor lost";
       case 1:
@@ -651,6 +655,16 @@
         return scenarioCatalog.find((entry) => entry.id === state.runMode)?.objective_stages[0] || "Read the directory at the starter house";
       case 6:
         return scenarioCatalog.find((entry) => entry.id === state.runMode)?.objective_stages[1] || "Reach the fuel price sign at the gas station";
+      case 7: {
+        const wave = hud.siegeWave || 1;
+        const total = hud.siegeTotalWaves || 5;
+        return `Hold the fort — Wave ${wave}/${total} (${hud.zombies} left)`;
+      }
+      case 8: {
+        const wave = hud.siegeWave || 1;
+        const total = hud.siegeTotalWaves || 5;
+        return `Breather — Wave ${wave}/${total} in ${hud.siegeBreatherSecs}s · Resupply`;
+      }
       case 0:
       default:
         return hud.mode === 1
@@ -679,6 +693,15 @@
       const line = `${months[hud.weatherMonth]} ${hud.weatherDay} · ${time} · ${kinds[hud.weatherCode]} · ${hud.temperature} °C · ${wind}`;
       if (weatherLine.textContent !== line) weatherLine.textContent = line;
     }
+    const isSiege = state.runMode === "fort-defense" || (hud.siegeFlags & 2) !== 0;
+    const robotDisabled = isSiege;
+    if (robotPanel) {
+      robotPanel.hidden = robotDisabled;
+      if (robotDisabled) {
+        $("robot-commands").hidden = true;
+        $("robot-status").setAttribute("aria-expanded", "false");
+      }
+    }
     const robotMode = ROBOT_MODES[hud.robotMode] || "DEFENSE";
     const robotActivity = hud.robotHealth === 0
       ? "DISABLED"
@@ -686,6 +709,7 @@
     const robotScoutStatus = (hud.robotFlags & 2 ? " · ARRIVED" : "") +
       (hud.robotFlags & 4 ? " · THREAT" : "");
     $("robot-status").textContent = `ROBOT ${hud.robotHealth} · ${robotMode} · ${robotActivity}${robotScoutStatus}`;
+    btnAtlas.hidden = !scenarioSupportsAtlas(state.runMode);
     state.playerX = hud.playerX;
     state.playerY = hud.playerY;
     state.playerFloor = hud.floor;
@@ -730,6 +754,12 @@
     } else if (state.runMode === "rain") {
       hudEyebrow.textContent = "RAIN TRIAL";
       hudEyebrow.classList.remove("is-danger");
+    } else if (isSiege) {
+      const wave = hud.siegeWave || 1;
+      const total = hud.siegeTotalWaves || 5;
+      const prep = hud.objectiveKind === 8 && wave === 1 && (hud.siegeFlags & 1) === 0;
+      hudEyebrow.textContent = prep ? "FORT DEFENSE · PREP" : `FORT DEFENSE · WAVE ${wave}/${total}`;
+      hudEyebrow.classList.remove("is-danger");
     } else if (hud.mode === 0) {
       hudEyebrow.textContent = "BIRCH STREET";
       hudEyebrow.classList.remove("is-danger");
@@ -741,17 +771,28 @@
 
     hudObjective.textContent = objectiveTextFor(hud);
 
-    if (hud.mode === 0) {
+    if (hud.mode === 0 || (isSiege && hud.cachesTotal > 0)) {
       hudCaches.hidden = false;
       hudCaches.textContent = `CACHES ${hud.cachesFound}/${hud.cachesTotal}`;
     } else {
       hudCaches.hidden = true;
     }
 
-    hudThreats.textContent =
-      hud.mode === 1
-        ? `NEARBY: ${hud.zombies}`
-        : `INFECTED: ${hud.zombies}/${hud.zombiesTotal}`;
+    if (isSiege) {
+      const wave = hud.siegeWave || 1;
+      const total = hud.siegeTotalWaves || 5;
+      const activeWave = (hud.siegeFlags & 1) !== 0;
+      const phaseText = hud.objectiveKind === 8 && !activeWave
+        ? `IN ${hud.siegeBreatherSecs}s`
+        : `${hud.zombies} LEFT`;
+      hudThreats.textContent =
+        `WAVE ${wave}/${total} · ${phaseText} · ALLIES ${hud.siegeDefendersAlive}/${hud.siegeDefendersTotal}`;
+    } else {
+      hudThreats.textContent =
+        hud.mode === 1
+          ? `NEARBY: ${hud.zombies}`
+          : `INFECTED: ${hud.zombies}/${hud.zombiesTotal}`;
+    }
 
     const riding = hud.controlKind === 1;
     rideReadout.hidden = !riding;
@@ -805,6 +846,7 @@
     });
     const valid = validateSeed(seedInput.value) !== null;
     seedError.hidden = valid;
+    btnModalAtlas.hidden = !scenarioSupportsAtlas(state.setupMode);
     if (state.modalKind === "start") {
       const scenario = scenarioCatalog.find((item) => item.id === state.setupMode);
       btnPrimary.textContent = scenario?.action || "Start";
@@ -817,11 +859,17 @@
     return typeof mode === "string" && (scenarioCatalog.length === 0 || scenarioCatalog.some((item) => item.id === mode)) ? mode : "county";
   }
 
+  function scenarioSupportsAtlas(mode) {
+    const item = scenarioCatalog.find((entry) => entry.id === mode);
+    return item ? Boolean(item.atlas) : mode === "county";
+  }
+
   function scenarioLabel(mode, seed) {
     const item = scenarioCatalog.find((entry) => entry.id === mode);
     if (item && item.id !== "county" && item.id !== "birch" && item.id !== "rain") return item.title.toUpperCase() + (item.seed_label ? ` · SEED ${seed}` : "");
     if (mode === "rain") return `RAIN TRIAL · SEED ${seed}`;
     if (mode === "birch") return "BIRCH STREET · RESIDENTIAL BLOCK";
+    if (mode === "fort-defense") return `FORT DEFENSE · SEED ${seed}`;
     return `PROCEDURAL COUNTY · SEED ${seed}`;
   }
 
@@ -838,6 +886,7 @@
     const showSetupHeading = kind !== "start";
     setupHeading.hidden = !showSetupHeading;
     btnNewRun.hidden = kind !== "paused";
+    btnModalAtlas.hidden = !scenarioSupportsAtlas(state.setupMode);
 
     if (kind === "start") {
       modalTitle.textContent = "Zombiebox";
@@ -850,9 +899,16 @@
       btnPrimary.textContent = "Resume";
     } else if (kind === "won") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
-      modalTitle.textContent = "Station Reached";
-      modalCopy.textContent =
-        "You reached the gas station. Start another run or explore the procedural county.";
+      if (state.runMode === "fort-defense") {
+        const waves = state.hud?.siegeTotalWaves || 5;
+        modalTitle.textContent = "Fort Held";
+        modalCopy.textContent =
+          `You survived all ${waves} waves with your allied defenders. Replay this seed or try a new one.`;
+      } else {
+        modalTitle.textContent = "Station Reached";
+        modalCopy.textContent =
+          "You reached the gas station. Start another run or explore the procedural county.";
+      }
       btnPrimary.textContent = "Play again";
     } else if (kind === "read") {
       modalEyebrow.textContent = "READABLE";
@@ -861,9 +917,15 @@
       btnPrimary.textContent = "Close";
     } else if (kind === "dead") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
-      modalTitle.textContent = "Survivor Lost";
-      modalCopy.textContent =
-        "The dusk claimed you. Adjust your scenario or seed and drop back in.";
+      if (state.runMode === "fort-defense") {
+        modalTitle.textContent = "Fort Fallen";
+        modalCopy.textContent =
+          "The horde overwhelmed the compound. Adjust your seed and hold the line again.";
+      } else {
+        modalTitle.textContent = "Survivor Lost";
+        modalCopy.textContent =
+          "The dusk claimed you. Adjust your scenario or seed and drop back in.";
+      }
       btnPrimary.textContent = "Try again";
     } else {
       modalEyebrow.textContent = "HOST CONNECTION";
@@ -986,20 +1048,21 @@
       view.getUint8(0) !== 0x5a ||
       view.getUint8(1) !== 0x42 ||
       view.getUint8(2) !== 0x46 ||
-      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35 && view.getUint8(3) !== 0x36 && view.getUint8(3) !== 0x37 && view.getUint8(3) !== 0x38)
+      (view.getUint8(3) !== 0x32 && view.getUint8(3) !== 0x33 && view.getUint8(3) !== 0x34 && view.getUint8(3) !== 0x35 && view.getUint8(3) !== 0x36 && view.getUint8(3) !== 0x37 && view.getUint8(3) !== 0x38 && view.getUint8(3) !== 0x39)
     ) {
       throw new Error("Invalid ZBF frame header");
     }
 
     const fw = view.getUint16(4, true);
     const fh = view.getUint16(6, true);
-    const isV8 = view.getUint8(3) === 0x38;
+    const isV9 = view.getUint8(3) === 0x39;
+    const isV8 = view.getUint8(3) === 0x38 || isV9;
     const isV7 = view.getUint8(3) === 0x37 || isV8;
     const isV6 = view.getUint8(3) === 0x36 || isV7;
     const isV5 = view.getUint8(3) === 0x35 || isV6;
     const isV4 = view.getUint8(3) === 0x34 || isV5;
     const isV3 = view.getUint8(3) === 0x33 || isV4;
-    const headerSize = isV7 ? 88 : isV6 ? 86 : isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
+    const headerSize = isV9 ? 94 : isV7 ? 88 : isV6 ? 86 : isV5 ? 78 : isV4 ? 76 : isV3 ? 72 : 64;
     const needed = headerSize + fw * fh * 4;
     if (buf.byteLength < needed) {
       throw new Error("Truncated ZBF pixel buffer");
@@ -1084,6 +1147,12 @@
       robotMode: isV4 ? view.getUint8(73) : 0,
       robotBehavior: isV4 ? view.getUint8(74) : 0,
       robotFlags: isV4 ? view.getUint8(75) : 0,
+      siegeWave: isV9 ? view.getUint8(88) : 0,
+      siegeTotalWaves: isV9 ? view.getUint8(89) : 0,
+      siegeBreatherSecs: isV9 ? view.getUint8(90) : 0,
+      siegeDefendersAlive: isV9 ? view.getUint8(91) : 0,
+      siegeDefendersTotal: isV9 ? view.getUint8(92) : 0,
+      siegeFlags: isV9 ? view.getUint8(93) : 0,
     };
     return hud;
   }
@@ -1170,7 +1239,7 @@
       `&ax=${ax.toFixed(4)}&ay=${ay.toFixed(4)}` +
       `&lyaw=${lookYaw.toFixed(5)}&lpitch=${lookPitch.toFixed(5)}` +
       `&flags=${flags}&weapon=${selectWeapon}&advance=${advance ? 1 : 0}` +
-      `&camera=${state.cameraMode}&frame_version=8` +
+      `&camera=${state.cameraMode}&frame_version=9` +
       (advance && input.robotCommands.length ? `&robot_command=${input.robotCommands.shift()}` : "") +
       `&control_kind=${state.controlMode}` +
       `&steer=${state.controlMode ? mx.toFixed(4) : "0"}` +
@@ -1268,9 +1337,11 @@
       state.runId = String(created.id);
       state.runSeed = String(created.seed);
       state.runMode = scenarioMode(mode);
+      state.setupMode = state.runMode;
       state.started = true;
       state.dead = false;
       state.hud = null;
+      btnAtlas.hidden = !scenarioSupportsAtlas(state.runMode);
       resetFpsWindow();
       hudFps.textContent = "-- FPS";
       state.playerX = created.x ?? 0;
@@ -1695,6 +1766,8 @@
     }
 
     if (k === "m" && !e.repeat) {
+      const activeMode = state.playing ? state.runMode : state.setupMode;
+      if (!scenarioSupportsAtlas(activeMode)) return;
       e.preventDefault();
       openAtlas();
       return;

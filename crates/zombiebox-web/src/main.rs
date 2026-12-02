@@ -64,6 +64,7 @@ struct Session {
 }
 
 struct ActionSession {
+    scenario_id: String,
     game: ActionGame,
     renderer: Option<Presentation>,
     last_frame: Option<u64>,
@@ -81,9 +82,26 @@ struct ActionSession {
     audio: zombiebox_core::FrameAudio,
 }
 
+#[cfg(test)]
+fn default_scenario_id(game: &ActionGame) -> &'static str {
+    match game.mode() {
+        ActionMode::BirchStreet => "birch",
+        ActionMode::County if game.is_rain_trial() => "rain",
+        ActionMode::County if game.is_fort_defense() => "fort-defense",
+        ActionMode::County => "county",
+    }
+}
+
 impl ActionSession {
+    #[cfg(test)]
     fn new(game: ActionGame) -> Self {
+        let scenario_id = default_scenario_id(&game);
+        Self::with_scenario(game, scenario_id)
+    }
+
+    fn with_scenario(game: ActionGame, scenario_id: impl Into<String>) -> Self {
         Self {
+            scenario_id: scenario_id.into(),
             game,
             renderer: None,
             last_frame: None,
@@ -782,6 +800,14 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
                 return response_conn(422, "text/plain", message.as_bytes(), keep_alive);
             }
         },
+        ScenarioBackend::FortDefense => {
+            match ActionGame::fort_defense_with_world(state.county_world(seed)) {
+                Ok(game) => game,
+                Err(message) => {
+                    return response_conn(422, "text/plain", message.as_bytes(), keep_alive);
+                }
+            }
+        }
         ScenarioBackend::County => ActionGame::county_with_world(state.county_world(seed)),
     };
 
@@ -810,8 +836,11 @@ fn handle_action_create(body: &[u8], state: &mut HostState, keep_alive: bool) ->
     }
 
     let id = state.alloc_id();
-    let json = action_run_json(id, &game, false, snapped);
-    state.action_sessions.insert(id, ActionSession::new(game));
+    let scenario_id = selected.id.as_str();
+    let json = action_run_json(id, scenario_id, &game, false, snapped);
+    state
+        .action_sessions
+        .insert(id, ActionSession::with_scenario(game, scenario_id));
     state.action_order.push_back(id);
     response_conn(201, "application/json", json.as_bytes(), keep_alive)
 }
@@ -877,6 +906,7 @@ fn handle_action_teleport(
         let session = &state.action_sessions[&id];
         session.game.mode() == ActionMode::County
             && !session.game.is_rain_trial()
+            && !session.game.is_fort_defense()
             && session.game.seed() == seed
             && session.game.outcome() == ActionOutcome::Playing
     };
@@ -898,7 +928,7 @@ fn handle_action_teleport(
         if let Some(renderer) = &mut session.renderer {
             renderer.notify_teleport();
         }
-        let json = action_run_json(id, &session.game, true, dest != target);
+        let json = action_run_json(id, &session.scenario_id, &session.game, true, dest != target);
         return response_conn(200, "application/json", json.as_bytes(), keep_alive);
     }
 
@@ -916,12 +946,13 @@ fn handle_action_teleport(
         .action_sessions
         .get_mut(&id)
         .expect("checked session existence");
+    session.scenario_id = "county".to_owned();
     session.game = fresh;
     session.reset_clock_and_latches();
     if let Some(renderer) = &mut session.renderer {
         renderer.reset();
     }
-    let json = action_run_json(id, &session.game, false, dest != target);
+    let json = action_run_json(id, &session.scenario_id, &session.game, false, dest != target);
     response_conn(200, "application/json", json.as_bytes(), keep_alive)
 }
 
@@ -973,6 +1004,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
                 "6" => frame_version = 6,
                 "7" => frame_version = 7,
                 "8" => frame_version = 8,
+                "9" => frame_version = 9,
                 _ => {
                     return response_conn(
                         400,
@@ -1246,7 +1278,9 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
             );
         }
     };
-    let payload = if session.frame_version == 8 {
+    let payload = if session.frame_version == 9 {
+        encode_zbf9_frame(&session.game, w, h, &session.audio, &pixels)
+    } else if session.frame_version == 8 {
         encode_zbf8_frame(&session.game, w, h, &session.audio, &pixels)
     } else if session.frame_version == 7 {
         encode_zbf7_frame(&session.game, w, h, audio_events, &pixels)
@@ -1476,15 +1510,36 @@ fn encode_zbf8_frame(
     out
 }
 
-fn action_run_json(id: u64, game: &ActionGame, preserved: bool, snapped: bool) -> String {
+// Keep the v8 header (0..88), append the 6-byte siege status (88..94),
+// then RGBA pixels and trailing spatial audio cue words.
+fn encode_zbf9_frame(
+    game: &ActionGame,
+    w: u16,
+    h: u16,
+    audio: &zombiebox_core::FrameAudio,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = encode_zbf7_frame(game, w, h, audio.centered, &[]);
+    out[0..4].copy_from_slice(b"ZBF9");
+    out.reserve(6 + pixels.len() + 4 * audio.spatial.len());
+    out.extend_from_slice(&game.siege_status());
+    out.extend_from_slice(pixels);
+    for cue in &audio.spatial {
+        out.extend_from_slice(&cue.to_le_bytes());
+    }
+    out
+}
+
+fn action_run_json(
+    id: u64,
+    scenario_id: &str,
+    game: &ActionGame,
+    preserved: bool,
+    snapped: bool,
+) -> String {
     let pose = game.player_tile();
-    let mode = match game.mode() {
-        ActionMode::BirchStreet => "birch",
-        ActionMode::County if game.is_rain_trial() => "rain",
-        ActionMode::County => "county",
-    };
     format!(
-        "{{\"id\":\"{id}\",\"seed\":\"{}\",\"mode\":\"{mode}\",\"x\":{},\"y\":{},\"floor\":{},\"district\":{},\"preserved\":{preserved},\"snapped\":{snapped}}}",
+        "{{\"id\":\"{id}\",\"seed\":\"{}\",\"mode\":\"{scenario_id}\",\"x\":{},\"y\":{},\"floor\":{},\"district\":{},\"preserved\":{preserved},\"snapped\":{snapped}}}",
         game.seed(),
         pose.x,
         pose.y,
@@ -1911,17 +1966,89 @@ mod tests {
     }
 
     #[test]
+    fn v9_siege_status_extends_v8_without_changing_legacy_frames() {
+        let pixels = [1, 2, 3, 4];
+        let cue = [3, 130, (-80i8) as u8, 100];
+        let audio = zombiebox_core::FrameAudio {
+            centered: 1,
+            spatial: vec![u32::from_le_bytes(cue)],
+        };
+
+        let fort = ActionGame::fort_defense(42).expect("fort defense seed 42");
+        let v8 = encode_zbf8_frame(&fort, 1, 1, &audio, &pixels);
+        let v9 = encode_zbf9_frame(&fort, 1, 1, &audio, &pixels);
+        assert_eq!(v8.len(), 88 + pixels.len() + 4);
+        assert_eq!(v9.len(), 94 + pixels.len() + 4);
+        assert_eq!(&v8[..4], b"ZBF8");
+        assert_eq!(&v9[..4], b"ZBF9");
+        assert_eq!(&v9[4..88], &v8[4..88]);
+        assert_eq!(&v9[88..94], &fort.siege_status());
+        assert_eq!(v9[88], 1, "wave 1");
+        assert_eq!(v9[89], 5, "total 5 waves");
+        assert!(v9[90] > 0, "initial breather seconds > 0");
+        assert_eq!(v9[91], 6, "6 defenders alive");
+        assert_eq!(v9[92], 6, "6 defenders total");
+        assert_eq!(v9[93], 0x02, "siege active, not active wave yet");
+        assert_eq!(&v9[94..94 + pixels.len()], &pixels);
+        assert_eq!(&v9[94 + pixels.len()..], &cue);
+
+        let birch = ActionGame::residential(42);
+        let birch_v8 = encode_zbf8_frame(&birch, 1, 1, &audio, &pixels);
+        let birch_v9 = encode_zbf9_frame(&birch, 1, 1, &audio, &pixels);
+        assert_eq!(&birch_v9[4..88], &birch_v8[4..88]);
+        assert_eq!(&birch_v9[88..94], &[0; 6]);
+        assert_eq!(&birch_v9[94..94 + pixels.len()], &pixels);
+        assert_eq!(&birch_v9[94 + pixels.len()..], &cue);
+    }
+
+    #[test]
+    fn fort_defense_session_creates_with_exact_mode_and_rejects_teleport_preservation() {
+        let mut state = HostState {
+            next_id: 1,
+            ..HostState::default()
+        };
+        let create_resp = route(
+            "POST",
+            "/api/action/runs",
+            b"mode=fort-defense&seed=42",
+            &mut state,
+        );
+        let (head, body) = split_http_response(&create_resp);
+        assert!(head.starts_with("HTTP/1.1 201 Created"));
+        let json = std::str::from_utf8(body).unwrap();
+        assert!(json.contains("\"mode\":\"fort-defense\""), "{json}");
+        assert!(json.contains("\"seed\":\"42\""), "{json}");
+        assert_eq!(state.action_sessions[&1].scenario_id, "fort-defense");
+        assert!(state.action_sessions[&1].game.is_fort_defense());
+
+        let world = state.county_world(42);
+        let spawn = world.wake_position();
+        let tp_body = format!("seed=42&x={}&y={}&floor=0", spawn.x, spawn.y);
+        let tp_resp = route("POST", "/api/action/1/teleport", tp_body.as_bytes(), &mut state);
+        let (tp_head, tp_raw) = split_http_response(&tp_resp);
+        assert!(tp_head.starts_with("HTTP/1.1 200 OK"));
+        let tp_json = std::str::from_utf8(tp_raw).unwrap();
+        assert!(tp_json.contains("\"preserved\":false"), "{tp_json}");
+        assert!(tp_json.contains("\"mode\":\"county\""), "{tp_json}");
+        assert!(!state.action_sessions[&1].game.is_fort_defense());
+    }
+
+    #[test]
     fn catalog_serves_and_launches_exact_ids() {
         let response = static_route("/api/scenarios");
         let (head, body) = split_http_response(&response);
         assert!(head.contains("200"));
         let body = std::str::from_utf8(body).unwrap();
         assert!(body.contains("birch-edited"));
+        assert!(body.contains("fort-defense"));
         let mut state = HostState::default();
-        for id in ["county", "birch", "birch-edited", "rain"] {
+        for id in ["county", "birch", "birch-edited", "rain", "fort-defense"] {
             let body = format!("mode={id}&seed=42");
             let response = route("POST", "/api/action/runs", body.as_bytes(), &mut state);
-            assert!(split_http_response(&response).0.contains("201"), "{id}");
+            let (resp_head, resp_body) = split_http_response(&response);
+            assert!(resp_head.contains("201"), "{id}");
+            let json = std::str::from_utf8(resp_body).unwrap();
+            assert!(json.contains(&format!("\"mode\":\"{id}\"")), "{id}: {json}");
         }
         let response = route(
             "POST",

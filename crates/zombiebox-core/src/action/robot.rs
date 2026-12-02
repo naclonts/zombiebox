@@ -154,6 +154,16 @@ impl Robot {
         }
     }
 
+    /// Construct a permanently disabled companion robot (used in scenarios without Spot).
+    pub fn disabled(pose: Pose, body: BodyState) -> Self {
+        Self {
+            health: 0,
+            active: false,
+            behavior: RobotBehavior::Inactive,
+            ..Self::new(pose, body)
+        }
+    }
+
     pub fn view(&self) -> RobotView {
         RobotView {
             pose: self.pose,

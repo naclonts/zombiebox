@@ -29,7 +29,7 @@ const MAX_U64 = BigInt('18446744073709551615');
 type Hud = Parameters<NonNullable<NativeProps['onHudChanged']>>[0]['nativeEvent'];
 type Menu = 'start' | 'paused' | 'won' | 'dead' | 'read';
 type ScenarioId = string;
-type ScenarioBackend = 'county' | 'birch' | 'birch_edited' | 'rain';
+type ScenarioBackend = 'county' | 'birch' | 'birch_edited' | 'rain' | 'fort_defense';
 type ControlSchemeId = 'tap_stick' | 'outer_ring' | 'release_fire';
 type CameraMode = 'isometric' | 'overhead' | 'orbit' | 'chase' | 'first_person';
 const CAMERA_OPTIONS: ReadonlyArray<{id: CameraMode; label: string}> = [
@@ -202,6 +202,26 @@ const menuContentByScenario: Record<
     paused: {title: 'Paused', description: null, action: 'Resume'},
     won: {title: 'Rain trial', description: null, action: 'Play again'},
     dead: {title: 'Survivor lost', description: null, action: 'Try again'},
+    read: {title: 'Read', description: null, action: 'Close'},
+  },
+  fort_defense: {
+    start: {
+      title: 'Zombiebox',
+      description:
+        'Hold a two-story fortified compound with allied scavengers against five escalating waves from all sides.',
+      action: 'Defend the fort',
+    },
+    paused: {title: 'Paused', description: null, action: 'Resume'},
+    won: {
+      title: 'Fort held',
+      description: 'You and your allied defenders survived all 5 waves.',
+      action: 'Play again',
+    },
+    dead: {
+      title: 'Fort fallen',
+      description: 'The horde overwhelmed the compound.',
+      action: 'Try again',
+    },
     read: {title: 'Read', description: null, action: 'Close'},
   },
 };
@@ -438,6 +458,16 @@ function Game() {
     ((robotFlags & 2) !== 0 ? ' · ARRIVED' : '') +
     ((robotFlags & 4) !== 0 ? ' · THREAT' : '');
 
+  const siegeWave = hud?.siegeWave || 1;
+  const siegeTotalWaves = hud?.siegeTotalWaves || 5;
+  const siegeBreatherSecs = hud?.siegeBreatherSecs ?? 0;
+  const siegeDefendersAlive = hud?.siegeDefendersAlive ?? 0;
+  const siegeDefendersTotal = hud?.siegeDefendersTotal ?? 0;
+  const siegeFlags = hud?.siegeFlags ?? 0;
+  const isSiege = scenarioKind === 'fort_defense' || (siegeFlags & 2) !== 0;
+  const siegeActiveWave = (siegeFlags & 1) !== 0;
+  const robotDisabled = isSiege;
+
   const activeWeaponTitle =
     equippedWeapon >= 0 && equippedWeapon < WEAPON_SLOTS.length
       ? WEAPON_SLOTS[equippedWeapon].title
@@ -456,28 +486,38 @@ function Game() {
     ? 'DANGER CLOSE'
     : scenarioKind === 'rain'
       ? 'RAIN TRIAL'
-      : scenarioKind === 'county'
-        ? `${districtName} · ${coordLabel}`
-        : 'OBJECTIVE';
+      : isSiege
+        ? hud?.objectiveKind === 8 && siegeWave === 1 && !siegeActiveWave
+          ? 'FORT DEFENSE · PREP'
+          : `FORT DEFENSE · WAVE ${siegeWave}/${siegeTotalWaves}`
+        : scenarioKind === 'county'
+          ? `${districtName} · ${coordLabel}`
+          : 'OBJECTIVE';
 
   const objectiveText =
     hud?.objectiveKind === 3
       ? 'Survivor lost'
       : scenarioKind === 'rain'
         ? 'Compare wet and sheltered crates'
-      : scenarioKind === 'county'
-        ? hud?.objectiveKind === 0
-          ? 'Scavenge nearby buildings for gear'
-          : 'Explore county & scavenge supplies'
-        : hud?.objectiveKind === 2
-          ? 'Station reached'
-          : hud?.objectiveKind === 5
-            ? selectedScenario.objective_stages[0]
-            : hud?.objectiveKind === 6
-              ? selectedScenario.objective_stages[1]
-          : hud?.objectiveKind === 1
-            ? `Clear Birch Street (${zombies} left)`
-            : 'Scavenge houses for gear';
+        : isSiege
+          ? hud?.objectiveKind === 2
+            ? `Fort held — all ${siegeTotalWaves} waves cleared`
+            : hud?.objectiveKind === 8
+              ? `Breather — Wave ${siegeWave}/${siegeTotalWaves} in ${siegeBreatherSecs}s`
+              : `Hold the fort — Wave ${siegeWave}/${siegeTotalWaves} (${zombies} left)`
+          : scenarioKind === 'county'
+            ? hud?.objectiveKind === 0
+              ? 'Scavenge nearby buildings for gear'
+              : 'Explore county & scavenge supplies'
+            : hud?.objectiveKind === 2
+              ? 'Station reached'
+              : hud?.objectiveKind === 5
+                ? selectedScenario.objective_stages[0]
+                : hud?.objectiveKind === 6
+                  ? selectedScenario.objective_stages[1]
+                  : hud?.objectiveKind === 1
+                    ? `Clear Birch Street (${zombies} left)`
+                    : 'Scavenge houses for gear';
 
   const activeSchemeInfo =
     SCHEME_OPTIONS.find(item => item.id === controlScheme) ?? SCHEME_OPTIONS[0];
@@ -503,7 +543,9 @@ function Game() {
         : `${districtName} · SEED ${seed}`
       : scenarioKind === 'rain'
         ? `RAIN TRIAL · SEED ${seed}`
-        : `${selectedScenario.title.toUpperCase()} · RESIDENTIAL BLOCK`;
+        : scenarioKind === 'fort_defense'
+          ? `FORT DEFENSE · SEED ${seed}`
+          : `${selectedScenario.title.toUpperCase()} · RESIDENTIAL BLOCK`;
 
   const envLow = hud?.environmentLow ?? 0;
   const envHigh = hud?.environmentHigh ?? 0;
@@ -638,17 +680,29 @@ function Game() {
               <View
                 accessible
                 accessibilityLabel={
-                  scenarioKind !== 'birch'
-                    ? `${zombies} infected nearby`
-                    : `${zombies} of ${zombiesTotal} infected remaining`
+                  isSiege
+                    ? `Wave ${siegeWave} of ${siegeTotalWaves}, ${zombies} threats remaining, ${siegeDefendersAlive} of ${siegeDefendersTotal} allies alive`
+                    : scenarioKind !== 'birch'
+                      ? `${zombies} infected nearby`
+                      : `${zombies} of ${zombiesTotal} infected remaining`
                 }
                 pointerEvents="none"
                 style={[styles.threats, compact && styles.threatsCompact]}>
                 <Text style={styles.statusLabel}>
-                  {scenarioKind === 'birch' ? 'INFECTED' : 'NEARBY'}
+                  {isSiege
+                    ? `W${siegeWave}/${siegeTotalWaves} · ALLIES ${siegeDefendersAlive}/${siegeDefendersTotal}`
+                    : scenarioKind === 'birch'
+                      ? 'INFECTED'
+                      : 'NEARBY'}
                 </Text>
                 <Text style={styles.threatCount}>
-                  {scenarioKind === 'birch' ? `${zombies}/${zombiesTotal}` : zombies}
+                  {isSiege
+                    ? hud?.objectiveKind === 8 && !siegeActiveWave
+                      ? `IN ${siegeBreatherSecs}s`
+                      : `${zombies} LEFT`
+                    : scenarioKind === 'birch'
+                      ? `${zombies}/${zombiesTotal}`
+                      : zombies}
                 </Text>
               </View>
 
@@ -659,16 +713,18 @@ function Game() {
                 {fpsLabel}
               </Text>
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Open county atlas"
-                onPress={openAtlas}
-                style={({pressed}) => [
-                  styles.mapButton,
-                  pressed && styles.controlPressed,
-                ]}>
-                <Text style={styles.mapButtonText}>MAP</Text>
-              </Pressable>
+              {selectedScenario.atlas && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Open county atlas"
+                  onPress={openAtlas}
+                  style={({pressed}) => [
+                    styles.mapButton,
+                    pressed && styles.controlPressed,
+                  ]}>
+                  <Text style={styles.mapButtonText}>MAP</Text>
+                </Pressable>
+              )}
 
               <Pressable
                 accessibilityRole="button"
@@ -714,24 +770,26 @@ function Game() {
           </View>
 
           {!!weatherLine && <View pointerEvents="none" style={{position: 'absolute', top: insets.top + (compact ? 40 : 48), alignSelf: 'center', backgroundColor: 'rgba(0,0,0,0.65)', paddingHorizontal: 6}}><Text style={{color: '#fff', fontSize: 11}}>{weatherLine}</Text></View>}
-          <View pointerEvents="box-none" style={[styles.robotPanel, {top: insets.top + (compact ? 52 : 60)}]}>
-            <Pressable accessibilityRole="button" accessibilityLabel="Robot commands"
-              onPress={() => setRobotOpen(open => !open)} style={styles.robotButton}>
-              <Text style={styles.robotText}>
-                {hud ? `ROBOT ${robotHealth} · ${robotMode} · ${robotActivity}${robotScoutStatus}` : 'ROBOT'}
-              </Text>
-            </Pressable>
-            {robotOpen && <View style={styles.robotCommands}>
-              {ROBOT_COMMANDS.map((label, command) => (
-                <Pressable key={label} accessibilityRole="button" accessibilityLabel={`Robot ${label.toLowerCase()}`}
-                  onPress={() => {
-                    if (surface.current) Commands.robotCommand(surface.current, command);
-                    setRobotOpen(false);
-                  }}
-                  style={styles.robotButton}><Text style={styles.robotText}>{label}</Text></Pressable>
-              ))}
-            </View>}
-          </View>
+          {!robotDisabled && (
+            <View pointerEvents="box-none" style={[styles.robotPanel, {top: insets.top + (compact ? 52 : 60)}]}>
+              <Pressable accessibilityRole="button" accessibilityLabel="Robot commands"
+                onPress={() => setRobotOpen(open => !open)} style={styles.robotButton}>
+                <Text style={styles.robotText}>
+                  {hud ? `ROBOT ${robotHealth} · ${robotMode} · ${robotActivity}${robotScoutStatus}` : 'ROBOT'}
+                </Text>
+              </Pressable>
+              {robotOpen && <View style={styles.robotCommands}>
+                {ROBOT_COMMANDS.map((label, command) => (
+                  <Pressable key={label} accessibilityRole="button" accessibilityLabel={`Robot ${label.toLowerCase()}`}
+                    onPress={() => {
+                      if (surface.current) Commands.robotCommand(surface.current, command);
+                      setRobotOpen(false);
+                    }}
+                    style={styles.robotButton}><Text style={styles.robotText}>{label}</Text></Pressable>
+                ))}
+              </View>}
+            </View>
+          )}
 
           {/* Thumb-Adjacent Contextual Interact Button */}
           {!recovering && interactLabel !== null && (
@@ -971,7 +1029,7 @@ function Game() {
                 <Text style={styles.primaryText}>{content.action}</Text>
               </Pressable>
 
-              {(activeMenu === 'start' || activeMenu === 'paused') && (
+              {(activeMenu === 'start' || activeMenu === 'paused') && selectedScenario.atlas && (
                 <Pressable
                   accessibilityRole="button"
                   onPress={openAtlas}

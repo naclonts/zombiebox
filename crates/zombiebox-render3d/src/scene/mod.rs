@@ -908,4 +908,143 @@ mod tests {
         assert!(!snap_fresh.dirty_chunks.is_empty());
         assert_eq!(snap_fresh.dynamic.seed, 99);
     }
+
+    #[test]
+    fn fort_defense_scene_meshes_survivors_spot_absent_and_camera_modes() {
+        use crate::mesh::GeometryTag;
+        use crate::mesh::buildings::build_chunk_buildings_mesh;
+        use crate::mesh::terrain::build_chunk_terrain_mesh;
+        use zombiebox_core::{EnvironmentLighting, RobotBehavior};
+
+        let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+        let layout = game.fort_layout().expect("fort layout").clone();
+        let mut manager = SceneManager::new();
+        let mut rig = CameraRig::new(640, 360);
+
+        // 1. Spot is disabled in Fort Defense (never spawned or active).
+        let robot = game.robot();
+        assert!(!robot.active);
+        assert_eq!(robot.health, 0);
+        assert_eq!(robot.behavior, RobotBehavior::Inactive);
+
+        // 2. Scene extraction works cleanly across all camera modes on F0 with 6 defender rigs.
+        let target_f0 = CameraTarget {
+            position: game.player_body().position,
+            ..Default::default()
+        };
+        for mode in CameraMode::ALL {
+            rig.set_mode(mode);
+            let cam_frame = rig.update(target_f0, 0.016);
+            assert_eq!(cam_frame.mode, mode);
+            let snap = manager.prepare(&game, &cam_frame, 0.016);
+            assert_eq!(
+                snap.dynamic.survivors.len(),
+                6,
+                "mode {mode:?} must publish all 6 fort defender survivor rigs"
+            );
+            assert_eq!(
+                snap.dynamic
+                    .survivors
+                    .iter()
+                    .filter(|s| s.pose.floor == 0)
+                    .count(),
+                3
+            );
+            assert_eq!(
+                snap.dynamic
+                    .survivors
+                    .iter()
+                    .filter(|s| s.pose.floor == 1)
+                    .count(),
+                3
+            );
+            assert!(snap.dynamic.caches.len() >= 8);
+            assert_eq!(
+                snap.dynamic.environment.lighting,
+                EnvironmentLighting::County
+            );
+            assert!(snap.dynamic.environment.date.is_some());
+        }
+
+        // 3. Build and validate CPU terrain + building meshes across every chunk covering the fort.
+        let min_chunk = ChunkCoord::from_pos(layout.bounds.0);
+        let max_chunk = ChunkCoord::from_pos(layout.bounds.1);
+        let mut total_building_verts = 0usize;
+        let mut total_terrain_verts = 0usize;
+        let mut saw_keep_roof = false;
+        let mut saw_courtyard_interior_roof = false;
+
+        // Open-sky courtyard sub-box well inside NW courtyard quadrant (dx, dy in 2..=4).
+        let cy_min_x = (layout.origin.x + 2) as f32 - 0.35;
+        let cy_max_x = (layout.origin.x + 4) as f32 + 0.35;
+        let cy_min_z = (layout.origin.y + 2) as f32 - 0.35;
+        let cy_max_z = (layout.origin.y + 4) as f32 + 0.35;
+
+        for cy in min_chunk.cy..=max_chunk.cy {
+            for cx in min_chunk.cx..=max_chunk.cx {
+                let coord = ChunkCoord::new(cx, cy);
+                let cached = manager
+                    .cache()
+                    .get(coord)
+                    .unwrap_or_else(|| panic!("fort chunk {coord:?} missing from scene cache"));
+                let terrain_mesh = build_chunk_terrain_mesh(&cached.snapshot);
+                terrain_mesh.validate().unwrap();
+                total_terrain_verts += terrain_mesh.vertices.len();
+
+                let bldg_mesh = build_chunk_buildings_mesh(&cached.snapshot);
+                bldg_mesh.validate().unwrap();
+                total_building_verts += bldg_mesh.vertices.len();
+
+                let origin_x = coord.min_tile().x as f32;
+                let origin_z = coord.min_tile().y as f32;
+                for v in &bldg_mesh.vertices {
+                    let meta = v.unpacked_meta();
+                    if meta.tag == GeometryTag::Roof {
+                        saw_keep_roof = true;
+                        let wx = origin_x + v.position[0];
+                        let wz = origin_z + v.position[2];
+                        if wx >= cy_min_x && wx <= cy_max_x && wz >= cy_min_z && wz <= cy_max_z {
+                            saw_courtyard_interior_roof = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            total_terrain_verts > 0,
+            "fort terrain meshes must be non-empty"
+        );
+        assert!(
+            total_building_verts > 0,
+            "fort building meshes must be non-empty"
+        );
+        assert!(
+            saw_keep_roof,
+            "Keep / curtain wall should emit roof/coping geometry"
+        );
+        assert!(
+            !saw_courtyard_interior_roof,
+            "open-sky courtyard must not have overhead roof mesh geometry"
+        );
+
+        // 4. Verify Keep 2F view extraction across First Person, Chase, and Isometric modes.
+        let keep_f1 = Tile3D::new(layout.origin.x + 9, layout.origin.y + 9, 1);
+        assert!(game.teleport(keep_f1).is_some());
+        let target_f1 = CameraTarget {
+            position: game.player_body().position,
+            ..Default::default()
+        };
+        for mode in [
+            CameraMode::FirstPerson,
+            CameraMode::Chase,
+            CameraMode::Isometric,
+        ] {
+            rig.set_mode(mode);
+            let cam_frame = rig.update(target_f1, 0.016);
+            assert_eq!(cam_frame.mode, mode);
+            let snap = manager.prepare(&game, &cam_frame, 0.016);
+            assert_eq!(snap.dynamic.active_floor, 1);
+            assert_eq!(snap.dynamic.survivors.len(), 6);
+        }
+    }
 }

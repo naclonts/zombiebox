@@ -121,6 +121,10 @@ impl<M> GroupRoster<M> {
         }
     }
 
+    pub(crate) fn total_slots(&self) -> usize {
+        self.members.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn slots(&self) -> &[Option<M>] {
         &self.members

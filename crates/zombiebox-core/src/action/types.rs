@@ -742,6 +742,18 @@ pub enum ObjectiveKind {
     Explore = 4,
     ReadDirectory = 5,
     ReachStation = 6,
+    DefendFort = 7,
+    FortBreather = 8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SiegeHud {
+    pub wave: u8,
+    pub total_waves: u8,
+    pub breather_secs: u8,
+    pub defenders_alive: u8,
+    pub defenders_total: u8,
+    pub active_wave: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1193,6 +1205,8 @@ pub struct ActionHud {
     pub district: District,
     /// Mounted-vehicle HUD values (`None` while on foot).
     pub mounted: Option<MountedHud>,
+    /// Siege / wave-defense HUD state (`None` outside siege scenarios).
+    pub siege: Option<SiegeHud>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,4 +1,4 @@
-//! Interactive desktop 3D viewer. Run with `cargo run -p zombiebox-render3d --example viewer --features viewer -- [--birch] [--seed N]`.
+//! Interactive desktop 3D viewer. Run with `cargo run -p zombiebox-render3d --example viewer --features viewer -- [--birch | --fort-defense] [--seed N]`.
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -12,13 +12,20 @@ use winit::{
     window::{Window, WindowId},
 };
 use zombiebox_core::{
-    ActionGame, ActionInput, CountyFixture, InteractPrompt, MotorcycleInput, RideInput, Tile3D,
-    Vec2, Weapon, World, readable_text,
+    ActionGame, ActionInput, ActionOutcome, CountyFixture, InteractPrompt, MotorcycleInput,
+    RideInput, Tile3D, Vec2, Weapon, World, readable_text,
 };
 use zombiebox_render3d::{CameraMode, GpuContext, Presentation, SurfaceFrameOutcome};
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
-const HELP: &str = "WASD move · arrows look · left mouse drag to look/orbit, hold to fire · Space jump · E interact · Z/X/C/V/B/T weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · wheel zoom · B Birch · N county · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
+const HELP: &str = "WASD move · arrows look · left mouse drag to look/orbit, hold to fire · Space jump · E interact · Z/X/C/V/B/T weapons · R reload · H heal · Shift walk · P pause · 1–5 cameras · wheel zoom · B Birch · N county · F fort defense · Esc quit\nMotorcycle: W throttle · S brake/reverse · A/D steer · left/right arrows lean · E dismount";
+
+#[derive(Clone, Copy)]
+enum ViewerMode {
+    County,
+    Birch,
+    FortDefense,
+}
 
 #[derive(Clone, Copy)]
 enum CountyScene {
@@ -67,7 +74,7 @@ struct App {
     game: ActionGame,
     seed: u64,
     county_scene: CountyScene,
-    birch: bool,
+    mode: ViewerMode,
     keys: HashSet<KeyCode>,
     once: HashSet<KeyCode>,
     paused: bool,
@@ -80,18 +87,25 @@ struct App {
     frames: u32,
 }
 impl App {
-    fn new(seed: u64, birch: bool, county_scene: CountyScene) -> Result<Self, String> {
-        let game = if birch {
-            ActionGame::residential(seed)
-        } else {
-            county_game(seed, county_scene)?
-        };
+    fn build_game(
+        seed: u64,
+        mode: ViewerMode,
+        county_scene: CountyScene,
+    ) -> Result<ActionGame, String> {
+        match mode {
+            ViewerMode::Birch => Ok(ActionGame::residential(seed)),
+            ViewerMode::FortDefense => ActionGame::fort_defense(seed).map_err(str::to_owned),
+            ViewerMode::County => county_game(seed, county_scene),
+        }
+    }
+    fn new(seed: u64, mode: ViewerMode, county_scene: CountyScene) -> Result<Self, String> {
+        let game = Self::build_game(seed, mode, county_scene)?;
         Ok(Self {
             view: None,
             game,
             seed,
             county_scene,
-            birch,
+            mode,
             keys: HashSet::new(),
             once: HashSet::new(),
             paused: false,
@@ -104,19 +118,15 @@ impl App {
             frames: 0,
         })
     }
-    fn restart(&mut self, birch: bool) {
-        self.game = if birch {
-            ActionGame::residential(self.seed)
-        } else {
-            match county_game(self.seed, self.county_scene) {
-                Ok(game) => game,
-                Err(error) => {
-                    eprintln!("Could not restart county: {error}");
-                    return;
-                }
+    fn restart(&mut self, mode: ViewerMode) {
+        self.game = match Self::build_game(self.seed, mode, self.county_scene) {
+            Ok(game) => game,
+            Err(error) => {
+                eprintln!("Could not restart scenario: {error}");
+                return;
             }
         };
-        self.birch = birch;
+        self.mode = mode;
         self.paused = false;
         self.accumulator = Duration::ZERO;
         if let Some(v) = &mut self.view {
@@ -255,7 +265,33 @@ impl App {
             let h = self.game.hud();
             let s = v.presentation.last_frame_stats();
             let fps = self.frames as f64 / now.duration_since(self.title_at).as_secs_f64();
-            let scene = if self.birch { "Birch" } else { "County" };
+            let scene = match self.mode {
+                ViewerMode::Birch => "Birch",
+                ViewerMode::FortDefense => "Fort Defense",
+                ViewerMode::County => "County",
+            };
+            let siege = self.game.siege_hud().map_or_else(String::new, |s| {
+                if s.active_wave {
+                    format!(
+                        " | Wave {}/{} | Allies {}/{}",
+                        s.wave, s.total_waves, s.defenders_alive, s.defenders_total
+                    )
+                } else if h.outcome == ActionOutcome::Won {
+                    format!(
+                        " | VICTORY ({}/{}) | Allies {}/{}",
+                        s.wave, s.total_waves, s.defenders_alive, s.defenders_total
+                    )
+                } else {
+                    format!(
+                        " | Prep W{}/{} ({}s) | Allies {}/{}",
+                        s.wave,
+                        s.total_waves,
+                        s.breather_secs,
+                        s.defenders_alive,
+                        s.defenders_total
+                    )
+                }
+            });
             let mode = v.presentation.camera().mode();
             let paused = if self.paused { " PAUSED" } else { "" };
             let action = match h.mounted {
@@ -275,7 +311,7 @@ impl App {
                 format!(" | E {:?}", h.interact_prompt)
             };
             v.window.set_title(&format!(
-                "Zombiebox {scene} seed {} | {mode:?}{paused} | HP {}/{} | {action} | medkits {} | infected {} | caches {}/{}{prompt} | {fps:.0} FPS | chunks {}/{} | {} triangles",
+                "Zombiebox {scene} seed {}{siege} | {mode:?}{paused} | HP {}/{} | {action} | medkits {} | infected {} | caches {}/{}{prompt} | {fps:.0} FPS | chunks {}/{} | {} triangles",
                 self.seed, h.health, h.max_health, h.medkits, h.zombie_count, h.caches_found,
                 h.caches_total, s.chunks_drawn, s.chunks_resident, s.triangles_submitted,
             ));
@@ -363,8 +399,9 @@ impl ApplicationHandler for App {
                                 self.paused = !self.paused;
                                 self.accumulator = Duration::ZERO
                             }
-                            KeyCode::KeyB => self.restart(true),
-                            KeyCode::KeyN => self.restart(false),
+                            KeyCode::KeyB => self.restart(ViewerMode::Birch),
+                            KeyCode::KeyN => self.restart(ViewerMode::County),
+                            KeyCode::KeyF => self.restart(ViewerMode::FortDefense),
                             KeyCode::Digit1
                             | KeyCode::Digit2
                             | KeyCode::Digit3
@@ -437,13 +474,14 @@ impl ApplicationHandler for App {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut birch = false;
+    let mut mode = ViewerMode::County;
     let mut seed = 42;
     let mut county_scene = CountyScene::Default;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--birch" => birch = true,
+            "--birch" => mode = ViewerMode::Birch,
+            "--fort-defense" => mode = ViewerMode::FortDefense,
             "--residential-street" => county_scene = CountyScene::ResidentialStreet,
             "--colonial-lot" => county_scene = CountyScene::ColonialLot,
             "--split-level-lot" => county_scene = CountyScene::SplitLevelLot,
@@ -454,14 +492,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed" => seed = args.next().ok_or("--seed requires an integer")?.parse()?,
             "--help" | "-h" => {
                 println!(
-                    "Usage: viewer [--birch | --residential-street | --colonial-lot | --split-level-lot | --duplex-lot | --grocery-lot | --gas-station-lot | --support-lot] [--seed N]\n{HELP}"
+                    "Usage: viewer [--birch | --fort-defense | --residential-street | --colonial-lot | --split-level-lot | --duplex-lot | --grocery-lot | --gas-station-lot | --support-lot] [--seed N]\n{HELP}"
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
-    let mut app = App::new(seed, birch, county_scene)?;
+    let mut app = App::new(seed, mode, county_scene)?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     event_loop.run_app(&mut app)?;

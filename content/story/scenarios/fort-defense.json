@@ -1,0 +1,13 @@
+{
+  "id": "fort-defense",
+  "title": "Fort Defense",
+  "backend": "fort_defense",
+  "description": "Hold a two-story fortified compound with allied scavengers against five escalating waves from all sides.",
+  "action": "Defend the fort",
+  "atlas": false,
+  "seed_label": true,
+  "objective_stages": [
+    "Prepare defenses and gather gear",
+    "Hold the fort against incoming waves"
+  ]
+}

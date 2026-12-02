@@ -24,6 +24,7 @@ pub enum ScenarioBackend {
     Birch,
     BirchEdited,
     Rain,
+    FortDefense,
 }
 
 pub fn scenarios() -> &'static [Scenario] {
@@ -65,6 +66,9 @@ mod tests {
         assert!(scenario("county").unwrap().atlas);
         assert!(!scenario("birch").unwrap().atlas);
         assert_eq!(scenario("rain").unwrap().backend, ScenarioBackend::Rain);
+        let fort = scenario("fort-defense").expect("fort-defense scenario must exist");
+        assert_eq!(fort.backend, ScenarioBackend::FortDefense);
+        assert!(!fort.atlas && fort.seed_label);
         assert!(scenario("unknown").is_none());
         edited_birch(42).expect("edited Birch content must load");
     }

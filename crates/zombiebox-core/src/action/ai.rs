@@ -915,6 +915,46 @@ pub fn propagate_noise(
     }
 }
 
+/// Direct an unaware or investigating monster to converge on `target` via
+/// `AwarenessState::Investigate`, without interrupting active `Alert`, `Attack`,
+/// or `DyingSwell` states.
+pub(in crate::action) fn direct_monster_investigate(
+    monster: &mut Monster,
+    target: Tile3D,
+    linger_ticks: u16,
+) {
+    if !monster.alive {
+        return;
+    }
+    let prev_target = match monster.state {
+        AwarenessState::Wander { .. } => None,
+        AwarenessState::Investigate { target: cur, .. } => Some(cur),
+        AwarenessState::Alert { .. }
+        | AwarenessState::Attack { .. }
+        | AwarenessState::DyingSwell { .. } => return,
+    };
+    let target_changed = prev_target != Some(target);
+    monster.state = AwarenessState::Investigate {
+        target,
+        priority: 3,
+        linger_ticks,
+    };
+    if target_changed {
+        monster.invalidate_path();
+    } else if monster.path.is_empty() {
+        monster.path_dirty = true;
+        monster.repath_cooldown = 0;
+    }
+    if monster.path.is_empty() {
+        let to_target = target.center() - monster.pos;
+        if to_target.length_squared() > 0.01 {
+            let dir = to_target.normalized();
+            monster.facing = dir;
+            monster.body.heading = dir.y.atan2(dir.x);
+        }
+    }
+}
+
 /// Evaluate whether `monster` currently sees `player`, factoring in 3D eye-to-eye raycasts,
 /// FOV cone, proximity sense, light level, quiet walking, and connected staircases.
 #[allow(dead_code)]

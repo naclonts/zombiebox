@@ -307,3 +307,604 @@ fn real_member_reloads_without_a_nearby_target() {
     assert_eq!(inventory.mag[Weapon::Pistol.slot()], 3);
     assert_eq!(inventory.reserve[Weapon::Pistol.slot()], 0);
 }
+
+#[test]
+fn fort_defenders_spawn_at_posts_without_ambient_factions() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().expect("fort layout").clone();
+    assert_eq!(game.fort_defender_counts(), (6, 6));
+
+    {
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        let pop = county.scavengers.as_ref().expect("fort scavengers");
+        assert!(
+            !pop.auto_activate_regions,
+            "Fort Defense must disable ambient county scavenger activation"
+        );
+        assert_eq!(
+            pop.groups.len(),
+            1,
+            "only the fort defender garrison exists"
+        );
+        assert_eq!(county.fort_defender_counts(), (6, 6));
+    }
+
+    let views = game.survivor_views();
+    assert_eq!(views.len(), 6);
+    assert_eq!(
+        views.iter().filter(|v| v.pose.floor == 0).count(),
+        3,
+        "3 ground F0 defenders"
+    );
+    assert_eq!(
+        views.iter().filter(|v| v.pose.floor == 1).count(),
+        3,
+        "3 rampart F1 defenders"
+    );
+    for post in &layout.defender_posts {
+        assert!(
+            views.iter().any(|v| {
+                v.pose.floor == post.tile.floor
+                    && v.pose.position.distance(post.tile.center()) < 0.05
+                    && v.activity == crate::action::SurvivorActivity::Holding
+            }),
+            "expected defender holding post {:?}",
+            post.tile
+        );
+    }
+
+    // Stepping ticks must not spawn ambient county factions.
+    for _ in 0..30 {
+        game.step(crate::action::ActionInput::default());
+    }
+    assert_eq!(game.fort_defender_counts(), (6, 6));
+    {
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        assert_eq!(county.scavengers.as_ref().unwrap().groups.len(), 1);
+    }
+
+    // Casualty updates alive count while preserving total slot count.
+    let casualty_id = {
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        county
+            .local_scavengers(layout.player_spawn.center())
+            .first()
+            .expect("living defender")
+            .id
+    };
+    if let Stage::County(county) = &mut game.stage {
+        county.damage_scavenger(casualty_id, 255);
+    }
+    assert_eq!(game.fort_defender_counts(), (5, 6));
+}
+
+#[test]
+fn rampart_defender_shoots_f0_courtyard_through_embrasure_respecting_cover_and_friendlies() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().expect("fort layout").clone();
+    let ox = layout.origin.x;
+    let oy = layout.origin.y;
+
+    // Isolate slot 3: F1 North Overlook at (ox + 9, oy + 7, 1) facing North through embrasure (ox + 9, oy + 6, 1).
+    let rampart_id = {
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county");
+        };
+        let pop = county.scavengers.as_mut().unwrap();
+        let region = *pop.groups.keys().next().unwrap();
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(region),
+            slot: 3,
+        };
+        pop.detailed.clear();
+        pop.detailed.insert(id);
+        id
+    };
+
+    // Park the player safely inside Keep F0 out of the North firing corridor.
+    let safe_player = Tile3D::new(ox + 10, oy + 10, 0);
+    game.player.position = safe_player.center();
+    game.player.floor = 0;
+    let (pz, _, _) = crate::action::resolve_actor_support(&game.stage, game.player.position, 0);
+    game.player_body.position = game.player.position.extend(pz);
+
+    // Subcheck A: Occluded F0 zombie directly beneath F1 floor slab + visible F0 zombie at North gate apron.
+    let under_slab_tile = Tile3D::new(ox + 9, oy + 7, 0);
+    let courtyard_tile = Tile3D::new(ox + 9, oy + 1, 0);
+    let mut occluded = crate::action::Monster::new_in_world(
+        MonsterId(50001),
+        MonsterKind::Shambler,
+        0,
+        under_slab_tile,
+        &game.stage,
+    );
+    let mut visible = crate::action::Monster::new_in_world(
+        MonsterId(50002),
+        MonsterKind::Shambler,
+        0,
+        courtyard_tile,
+        &game.stage,
+    );
+    occluded.hp = 10;
+    visible.hp = 10;
+    game.monsters = vec![occluded, visible];
+    game.events.clear();
+    game.step_scavenger_combat();
+
+    assert_eq!(
+        game.monsters[0].hp, 10,
+        "F0 zombie beneath Keep F1 floor slab must be occluded by BuildingSlab"
+    );
+    assert!(
+        game.monsters[1].hp < 10,
+        "F1 rampart defender must skip occluded nearer zombie and hit F0 courtyard target through embrasure"
+    );
+    assert!(
+        game.events.iter().any(|e| matches!(
+            e,
+            ActionEvent::ScavengerShot { id, .. } if *id == rampart_id
+        )),
+        "expected ScavengerShot from F1 rampart defender"
+    );
+
+    // Reset fire cooldown on slot 3.
+    if let Stage::County(county) = &mut game.stage {
+        county.with_scavenger_state(rampart_id, |_, inv| {
+            inv.fire_cooldown = 0;
+        });
+    }
+
+    // Subcheck B: Solid cover (closed North gate + masonry curtain wall) blocks shots to F0 outside.
+    let outside_gate = Tile3D::new(ox + 9, oy - 1, 0);
+    let mut behind_gate = crate::action::Monster::new_in_world(
+        MonsterId(50003),
+        MonsterKind::Shambler,
+        0,
+        outside_gate,
+        &game.stage,
+    );
+    behind_gate.hp = 10;
+    game.monsters = vec![behind_gate];
+    game.events.clear();
+    game.step_scavenger_combat();
+    assert_eq!(
+        game.monsters[0].hp, 10,
+        "closed gate and curtain wall must block F1 shots to occluded exterior target"
+    );
+    assert!(
+        !game
+            .events
+            .iter()
+            .any(|e| matches!(e, ActionEvent::ScavengerShot { .. })),
+        "defender must not fire into solid cover"
+    );
+
+    // Subcheck C: Friendly in the 3D shot corridor prevents firing.
+    let mut visible2 = crate::action::Monster::new_in_world(
+        MonsterId(50004),
+        MonsterKind::Shambler,
+        0,
+        courtyard_tile,
+        &game.stage,
+    );
+    visible2.hp = 10;
+    game.monsters = vec![visible2];
+    // Stand player on F0 directly between (ox+9.5, oy+7.5, z+2.59) and (ox+9.5, oy+1.5, z+0.55):
+    // at y = oy + 2.0, ray z is ~0.72 above foundation_z, intersecting player capsule [0.0, 1.05].
+    let blocking_player_xy = Vec2::new((ox + 9) as f32 + 0.5, (oy + 2) as f32);
+    let (bpz, _, _) = crate::action::resolve_actor_support(&game.stage, blocking_player_xy, 0);
+    game.player.position = blocking_player_xy;
+    game.player.floor = 0;
+    game.player_body.position = blocking_player_xy.extend(bpz);
+    game.events.clear();
+    game.step_scavenger_combat();
+    assert_eq!(
+        game.monsters[0].hp, 10,
+        "defender must hold fire when friendly stands in 3D shot corridor"
+    );
+    assert!(
+        !game
+            .events
+            .iter()
+            .any(|e| matches!(e, ActionEvent::ScavengerShot { .. })),
+        "no shot should fire across a friendly"
+    );
+
+    // Subcheck D: Vertical band limits prevent Axe and Flamethrower from engaging across floors.
+    game.player.position = safe_player.center();
+    game.player_body.position = safe_player.center().extend(pz);
+    let below_close = Tile3D::new(ox + 9, oy + 6, 0);
+    for weapon in [Weapon::Axe, Weapon::Flamethrower] {
+        if let Stage::County(county) = &mut game.stage {
+            county.with_scavenger_state(rampart_id, |_, inv| {
+                *inv = Inventory::new();
+                inv.owned_mask = weapon.bit();
+                inv.equipped = Some(weapon);
+                inv.mag[weapon.slot()] = if weapon == Weapon::Axe { 0 } else { 50 };
+            });
+        }
+        let mut lower = crate::action::Monster::new_in_world(
+            MonsterId(50005),
+            MonsterKind::Shambler,
+            0,
+            below_close,
+            &game.stage,
+        );
+        lower.hp = 10;
+        game.monsters = vec![lower];
+        game.events.clear();
+        game.step_scavenger_combat();
+        assert_eq!(
+            game.monsters[0].hp, 10,
+            "{weapon:?} must not engage across floor elevation band"
+        );
+        assert!(
+            !game.events.iter().any(|e| matches!(
+                e,
+                ActionEvent::ScavengerFlame { .. } | ActionEvent::ScavengerCue { .. }
+            )),
+            "{weapon:?} must not trigger against lower-floor target"
+        );
+    }
+}
+
+#[test]
+fn defender_resupplies_from_shared_cache_and_leaves_protected_caches_untouched() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().expect("fort layout").clone();
+    let protected_ids: Vec<CacheId> = layout
+        .caches
+        .iter()
+        .filter(|c| c.protected)
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(protected_ids.len(), 4);
+
+    // Slot 0 holds North Gate (ox + 9, oy + 2, 0), adjacent to shared Courtyard N cache (ox + 9, oy + 3, 0).
+    let slot0_id = {
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county");
+        };
+        let region = *county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .keys()
+            .next()
+            .unwrap();
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(region),
+            slot: 0,
+        };
+        county.with_scavenger_state(id, |hp, inv| {
+            *hp = 3;
+            inv.medkits = 0;
+            inv.mag = [0; Weapon::COUNT];
+            inv.reserve = [0; Weapon::COUNT];
+        });
+        county.update_fort_defense_context(true, &[]);
+        id
+    };
+
+    for _ in 0..240 {
+        game.step(crate::action::ActionInput::default());
+    }
+
+    let Stage::County(county) = &game.stage else {
+        panic!("county");
+    };
+    let defender = county
+        .local_scavengers(layout.player_spawn.center())
+        .into_iter()
+        .find(|p| p.id == slot0_id)
+        .expect("slot 0 defender alive");
+    let ammo_total = u16::from(defender.inventory.mag[Weapon::Shotgun.slot()])
+        + defender.inventory.reserve[Weapon::Shotgun.slot()]
+        + u16::from(defender.inventory.mag[Weapon::Pistol.slot()])
+        + defender.inventory.reserve[Weapon::Pistol.slot()];
+    assert!(
+        ammo_total > 0,
+        "low-ammo defender must resupply ammo from a shared fort cache during breather"
+    );
+    assert!(
+        defender.hp > 3 || defender.inventory.medkits > 0,
+        "wounded defender must obtain/use medkit from shared fort cache"
+    );
+    let post0 = layout.defender_posts[0].tile;
+    assert!(
+        defender.pose.floor == post0.floor
+            && defender.pose.position.distance(post0.center()) <= 0.5,
+        "defender should return to assigned post after resupplying; got {:?} vs {:?}",
+        defender.pose.position,
+        post0.center()
+    );
+
+    // Every protected player weapon cache must remain unopened!
+    for cid in protected_ids {
+        assert!(
+            !county.opened_cache_ids.contains(&cid),
+            "protected player weapon cache {cid:#x} must never be claimed by scavengers"
+        );
+    }
+}
+
+#[test]
+fn ground_defender_responds_to_courtyard_breach_and_returns_to_post() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    // Isolate defender breach-response logic from the siege wave controller.
+    game.siege = None;
+    let layout = game.fort_layout().expect("fort layout").clone();
+    let ox = layout.origin.x;
+    let oy = layout.origin.y;
+    let post0 = layout.defender_posts[0].tile; // North Gate (ox + 9, oy + 2, 0)
+    let breach_tile = Tile3D::new(ox + 16, oy + 9, 0); // East Gate interior apron
+
+    let slot0_id = {
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county");
+        };
+        let region = *county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .keys()
+            .next()
+            .unwrap();
+        county.update_fort_defense_context(false, &[breach_tile]);
+        GroupMemberId {
+            group: GroupId::Scavengers(region),
+            slot: 0,
+        }
+    };
+
+    for _ in 0..180 {
+        game.step(crate::action::ActionInput::default());
+    }
+
+    let moved_pos = {
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        county
+            .local_scavengers(layout.player_spawn.center())
+            .into_iter()
+            .find(|p| p.id == slot0_id)
+            .expect("slot 0")
+            .pose
+            .position
+    };
+    assert!(
+        moved_pos.distance(breach_tile.center())
+            < post0.center().distance(breach_tile.center()) - 2.0,
+        "ground defender should reposition toward interior breach: start={:?} moved={:?} breach={:?}",
+        post0.center(),
+        moved_pos,
+        breach_tile.center()
+    );
+
+    // Clearing the breach returns slot 0 to its assigned North Gate post.
+    if let Stage::County(county) = &mut game.stage {
+        county.update_fort_defense_context(false, &[]);
+    }
+    for _ in 0..300 {
+        game.step(crate::action::ActionInput::default());
+    }
+    let returned_pos = {
+        let Stage::County(county) = &game.stage else {
+            panic!("county");
+        };
+        county
+            .local_scavengers(layout.player_spawn.center())
+            .into_iter()
+            .find(|p| p.id == slot0_id)
+            .expect("slot 0")
+            .pose
+            .position
+    };
+    assert!(
+        returned_pos.distance(post0.center()) <= 0.5,
+        "ground defender should return to post after breach clears: pos={:?} post={:?}",
+        returned_pos,
+        post0.center()
+    );
+}
+
+#[test]
+fn scavenger_rocket_launcher_holds_fire_through_intact_window_until_broken() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    game.siege = None;
+    let layout = game.fort_layout().expect("fort layout").clone();
+    let ox = layout.origin.x;
+    let oy = layout.origin.y;
+
+    // North curtain wall has an intact Window at (ox + 4, oy, 0).
+    let window_tile = Tile3D::new(ox + 4, oy, 0);
+    assert_eq!(
+        game.spatial_cell(window_tile).unwrap().kind,
+        crate::action::TileKind::Window
+    );
+
+    // Clear a narrow outdoor sightline strip north of the window and park player safely inside Keep.
+    let shooter_tile = Tile3D::new(ox + 4, oy + 4, 0);
+    let target_tile = Tile3D::new(ox + 4, oy - 3, 0);
+    let slot0_id = {
+        let Stage::County(county) = &mut game.stage else {
+            panic!("county");
+        };
+        county.clear_outdoor_rect(
+            &game.world,
+            Position::new(ox + 4, oy - 4),
+            Position::new(ox + 4, oy - 1),
+            Some(crate::action::Surface::Gravel),
+        );
+        let pop = county.scavengers.as_mut().unwrap();
+        let region = *pop.groups.keys().next().unwrap();
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(region),
+            slot: 0,
+        };
+        pop.detailed.clear();
+        pop.detailed.insert(id);
+        let human = pop
+            .groups
+            .get_mut(&region)
+            .unwrap()
+            .roster
+            .get_mut(id)
+            .unwrap();
+        human.pose.position = shooter_tile.center();
+        human.pose.floor = 0;
+        human.pose.facing = Vec2::new(0.0, -1.0);
+        human.inventory = Inventory::new();
+        human.inventory.owned_mask = Weapon::RocketLauncher.bit();
+        human.inventory.equipped = Some(Weapon::RocketLauncher);
+        human.inventory.mag[Weapon::RocketLauncher.slot()] = 1;
+        human.inventory.reserve[Weapon::RocketLauncher.slot()] = 3;
+        id
+    };
+
+    let safe_player = Tile3D::new(ox + 10, oy + 10, 0);
+    game.player.position = safe_player.center();
+    game.player.floor = 0;
+    let (pz, _, _) = crate::action::resolve_actor_support(&game.stage, game.player.position, 0);
+    game.player_body.position = game.player.position.extend(pz);
+
+    let mut target = crate::action::Monster::new_in_world(
+        MonsterId(50010),
+        MonsterKind::Shambler,
+        0,
+        target_tile,
+        &game.stage,
+    );
+    target.hp = 10;
+    game.monsters = vec![target];
+    game.projectiles.clear();
+    game.events.clear();
+
+    // Intact window glass blocks ProjectileKind::Rocket (QueryFilter::DEFAULT), so scavenger must hold fire.
+    game.step_scavenger_combat();
+    assert!(
+        game.projectiles.is_empty(),
+        "scavenger holding RocketLauncher must not fire through an intact Window"
+    );
+    assert!(
+        !game.events.iter().any(|e| matches!(
+            e,
+            ActionEvent::ScavengerShot { id, .. } if *id == slot0_id
+        )),
+        "expected no ScavengerShot through intact Window"
+    );
+
+    // Break the window to BrokenWindow -> rocket path is now clear and scavenger fires!
+    let dmg = game
+        .stage
+        .damage_tile(window_tile, crate::action::DamageKind::Axe);
+    assert!(dmg.is_some_and(|r| r.destroyed));
+    assert_eq!(
+        game.spatial_cell(window_tile).unwrap().kind,
+        crate::action::TileKind::BrokenWindow
+    );
+
+    game.events.clear();
+    game.step_scavenger_combat();
+    assert!(
+        game.projectiles
+            .iter()
+            .any(|p| p.kind == crate::action::ProjectileKind::Rocket),
+        "scavenger holding RocketLauncher must fire once the Window is broken"
+    );
+    assert!(
+        game.events.iter().any(|e| matches!(
+            e,
+            ActionEvent::ScavengerShot {
+                id,
+                weapon: Weapon::RocketLauncher,
+                ..
+            } if *id == slot0_id
+        )),
+        "expected ScavengerShot with RocketLauncher through BrokenWindow"
+    );
+}
+
+#[test]
+fn fort_defenders_remain_detailed_and_fight_when_player_is_over_60_tiles_away() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    game.siege = None;
+    let layout = game.fort_layout().expect("fort layout").clone();
+    let ox = layout.origin.x;
+    let oy = layout.origin.y;
+
+    // Move player > 60 tiles away from the fort (beyond DETAIL_EXIT_DISTANCE = 52, inside active window).
+    let distant_player = Tile3D::new(layout.center.x + 68, layout.center.y, 0);
+    assert!(
+        game.teleport(distant_player).is_some(),
+        "teleport player >60 tiles from fort"
+    );
+    assert!(
+        game.player
+            .position
+            .distance(Tile3D::from_pos(layout.center, 0).center())
+            > 60.0,
+        "player must be >60 tiles away from fort center"
+    );
+
+    // Step ticks so Population::select_detailed evaluates at the distant player focus.
+    for _ in 0..5 {
+        game.step(crate::action::ActionInput::default());
+    }
+
+    if let Stage::County(county) = &game.stage {
+        let pop = county.scavengers.as_ref().unwrap();
+        assert_eq!(
+            pop.detailed.len(),
+            6,
+            "all 6 living fort defenders must remain detailed regardless of player distance"
+        );
+        assert_eq!(
+            county.local_scavengers(game.player.position).len(),
+            6,
+            "all 6 fort defenders must remain active in local_scavengers when player is >60 tiles away"
+        );
+    }
+
+    // Place a Shambler inside the North courtyard in clear view of North Gate & F1 North Overlook defenders.
+    let courtyard_tile = Tile3D::new(ox + 9, oy + 1, 0);
+    let mut intruder = crate::action::Monster::new_in_world(
+        MonsterId(50020),
+        MonsterKind::Shambler,
+        0,
+        courtyard_tile,
+        &game.stage,
+    );
+    intruder.hp = 10;
+    game.monsters = vec![intruder];
+
+    let mut shot_seen = false;
+    for _ in 0..10 {
+        game.step(crate::action::ActionInput::default());
+        if game
+            .events()
+            .iter()
+            .any(|e| matches!(e, ActionEvent::ScavengerShot { .. }))
+        {
+            shot_seen = true;
+        }
+    }
+
+    assert!(
+        shot_seen,
+        "fort defenders must keep firing at threats even when player is >60 tiles away"
+    );
+    assert!(
+        game.monsters.is_empty() || game.monsters[0].hp < 10,
+        "intruder must take damage from fort defenders while player is >60 tiles away"
+    );
+}

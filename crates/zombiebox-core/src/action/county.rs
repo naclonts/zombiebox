@@ -3,6 +3,8 @@
 mod road_pack;
 mod scavengers;
 
+pub(in crate::action) use scavengers::{DefenderSpec, DefenseConfig};
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -221,12 +223,21 @@ pub struct CountyStage {
     terrain_version: u64,
     pending_collapses: Vec<Tile3D>,
     starter_open_door: Option<Position>,
+    suppress_ambient_monsters: bool,
     next_monster_id: u64,
     total_monsters_spawned: usize,
 }
 
 impl CountyStage {
     pub fn new(world: &World, seed: u64) -> (Self, Tile3D, Vec<Monster>) {
+        Self::new_with_options(world, seed, false)
+    }
+
+    pub fn new_with_options(
+        world: &World,
+        seed: u64,
+        suppress_ambient_monsters: bool,
+    ) -> (Self, Tile3D, Vec<Monster>) {
         let wake = world.wake_position();
         let (wcx, wcy) = Self::window_focus_chunks(world, wake);
         let window_origin = Self::origin_for_chunks(wcx, wcy);
@@ -274,6 +285,7 @@ impl CountyStage {
             terrain_version: 1,
             pending_collapses: Vec::new(),
             starter_open_door: None,
+            suppress_ambient_monsters,
             // Generated infected use the low ID range; reserve the high range for runtime spawns.
             next_monster_id: 1u64 << 63,
             total_monsters_spawned: 0,
@@ -550,6 +562,12 @@ impl CountyStage {
                 continue;
             }
             if !m.is_alive() && !m.is_swelling() {
+                continue;
+            }
+            // Runtime/siege spawns (bit 63 set) must never hibernate when the player walks away,
+            // otherwise active siege waves could falsely clear or trigger unearned victory.
+            if (m.id.0 & (1u64 << 63)) != 0 {
+                kept.push(m);
                 continue;
             }
             let pos = Tile3D::from_vec2(m.pos, m.floor).pos();
@@ -1184,27 +1202,29 @@ impl CountyStage {
         }
 
         // 4. Materialize chunk-owned infected spawns (skipping within 4.5 tiles of wake_position).
-        let wake_vec = Vec2::new(self.wake.x as f32, self.wake.y as f32);
-        for (spawn_index, site) in infected_sites.into_iter().enumerate() {
-            let pos_vec = Vec2::new(site.position.x as f32, site.position.y as f32);
-            if pos_vec.distance(wake_vec) < 4.5 {
-                continue;
+        if !self.suppress_ambient_monsters {
+            let wake_vec = Vec2::new(self.wake.x as f32, self.wake.y as f32);
+            for (spawn_index, site) in infected_sites.into_iter().enumerate() {
+                let pos_vec = Vec2::new(site.position.x as f32, site.position.y as f32);
+                if pos_vec.distance(wake_vec) < 4.5 {
+                    continue;
+                }
+                let id = MonsterId::from_chunk_slot(cx, cy, spawn_index as u16);
+                let h = mix64(
+                    self.seed
+                        ^ id.0
+                        ^ ((site.position.x as u64 as u32 as u64) << 16)
+                        ^ (site.position.y as u64 as u32 as u64),
+                );
+                let variant = (h % 4) as u8;
+                let spawn = Tile3D::from_pos(site.position, site.floor);
+                let monster = Monster::new_in_world(id, site.kind, variant, spawn, self);
+                self.hibernated_monsters
+                    .entry((cx, cy))
+                    .or_default()
+                    .push(monster);
+                self.total_monsters_spawned += 1;
             }
-            let id = MonsterId::from_chunk_slot(cx, cy, spawn_index as u16);
-            let h = mix64(
-                self.seed
-                    ^ id.0
-                    ^ ((site.position.x as u64 as u32 as u64) << 16)
-                    ^ (site.position.y as u64 as u32 as u64),
-            );
-            let variant = (h % 4) as u8;
-            let spawn = Tile3D::from_pos(site.position, site.floor);
-            let monster = Monster::new_in_world(id, site.kind, variant, spawn, self);
-            self.hibernated_monsters
-                .entry((cx, cy))
-                .or_default()
-                .push(monster);
-            self.total_monsters_spawned += 1;
         }
     }
 
@@ -1462,7 +1482,11 @@ impl CountyStage {
         if matches!(cell.surface, Surface::Air | Surface::Water) {
             return false;
         }
-        if cell.surface == Surface::Mountain && !self.mountain_slope_walkable(tile) {
+        if tile.floor == 0
+            && cell.building_id == 0
+            && cell.surface != Surface::Bridge
+            && !self.mountain_slope_walkable(tile)
+        {
             return false;
         }
         match cell.kind {
@@ -2584,13 +2608,134 @@ impl CountyStage {
                 cell.door_axis = spec.door_axis;
                 cell.stair_dir = spec.stair_dir;
                 chunk.floors[usize::from(spec.floor)][ly][lx] = cell;
+                if spec.floor == 0 {
+                    chunk
+                        .lights
+                        .retain(|l| !(l.floor == 0 && l.wx == spec.pos.x && l.wy == spec.pos.y));
+                }
             }
+            if matches!(
+                spec.kind,
+                TileKind::StairsUp | TileKind::StairsDown | TileKind::StairsBoth
+            ) && spec.stair_dir != (0, 0)
+            {
+                self.blueprint_stair_landings
+                    .insert(Tile3D::from_pos(spec.pos, spec.floor), spec.stair_dir);
+            }
+            self.mark_chunk_dirty(spec.pos);
         }
 
         self.rebuild_window_buildings();
         self.terrain_version += 1;
         self.update_visibility(viewer_pos, viewer_floor);
         id
+    }
+
+    /// Clear outdoor F0 obstacles (trees, fences, props, streetlights) across the inclusive
+    /// rectangle `min..=max`, optionally repainting the ground surface. Existing building
+    /// cells are untouched, and every touched chunk is marked dirty so edits survive eviction.
+    pub(in crate::action) fn clear_outdoor_rect(
+        &mut self,
+        world: &World,
+        min: Position,
+        max: Position,
+        surface: Option<Surface>,
+    ) {
+        let min_x = min.x.min(max.x);
+        let max_x = min.x.max(max.x);
+        let min_y = min.y.min(max.y);
+        let max_y = min.y.max(max.y);
+
+        let min_cx = min_x.div_euclid(CHUNK_SIZE);
+        let max_cx = max_x.div_euclid(CHUNK_SIZE);
+        let min_cy = min_y.div_euclid(CHUNK_SIZE);
+        let max_cy = max_y.div_euclid(CHUNK_SIZE);
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                self.materialize_chunk(world, cx, cy);
+            }
+        }
+
+        for wy in min_y..=max_y {
+            for wx in min_x..=max_x {
+                let p = Position::new(wx, wy);
+                if !self.world.contains_tile(p) {
+                    continue;
+                }
+                let cx = wx.div_euclid(CHUNK_SIZE);
+                let cy = wy.div_euclid(CHUNK_SIZE);
+                let lx = wx.rem_euclid(CHUNK_SIZE) as usize;
+                let ly = wy.rem_euclid(CHUNK_SIZE) as usize;
+                let mut cleared = false;
+                if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
+                    let cell = &mut chunk.floors[0][ly][lx];
+                    if cell.building_id == 0 {
+                        cell.set_kind(TileKind::Empty, Material::None);
+                        cell.door_axis = None;
+                        if let Some(surf) = surface {
+                            cell.surface = surf;
+                        }
+                        chunk
+                            .lights
+                            .retain(|l| !(l.floor == 0 && l.wx == wx && l.wy == wy));
+                        cleared = true;
+                    }
+                }
+                if cleared {
+                    self.mark_chunk_dirty(p);
+                }
+            }
+        }
+
+        let in_rect = |tile: Tile3D| {
+            tile.floor == 0
+                && tile.x >= min_x
+                && tile.x <= max_x
+                && tile.y >= min_y
+                && tile.y <= max_y
+        };
+        self.blueprint_props.retain(|anchor| !in_rect(anchor.tile));
+        self.blueprint_readables
+            .retain(|(_, anchor)| !in_rect(anchor.tile));
+
+        self.terrain_version += 1;
+        self.visibility_key = None;
+    }
+
+    /// Register a custom run-owned supply cache (e.g., fort weapon/resupply caches).
+    pub(in crate::action) fn add_custom_cache(
+        &mut self,
+        id: CacheId,
+        pos: Tile3D,
+        kind: CacheKind,
+        loot: CacheLoot,
+        protected: bool,
+    ) {
+        if protected {
+            self.protected_cache_ids.insert(id);
+        }
+        if let Some(&idx) = self.cache_index_by_id.get(&id) {
+            self.caches[idx] = SupplyCache {
+                id,
+                pos,
+                kind,
+                loot,
+                opened: self.opened_cache_ids.contains(&id),
+            };
+            return;
+        }
+        self.cache_index_by_id.insert(id, self.caches.len());
+        self.caches.push(SupplyCache {
+            id,
+            pos,
+            kind,
+            loot,
+            opened: self.opened_cache_ids.contains(&id),
+        });
+    }
+
+    pub(in crate::action) fn all_buildings(&self) -> &[BuildingInfo] {
+        &self.all_buildings
     }
 
     fn clear_collapsed_cell(

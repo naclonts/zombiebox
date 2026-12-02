@@ -55,7 +55,7 @@ pub const SHOOTER_MUZZLE_HEIGHT: f32 = 0.68;
 const SHOTGUN_PELLET_ANGLES_DEG: [f32; 5] = [-14.0, -7.0, 0.0, 7.0, 14.0];
 const SHOTGUN_JITTER_DEG: f32 = 1.1;
 const AXE_TILE_RAY_ANGLES_DEG: [f32; 3] = [-30.0, 0.0, 30.0];
-const UPPER_WINDOW_EXTRA_RANGE: f32 = 2.5;
+pub(super) const UPPER_WINDOW_EXTRA_RANGE: f32 = 2.5;
 #[allow(dead_code)]
 const PROJECTILE_MAX_SUBSTEP: f32 = 0.10;
 const MEDKIT_SLOW_MULT: f32 = 0.65;
@@ -679,6 +679,13 @@ pub(crate) fn try_fire_or_swing_3d(
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AimOverride {
+    Auto,
+    DirectPitch(f32),
+    ExplicitRay { muzzle: Vec3, dir: Vec3 },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn player_fire_with_humans(
     world: &mut dyn CombatWorld,
@@ -695,13 +702,14 @@ pub(super) fn player_fire_with_humans(
     noises: &mut Vec<NoiseEvent>,
     humans: &[CombatTarget],
 ) {
+    let aim_override = direct_pitch.map_or(AimOverride::Auto, AimOverride::DirectPitch);
     fire_or_swing_owned_3d(
         ActorId::Player,
         world,
         inventory,
         player,
         player_body,
-        direct_pitch,
+        aim_override,
         monsters,
         projectiles,
         next_proj_id,
@@ -714,14 +722,18 @@ pub(super) fn player_fire_with_humans(
 }
 
 /// Fire from a scavenger body using the same weapon resolution and finite inventory.
+/// Fires directly from `body.position + (0, 0, muzzle_height)` along `aim_dir3` so
+/// elevated/downward shots avoid eye-to-muzzle parallax clipping against window sills.
 /// The caller must check neutral-body clearance and danger-close area hazards.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scavenger_fire_3d(
     id: super::groups::GroupMemberId,
     world: &mut dyn CombatWorld,
     inventory: &mut Inventory,
     pose: Pose,
     body: BodyState,
-    pitch: f32,
+    muzzle_height: f32,
+    aim_dir3: Vec3,
     humans: &[CombatTarget],
     monsters: &mut [Monster],
     projectiles: &mut Vec<Projectile>,
@@ -732,13 +744,17 @@ pub(super) fn scavenger_fire_3d(
     noises: &mut Vec<NoiseEvent>,
 ) {
     let mut emitted = Vec::new();
+    let muzzle = body.position.with_z(body.position.z + muzzle_height);
     fire_or_swing_owned_3d(
         ActorId::Scavenger(id),
         world,
         inventory,
         pose,
         body,
-        Some(pitch),
+        AimOverride::ExplicitRay {
+            muzzle,
+            dir: aim_dir3,
+        },
         monsters,
         projectiles,
         next_proj_id,
@@ -804,13 +820,14 @@ pub(super) fn append_scavenger_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fire_or_swing_owned_3d(
     owner: ActorId,
     world: &mut dyn CombatWorld,
     inventory: &mut Inventory,
     player: Pose,
     player_body: BodyState,
-    direct_pitch: Option<f32>,
+    aim_override: AimOverride,
     monsters: &mut [Monster],
     projectiles: &mut Vec<Projectile>,
     next_proj_id: &mut u32,
@@ -897,19 +914,27 @@ fn fire_or_swing_owned_3d(
     inventory.mag[slot] -= 1;
     inventory.fire_cooldown = spec.fire_cooldown;
 
-    let (mut muzzle_pos, mut aim_dir3) = compute_player_aim_3d(
-        world,
-        player_body,
-        player.floor,
-        facing,
-        spec.range,
-        monsters,
-    );
-
-    if let Some(pitch) = direct_pitch {
-        (muzzle_pos, aim_dir3) =
-            direct_player_aim_3d(world, player_body, facing, pitch, spec.range);
-    }
+    let (muzzle_pos, aim_dir3) = match aim_override {
+        AimOverride::Auto => compute_player_aim_3d(
+            world,
+            player_body,
+            player.floor,
+            facing,
+            spec.range,
+            monsters,
+        ),
+        AimOverride::DirectPitch(pitch) => {
+            direct_player_aim_3d(world, player_body, facing, pitch, spec.range)
+        }
+        AimOverride::ExplicitRay { muzzle, dir } => {
+            let dir = if dir.length_squared() > 1e-8 {
+                dir.normalized()
+            } else {
+                facing.extend(0.0)
+            };
+            (muzzle, dir)
+        }
+    };
 
     events.push(ActionEvent::ShotFired {
         weapon,
@@ -1064,6 +1089,11 @@ fn fire_or_swing_owned_3d(
             // shots, stairs, drops). Derive the spawn floor from the authoritative muzzle
             // point instead of inheriting the shooter's floor.
             let spawn_floor = semantic_floor_at_point(world, muzzle_pos);
+            let rocket_range = if player.floor > 0 && aim_dir3.z < -0.05 {
+                spec.range + UPPER_WINDOW_EXTRA_RANGE
+            } else {
+                spec.range
+            };
             projectiles.push(Projectile {
                 id,
                 kind: ProjectileKind::Rocket,
@@ -1072,7 +1102,7 @@ fn fire_or_swing_owned_3d(
                 velocity: aim_dir3 * ROCKET_SPEED,
                 floor: spawn_floor,
                 radius: ROCKET_RADIUS,
-                remaining_range: spec.range,
+                remaining_range: rocket_range,
             });
             events.push(ActionEvent::ProjectileLaunched {
                 id,
@@ -3024,7 +3054,8 @@ mod tests {
                 &mut inventory,
                 pose,
                 body,
-                0.0,
+                WEAPON_MUZZLE_HEIGHT,
+                Vec3::new(1.0, 0.0, 0.0),
                 &[],
                 &mut monsters,
                 &mut projectiles,

@@ -222,6 +222,56 @@ static void check_action_v3_motorcycle(void) {
     zb_action_v2_destroy(county);
 }
 
+static void check_action_fort_defense(void) {
+    const char *catalog = zb_scenario_catalog_json();
+    assert(catalog && strstr(catalog, "\"fort-defense\""));
+
+    ZbAction *fort = zb_action_v2_create_scenario(42, "fort-defense");
+    assert(fort);
+
+    ZbActionFrameInput input;
+    memset(&input, 0, sizeof input);
+    input.select_weapon = ZB_WEAPON_UNCHANGED;
+
+    ZbActionFrameOutput out;
+    memset(&out, 0, sizeof out);
+    assert(zb_action_v2_update(fort, 1000000000ULL, &input, &out));
+    assert(out.health == 6);
+    assert(out.max_health == 6);
+    assert(out.objective_kind == ZB_OBJECTIVE_FORT_BREATHER);
+    assert(out.zombies == 0);
+
+    uint8_t siege[6];
+    memset(siege, 0xAA, sizeof siege);
+    assert(zb_action_siege_status(fort, siege));
+    assert(siege[0] == 1);
+    assert(siege[1] == 5);
+    assert(siege[2] > 0);
+    assert(siege[3] == 6);
+    assert(siege[4] == 6);
+    assert(siege[5] == 0x02);
+
+    assert(!zb_action_siege_status(NULL, siege));
+    assert(!zb_action_siege_status(fort, NULL));
+    zb_action_v2_destroy(fort);
+
+    ZbAction *direct = zb_action_v2_create_fort_defense(42);
+    assert(direct);
+    assert(zb_action_siege_status(direct, siege));
+    assert(siege[0] == 1 && siege[1] == 5 && siege[5] == 0x02);
+    zb_action_v2_destroy(direct);
+
+    /* Non-siege scenarios report all-zero siege status. */
+    ZbAction *birch = zb_action_v2_create(42);
+    assert(birch);
+    memset(siege, 0xFF, sizeof siege);
+    assert(zb_action_siege_status(birch, siege));
+    for (int i = 0; i < 6; ++i) {
+        assert(siege[i] == 0);
+    }
+    zb_action_v2_destroy(birch);
+}
+
 int main(void) {
     char *atlas = zb_survey_v1_generate(UINT64_MAX);
     assert(atlas && strstr(atlas, "\"seed\":\"18446744073709551615\""));
@@ -251,6 +301,7 @@ int main(void) {
     check_action_v2_update();
     check_action_v2_county_and_teleport();
     check_action_v3_motorcycle();
-    puts("C host verified v2 legacy controls and v3 motorcycle opt-in, one-shot interaction, schema rejection, speed, condition, dismount, and teleport gating.");
+    check_action_fort_defense();
+    puts("C host verified v2 legacy controls, v3 motorcycle opt-in, and Fort Defense siege status FFI.");
     return 0;
 }
