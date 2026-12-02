@@ -352,19 +352,19 @@ flowchart TD
      }
 
      pub const FORT_DEFENSE_WAVES: [WaveSpec; 5] = [
-         // Wave 1 (10): probing perimeter from all 4 sides
-         WaveSpec { shamblers: 8, brisks: 2, bloaters: 0, shooters: 0, breather_before_ticks: 360, spawn_interval_ticks: 18 },
-         // Wave 2 (14): fast flankers + first ranged pressure
-         WaveSpec { shamblers: 7, brisks: 5, bloaters: 0, shooters: 2, breather_before_ticks: 600, spawn_interval_ticks: 15 },
-         // Wave 3 (18): Bloater breachers enter the siege
-         WaveSpec { shamblers: 7, brisks: 5, bloaters: 3, shooters: 3, breather_before_ticks: 600, spawn_interval_ticks: 14 },
-         // Wave 4 (22): sustained mixed pressure on all 4 gates
-         WaveSpec { shamblers: 6, brisks: 7, bloaters: 4, shooters: 5, breather_before_ticks: 600, spawn_interval_ticks: 12 },
-         // Wave 5 (28): final all-archetype siege
-         WaveSpec { shamblers: 8, brisks: 8, bloaters: 6, shooters: 6, breather_before_ticks: 600, spawn_interval_ticks: 10 },
+         // Wave 1 (40): probing perimeter from all 4 sides
+         WaveSpec { shamblers: 32, brisks: 8, bloaters: 0, shooters: 0, breather_before_ticks: 360, spawn_interval_ticks: 18 },
+         // Wave 2 (56): fast flankers + first ranged pressure
+         WaveSpec { shamblers: 28, brisks: 20, bloaters: 0, shooters: 8, breather_before_ticks: 600, spawn_interval_ticks: 15 },
+         // Wave 3 (72): Bloater breachers enter the siege
+         WaveSpec { shamblers: 28, brisks: 20, bloaters: 12, shooters: 12, breather_before_ticks: 600, spawn_interval_ticks: 14 },
+         // Wave 4 (88): sustained mixed pressure on all 4 gates
+         WaveSpec { shamblers: 24, brisks: 28, bloaters: 16, shooters: 20, breather_before_ticks: 600, spawn_interval_ticks: 12 },
+         // Wave 5 (112): final all-archetype siege
+         WaveSpec { shamblers: 32, brisks: 32, bloaters: 24, shooters: 24, breather_before_ticks: 600, spawn_interval_ticks: 10 },
      ];
      ```
-     - `pub const MAX_CONCURRENT_SIEGE_MONSTERS: usize = 28;` (caps live count for smooth 60 Hz mobile frame pacing; any overflow in larger future waves trickles in as kills free slots).
+     - `pub const MAX_CONCURRENT_SIEGE_MONSTERS: usize = 28;` (caps live count for smooth 60 Hz mobile frame pacing; queued infected spawn as slots open up).
    - State machine (`SiegePhase`):
      - `Breather { next_wave: usize, ticks_remaining: u16 }`
      - `ActiveWave { wave_index: usize, pending: VecDeque<(MonsterKind, CardinalSide)>, spawn_cooldown: u8, wave_total: u16 }`
@@ -581,4 +581,4 @@ The core mechanics introduced for Fort Defense—multi-floor scavenger 3D combat
 5. **Expanded zombie breaching & player fort repair (optional future gameplay):**
    - Zombies currently bash closed doors (`WoodDoor`), vault broken F0 windows, and breach walls/windows via Bloater blasts. Extending monster breaching to intact windows/fences/barricades—or allowing players/defenders to repair or barricade breached gates during breathers—can plug directly into `FortLayout::gates` and `SiegePhase::Breather`.
 6. **Physical Android handset validation & visual review:**
-   - Exercise Fort Defense on a physical Android handset and in Chrome to verify 60 Hz frame pacing during 28-infected waves with 6 active defenders, 2F cutaway readability, directional audio panning/muffling, and touch HUD layout (tracked in `docs/product-decisions.md`).
+   - Exercise Fort Defense on a physical Android handset and in Chrome to verify 60 Hz frame pacing with up to 28 live infected with 6 active defenders, 2F cutaway readability, directional audio panning/muffling, and touch HUD layout (tracked in `docs/product-decisions.md`).

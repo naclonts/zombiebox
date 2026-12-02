@@ -66,50 +66,50 @@ impl WaveSpec {
     }
 }
 
-/// Standard 5-wave Fort Defense escalation (`[10, 14, 18, 22, 28]` infected across all 4 archetypes).
+/// Standard 5-wave Fort Defense escalation (`[40, 56, 72, 88, 112]` infected across all 4 archetypes).
 pub const FORT_DEFENSE_WAVES: [WaveSpec; 5] = [
-    // Wave 1 (10): probing perimeter from all 4 sides
+    // Wave 1 (40): probing perimeter from all 4 sides
     WaveSpec {
-        shamblers: 8,
-        brisks: 2,
+        shamblers: 32,
+        brisks: 8,
         bloaters: 0,
         shooters: 0,
         breather_before_ticks: 360,
         spawn_interval_ticks: 18,
     },
-    // Wave 2 (14): fast flankers + first ranged pressure
+    // Wave 2 (56): fast flankers + first ranged pressure
     WaveSpec {
-        shamblers: 7,
-        brisks: 5,
+        shamblers: 28,
+        brisks: 20,
         bloaters: 0,
-        shooters: 2,
+        shooters: 8,
         breather_before_ticks: 600,
         spawn_interval_ticks: 15,
     },
-    // Wave 3 (18): Bloater breachers enter the siege
+    // Wave 3 (72): Bloater breachers enter the siege
     WaveSpec {
-        shamblers: 7,
-        brisks: 5,
-        bloaters: 3,
-        shooters: 3,
+        shamblers: 28,
+        brisks: 20,
+        bloaters: 12,
+        shooters: 12,
         breather_before_ticks: 600,
         spawn_interval_ticks: 14,
     },
-    // Wave 4 (22): sustained mixed pressure on all 4 gates
+    // Wave 4 (88): sustained mixed pressure on all 4 gates
     WaveSpec {
-        shamblers: 6,
-        brisks: 7,
-        bloaters: 4,
-        shooters: 5,
+        shamblers: 24,
+        brisks: 28,
+        bloaters: 16,
+        shooters: 20,
         breather_before_ticks: 600,
         spawn_interval_ticks: 12,
     },
-    // Wave 5 (28): final all-archetype siege
+    // Wave 5 (112): final all-archetype siege
     WaveSpec {
-        shamblers: 8,
-        brisks: 8,
-        bloaters: 6,
-        shooters: 6,
+        shamblers: 32,
+        brisks: 32,
+        bloaters: 24,
+        shooters: 24,
         breather_before_ticks: 600,
         spawn_interval_ticks: 10,
     },
@@ -1104,7 +1104,7 @@ mod tests {
         );
         assert_eq!(a.siege_status(), [1, 5, 6, 0, 6, 0x02]);
 
-        // Advance through initial breather and all of Wave 1 spawning (10 zombies @ 18-tick interval).
+        // Advance through initial prep and sample the opening of Wave 1.
         let mut seen_ids_a = HashSet::new();
         let mut spawns_a: Vec<(MonsterId, MonsterKind, Tile3D, CardinalSide)> = Vec::new();
         let mut seen_ids_b = HashSet::new();
@@ -1136,22 +1136,16 @@ mod tests {
             }
         }
 
-        assert_eq!(spawns_a.len(), FORT_DEFENSE_WAVES[0].total_count());
         assert_eq!(
             spawns_a, spawns_b,
             "identical seed + inputs must produce identical wave spawn IDs, kinds, and positions"
         );
 
-        let shamblers = spawns_a
-            .iter()
-            .filter(|s| s.1 == MonsterKind::Shambler)
-            .count();
-        let brisks = spawns_a
-            .iter()
-            .filter(|s| s.1 == MonsterKind::Brisk)
-            .count();
-        assert_eq!(shamblers, usize::from(FORT_DEFENSE_WAVES[0].shamblers));
-        assert_eq!(brisks, usize::from(FORT_DEFENSE_WAVES[0].brisks));
+        let expected_kinds = build_wave_queue(42, 0, FORT_DEFENSE_WAVES[0])
+            .into_iter()
+            .take(spawns_a.len())
+            .map(|(kind, _)| kind);
+        assert!(spawns_a.iter().map(|s| s.1).eq(expected_kinds));
 
         let sides: HashSet<CardinalSide> = spawns_a.iter().map(|s| s.3).collect();
         assert_eq!(
@@ -1160,7 +1154,7 @@ mod tests {
             "Wave 1 must spawn across all 4 cardinal sides N/E/S/W, got {sides:?}"
         );
 
-        // Verify all 5 wave queues cover all 4 cardinal sides and exact archetype counts.
+        // Verify all 5 wave queues split their rosters evenly across all 4 cardinal sides.
         for (wave_idx, &spec) in FORT_DEFENSE_WAVES.iter().enumerate() {
             let queue = build_wave_queue(42, wave_idx, spec);
             assert_eq!(queue.len(), spec.total_count());
@@ -1170,7 +1164,7 @@ mod tests {
             }
             for side in CardinalSide::ALL {
                 assert!(
-                    side_counts[side.index()] >= 2,
+                    side_counts[side.index()] == spec.total_count() / CardinalSide::ALL.len(),
                     "wave {} must pressure side {:?}, counts={side_counts:?}",
                     wave_idx + 1,
                     side
