@@ -55,7 +55,7 @@ pub use weather::{
 
 use crate::spatial::{
     Aabb3, BodyShape, Collider, FLOOR_H, MotionState, MoveParams, QueryFilter, Ray3, SurfaceQuad,
-    TerrainSample, move_kinematic_with_horizontal_vel, resolve_actor_support, resolve_tile_support,
+    TerrainSample, resolve_actor_support, resolve_tile_support,
     select_grounded_support, semantic_floor_for_body, support_normal_at,
 };
 use crate::world::scavengers::{SiteKey, SitePlan};
@@ -63,6 +63,7 @@ use crate::{CHUNK_SIZE, District, House, Position, World};
 use ai::{AiSystem, Monster, damage_monster, propagate_noise};
 pub(crate) use block::BirchContent;
 use block::{ResidentialBlock, SupplyCache};
+use crate::spatial::kinematics::{BodyObstacle, move_kinematic_avoiding_bodies};
 use county::{CountyStage, DefenderSpec, DefenseConfig};
 use groups::RegionKey;
 use objectives::Objective;
@@ -71,7 +72,7 @@ use objectives::ObjectiveDef;
 use robot::{ROBOT_MAX_HEALTH, ROBOT_SHAPE, Robot};
 use vehicles::{MotorcycleTuning, VehicleContactBody, Vehicles, step_motorcycle};
 use weapons::{
-    compute_player_aim_3d, direct_player_aim_3d, is_rocket_danger_close_3d,
+    compute_player_aim_3d, direct_player_aim_3d, is_rocket_danger_close_3d, player_weapon_range,
 };
 
 pub const PLAYER_MAX_SPEED: f32 = 5.2;
@@ -274,6 +275,13 @@ impl Stage {
         match self {
             Self::Residential(b) => b.caches(),
             Self::County(c) => c.caches(),
+        }
+    }
+
+    fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        match self {
+            Self::Residential(stage) => stage.has_supply_crate(tile),
+            Self::County(stage) => stage.has_supply_crate(tile),
         }
     }
 
@@ -530,6 +538,43 @@ fn prop_collider_may_hit(anchor: &PropAnchor, def: PropDef, bounds: Aabb3) -> bo
         && py - sy <= bounds.max.y
 }
 
+#[derive(Clone, Copy)]
+struct FixtureColliders<'a> {
+    anchors: &'a [PropAnchor],
+    hp: &'a std::collections::HashMap<u64, u16>,
+}
+
+impl FixtureColliders<'_> {
+    fn append(self, world: &dyn SpatialWorld, bounds: Aabb3, out: &mut Vec<Collider>) {
+        for anchor in self.anchors {
+            if self.hp.get(&anchor.anchor_uid).is_some_and(|hp| *hp == 0) {
+                continue;
+            }
+            let def = anchor.id.def();
+            if !prop_collider_may_hit(anchor, def, bounds) {
+                continue;
+            }
+            let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
+                (def.collision_max.y, def.collision_max.x)
+            } else {
+                (def.collision_max.x, def.collision_max.y)
+            };
+            let pivot = anchor.pivot(resolve_tile_support(world, anchor.tile).0);
+            let collider = Collider {
+                bounds: Aabb3::new(
+                    Vec3::new(pivot.x - sx, pivot.y - sy, pivot.z + def.collision_min.z),
+                    Vec3::new(pivot.x + sx, pivot.y + sy, pivot.z + def.collision_max.z),
+                ),
+                kind: crate::spatial::ColliderKind::Prop { tile: anchor.tile, prop: None },
+                material: def.material,
+            };
+            if collider.bounds.intersects(bounds) {
+                out.push(collider);
+            }
+        }
+    }
+}
+
 /// Combat-facing view that overlays sparse fixture props on the generated stage.
 struct StageWithProps<'a> {
     stage: &'a mut Stage,
@@ -548,37 +593,9 @@ impl SpatialWorld for StageWithProps<'_> {
     }
     fn colliders_in(&self, bounds: Aabb3, out: &mut Vec<Collider>) {
         self.stage.colliders_in(bounds, out);
-        for a in self.anchors {
-            if self.hp.get(&a.anchor_uid).is_some_and(|hp| *hp == 0) {
-                continue;
-            }
-            let d = a.id.def();
-            if !prop_collider_may_hit(a, d, bounds) {
-                continue;
-            }
-            let (sx, sy) = if matches!(a.facing, PropFacing::East | PropFacing::West) {
-                (d.collision_max.y, d.collision_max.x)
-            } else {
-                (d.collision_max.x, d.collision_max.y)
-            };
-            let z = resolve_tile_support(self.stage, a.tile).0;
-            let p = a.pivot(z);
-            let c = Collider {
-                bounds: Aabb3::new(
-                    Vec3::new(p.x - sx, p.y - sy, p.z),
-                    Vec3::new(p.x + sx, p.y + sy, p.z + d.collision_max.z),
-                ),
-                kind: crate::spatial::ColliderKind::Prop {
-                    tile: a.tile,
-                    prop: None,
-                },
-                material: d.material,
-            };
-            if c.bounds.intersects(bounds) {
-                out.push(c);
-            }
-        }
+        FixtureColliders { anchors: self.anchors, hp: self.hp }.append(self.stage, bounds, out);
     }
+
     fn surface_quads_in(&self, min: Position, max: Position, out: &mut Vec<SurfaceQuad>) {
         self.stage.surface_quads_in(min, max, out)
     }
@@ -617,7 +634,7 @@ impl CombatWorld for StageWithProps<'_> {
         {
             return false;
         }
-        self.stage.is_walkable(tile, v)
+        !self.stage.has_supply_crate(tile) && self.stage.is_walkable(tile, v)
     }
     fn building_id(&self, tile: Tile3D) -> BuildingId {
         self.stage.building_id(tile)
@@ -1079,6 +1096,7 @@ impl ActionGame {
         }
 
         let siege = SiegeController::fort_defense(seed, &layout, &county);
+        let gas_tanks = layout.gas_tanks();
         let stage = Stage::County(Box::new(county));
         let robot = Robot::disabled(player, player_body);
         let mut game = Self {
@@ -1137,6 +1155,11 @@ impl ActionGame {
             sprinkler_active: false,
             sprinkler_route: Vec::new(),
         };
+        for tank in gas_tanks {
+            if !game.add_prop_fixture(tank) {
+                return Err("Fort Defense gas tank overlaps an obstruction");
+            }
+        }
         game.sync_county_blueprint_props();
         game.sync_county_blueprint_readables();
         Ok(game)
@@ -1777,7 +1800,21 @@ impl ActionGame {
 
         if let Stage::County(county) = &mut self.stage {
             let scavenger_hazards = self.elements.heated_tiles(140).into_iter().map(|(tile, _)| tile).collect();
-            let (doors, close_requests) = county.step_scavengers_avoiding(&self.world, focus, self.tick, &scavenger_hazards);
+            let scavenger_bodies: Vec<_> = [Some(BodyObstacle {
+                foot: self.player_body.position,
+                shape: PLAYER_SHAPE,
+            }), actors::CombatTarget::robot(&self.robot).map(actors::CombatTarget::movement_obstacle)]
+                .into_iter()
+                .flatten()
+                .chain(self.monsters.iter().filter(|monster| monster.is_alive()).map(|monster| BodyObstacle {
+                    foot: monster.resolved_body(county.as_ref()).position,
+                    ..monster.movement_obstacle()
+                }))
+                .collect();
+            let fixtures = FixtureColliders { anchors: &self.prop_anchors, hp: &self.prop_hp };
+            let (doors, close_requests) = county.step_scavengers_with_bodies(
+                &self.world, focus, self.tick, &scavenger_hazards, &scavenger_bodies, Some(fixtures),
+            );
             for at in doors {
                 let (z, _, _) = resolve_tile_support(county.as_ref(), at);
                 self.events.push(ActionEvent::ScavengerDoorToggled { at, pos: at.center().extend(z), opened: true });
@@ -1899,7 +1936,7 @@ impl ActionGame {
             terrain_version: &mut self.prop_revision,
         };
         if self.robot_enabled
-            && let Some(intent) = self.robot.step(
+            && let Some(intent) = self.robot.step_with_bodies(
                 &combat,
                 &mut self.ai.pathfinder,
                 self.player,
@@ -1908,6 +1945,7 @@ impl ActionGame {
                 &self.noises,
                 self.seed,
                 self.tick,
+                &self.ai.human_targets,
             )
             && let Some(target) = self
                 .monsters
@@ -2317,7 +2355,10 @@ impl ActionGame {
                 }
             }
 
-            if let Some((weapon_opt, direction, muzzle_height, aim_dir3)) = chosen {
+            if let Some((weapon_opt, direction, muzzle_height, aim_dir3)) = chosen
+                && let Stage::County(county) = &mut self.stage
+                && county.turn_scavenger_to_aim(person.id, self.tick, direction)
+            {
                 if let Some(w) = weapon_opt {
                     inventory.select_weapon(w, &mut Vec::new());
                 } else {
@@ -2359,13 +2400,13 @@ impl ActionGame {
                 );
                 if cooldown_before == 0 && inventory.fire_cooldown > 0 {
                     if let Stage::County(county) = &mut self.stage {
-                        county.mark_scavenger_firing(person.id, self.tick, direction);
+                        county.mark_scavenger_firing(person.id, self.tick);
                         if inventory.equipped == Some(Weapon::Flamethrower) {
                             county.mark_scavenger_flame(person.id, self.tick);
                         }
                     }
                 }
-            } else {
+            } else if chosen.is_none() {
                 if inventory.equipped.is_some_and(|w| {
                     w != Weapon::Axe
                         && inventory.mag[w.slot()] == 0
@@ -2913,13 +2954,15 @@ impl ActionGame {
             || !self.player_body.motion.is_grounded()
             || !self.stage.has_floor(prev_tile)
         {
-            let move_res = move_kinematic_with_horizontal_vel(
+            let obstacles = self.nearby_bodies(self.player.position);
+            let move_res = move_kinematic_avoiding_bodies(
                 &self.spatial(),
                 PLAYER_SHAPE,
                 self.player_body,
                 horiz_vel,
                 DT,
                 &params,
+                &obstacles,
             );
             self.player_body = move_res.state;
             self.player.position = self.player_body.position.xy();
@@ -3112,9 +3155,11 @@ impl ActionGame {
 
     fn take_stairs(&mut self, stair_tile: Tile3D, dest: Tile3D, landing: (i8, i8)) {
         let from_floor = self.player.floor;
-        self.last_stair_travel_up = dest.floor > from_floor;
-        self.player.floor = dest.floor;
-
+        let obstacles = self.nearby_bodies(dest.center());
+        let clear_of_bodies = |position: Vec2| {
+            let (z, _, _) = resolve_actor_support(&self.stage, position, dest.floor);
+            !obstacles.iter().any(|body| body.overlaps(position.extend(z), PLAYER_SHAPE))
+        };
         let gz = self.stage.terrain_at(dest.center()).map_or(0.0, |t| t.z);
         let probe_origin = dest
             .center()
@@ -3171,18 +3216,29 @@ impl ActionGame {
                     )
                     .is_none()
             };
-            if self.stage.is_walkable(exit_tile, false) && clear {
-                chosen_pos = Some(dest.center() + d_vec * 0.78);
+            let position = dest.center() + d_vec * 0.78;
+            if self.stage.is_walkable(exit_tile, false)
+                && !self.stage.has_supply_crate(exit_tile)
+                && clear
+                && clear_of_bodies(position)
+            {
+                chosen_pos = Some(position);
                 break;
             }
         }
 
-        self.player.position = chosen_pos.unwrap_or_else(|| {
+        let position = chosen_pos.unwrap_or_else(|| {
             Vec2::new(
                 dest.x as f32 + landing.0 as f32 * 0.42,
                 dest.y as f32 + landing.1 as f32 * 0.42,
             )
         });
+        if !clear_of_bodies(position) || self.stage.has_supply_crate(Tile3D::from_vec2(position, dest.floor)) {
+            return;
+        }
+        self.last_stair_travel_up = dest.floor > from_floor;
+        self.player.floor = dest.floor;
+        self.player.position = position;
         let (pz, psup, _) = resolve_actor_support(&self.stage, self.player.position, dest.floor);
         self.player_body =
             BodyState::from_pose_2d(self.player.position, self.player.facing, pz, psup);
@@ -3530,6 +3586,9 @@ impl ActionGame {
                 let from_floor = self.player.floor;
                 let prev_pos = self.player_body.position;
                 let (landing_z, landing_sup, _) = resolve_tile_support(&self.stage, landing);
+                if self.landing_is_occupied(landing.center().extend(landing_z), landing) {
+                    return;
+                }
                 self.player.floor = landing.floor;
                 self.player.position = landing.center();
                 self.drop_recovery_ticks = DROP_RECOVERY_TICKS;
@@ -3583,6 +3642,9 @@ impl ActionGame {
                 {
                     let prev_pos = self.player_body.position;
                     let (dest_z, dest_sup, _) = resolve_tile_support(&self.stage, dest);
+                    if self.landing_is_occupied(dest.center().extend(dest_z), dest) {
+                        return;
+                    }
                     self.player.position = dest.center();
                     self.player_body = BodyState::from_pose_2d(
                         dest.center(),
@@ -3764,6 +3826,40 @@ impl ActionGame {
         self.player_body
     }
 
+    pub(crate) fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.stage.has_supply_crate(tile)
+    }
+
+    fn nearby_bodies(&self, origin: Vec2) -> Vec<BodyObstacle> {
+        let within_reach = |position| (origin - position).length_squared() <= 16.0;
+        let mut bodies: Vec<_> = self.monsters.iter()
+            .filter(|monster| monster.is_alive() && within_reach(monster.pos))
+            .map(|monster| BodyObstacle {
+                foot: monster.resolved_body(&self.stage).position,
+                ..monster.movement_obstacle()
+            })
+            .collect();
+        if let Some(robot) = actors::CombatTarget::robot(&self.robot) {
+            bodies.push(robot.movement_obstacle());
+        }
+        if let Stage::County(county) = &self.stage {
+            bodies.extend(
+                county.local_scavenger_poses().into_iter()
+                    .filter(|pose| within_reach(pose.position))
+                    .map(|pose| BodyObstacle {
+                        foot: pose.position.extend(resolve_actor_support(county.as_ref(), pose.position, pose.floor).0),
+                        shape: PLAYER_SHAPE,
+                    }),
+            );
+        }
+        bodies
+    }
+
+    fn landing_is_occupied(&self, foot: Vec3, tile: Tile3D) -> bool {
+        self.stage.has_supply_crate(tile)
+            || self.nearby_bodies(foot.xy()).iter().any(|body| body.overlaps(foot, PLAYER_SHAPE))
+    }
+
     pub fn blasts(&self) -> Vec<BlastView> {
         self.active_blasts
             .iter()
@@ -3789,27 +3885,25 @@ impl ActionGame {
     pub fn player_render_state(&self) -> PlayerRenderState {
         let interact = self.compute_interact_action(true);
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
-        let range = self
-            .inventory
-            .equipped
-            .map_or(1.45, |w| weapon_spec(w).range);
-        let (mut muzzle_pos, mut aim_dir) = compute_player_aim_3d(
-            &self.stage,
-            self.player_body,
-            self.player.floor,
-            self.player.facing,
-            range,
-            &self.monsters,
-        );
-        if self.view_direct {
-            (muzzle_pos, aim_dir) = direct_player_aim_3d(
+        let range = player_weapon_range(self.inventory.equipped.unwrap_or(Weapon::Axe));
+        let (muzzle_pos, aim_dir) = if self.view_direct {
+            direct_player_aim_3d(
                 &self.stage,
                 self.player_body,
                 self.player.facing,
                 self.view_pitch,
                 range,
-            );
-        }
+            )
+        } else {
+            compute_player_aim_3d(
+                &self.stage,
+                self.player_body,
+                self.player.floor,
+                self.player.facing,
+                range,
+                &self.monsters,
+            )
+        };
         let ground_normal = if self.player_body.motion.is_grounded() {
             support_normal_at(
                 &self.stage,
@@ -4076,8 +4170,7 @@ impl ActionGame {
         &self.prop_anchors
     }
 
-    /// Adds a deliberately controlled prop fixture to the snapshot registry. This is
-    /// intended for gallery/reference scenes; procedural generation does not call it.
+    /// Adds a deliberately placed prop fixture to the snapshot registry.
     pub fn add_prop_fixture(&mut self, anchor: PropAnchor) -> bool {
         if self
             .prop_anchors
@@ -4154,39 +4247,7 @@ impl ActionGame {
     }
 
     pub(crate) fn prop_colliders_in(&self, bounds: Aabb3, out: &mut Vec<Collider>) {
-        for anchor in &self.prop_anchors {
-            if self
-                .prop_hp
-                .get(&anchor.anchor_uid)
-                .is_some_and(|hp| *hp == 0)
-            {
-                continue;
-            }
-            let def = anchor.id.def();
-            if !prop_collider_may_hit(anchor, def, bounds) {
-                continue;
-            }
-            let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
-                (def.collision_max.y, def.collision_max.x)
-            } else {
-                (def.collision_max.x, def.collision_max.y)
-            };
-            let pivot = anchor.pivot(resolve_tile_support(&self.stage, anchor.tile).0);
-            let c = Collider {
-                bounds: Aabb3::new(
-                    Vec3::new(pivot.x - sx, pivot.y - sy, pivot.z + def.collision_min.z),
-                    Vec3::new(pivot.x + sx, pivot.y + sy, pivot.z + def.collision_max.z),
-                ),
-                kind: crate::spatial::ColliderKind::Prop {
-                    tile: anchor.tile,
-                    prop: None,
-                },
-                material: def.material,
-            };
-            if c.bounds.intersects(bounds) {
-                out.push(c);
-            }
-        }
+        FixtureColliders { anchors: &self.prop_anchors, hp: &self.prop_hp }.append(&self.stage, bounds, out);
     }
 
     pub fn has_cache_at(&self, p: Position) -> bool {
@@ -4567,6 +4628,11 @@ mod tests {
     fn quake_jump_preserves_momentum_and_look_applies_before_shot() {
         let mut game = super::ActionGame::residential(42);
         game.monsters.clear();
+        game.robot_enabled = false;
+        // Use the open east-west street so a solid cache or companion cannot
+        // stop the run-up to the jump.
+        let (min, _) = game.block_bounds().unwrap();
+        game.player.position = super::Tile3D::new(min.x + 7, min.y + 27, 0).center();
         game.inventory.equipped = Some(super::Weapon::Pistol);
         game.inventory.mag[super::Weapon::Pistol.slot()] = 5;
         for _ in 0..15 {
@@ -6222,6 +6288,46 @@ mod tests {
         game.monsters.clear();
         game.step(interact);
         assert_open(&game, false);
+    }
+
+    #[test]
+    fn player_stops_at_solid_cache_and_living_body() {
+        let mut game = ActionGame::fort_defense(42).expect("Fort Defense");
+        let cache = game.fort_layout().unwrap().caches[5];
+        let approach = Tile3D::new(cache.tile.x + 3, cache.tile.y, 0);
+        assert_eq!(game.teleport(approach), Some(approach));
+        let east = ActionInput { movement: Vec2::new(1.0, 0.0), ..ActionInput::default() };
+        let west = ActionInput { movement: -east.movement, ..ActionInput::default() };
+        for _ in 0..60 {
+            game.step_player_movement(west);
+        }
+        let dist = game.player.position.distance(cache.tile.center());
+        assert!((0.61..0.67).contains(&dist), "player stops at crate lip: {dist}");
+        assert_eq!(game.hud().interact_prompt, InteractPrompt::Search);
+        game.resolve_interact(false);
+        assert!(game.caches().iter().any(|c| c.id == cache.id && c.opened));
+        game.step_player_movement(west);
+        assert!(game.player.position.distance(cache.tile.center()) >= 0.61);
+
+        let occupied = Tile3D::new(approach.x + 2, approach.y, 0);
+        game.monsters.push(Monster::new_in_world(
+            MonsterId(44),
+            MonsterKind::Shambler,
+            0,
+            occupied,
+            &game.stage,
+        ));
+        for _ in 0..100 {
+            game.step_player_movement(east);
+        }
+        let separation = PLAYER_RADIUS + game.monsters[0].radius();
+        let stop_x = game.player.position.x;
+        assert!((occupied.x as f32 - separation - stop_x).abs() < 0.02);
+        game.monsters.clear();
+        for _ in 0..20 {
+            game.step_player_movement(east);
+        }
+        assert!(game.player.position.x > occupied.x as f32);
     }
 
     #[test]

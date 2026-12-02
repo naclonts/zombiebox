@@ -82,6 +82,7 @@ pub fn visible_zombie_records(
         if !scene
             .local_visibility
             .is_actor_visible(monster.pos, monster.floor)
+            && !scene.cross_floor_visible_monsters.contains(&monster.id)
         {
             continue;
         }

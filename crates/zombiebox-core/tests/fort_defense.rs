@@ -4,9 +4,9 @@ use zombiebox_core::spatial::collision::sweep_circle_rect_2d;
 use zombiebox_core::{
     Aabb3, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome, CacheId, CardinalSide,
     ColliderKind, DoorAxis, EnvironmentLighting, FLOOR_H, FORT_DEFENSE_WAVES, FORT_SIZE,
-    KEEP_OFFSET, KEEP_SIZE, MAX_CONCURRENT_SIEGE_MONSTERS, MonsterId, MonsterKind, ObjectiveKind,
-    PLAYER_HEIGHT, PLAYER_RADIUS, Position, RobotBehavior, RobotCommand, SiegeHud, SpatialWorld,
-    Surface, SurvivorActivity, Tile3D, TileKind, Vec2, Vec3, Weapon,
+    InteractPrompt, KEEP_OFFSET, KEEP_SIZE, MAX_CONCURRENT_SIEGE_MONSTERS, MonsterId, MonsterKind,
+    ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS, Position, RobotBehavior, RobotCommand, SiegeHud,
+    SpatialWorld, Surface, SurvivorActivity, Tile3D, TileKind, Vec2, Vec3, Weapon,
 };
 
 fn classify_cardinal_side(center: Position, pos: Position) -> CardinalSide {
@@ -96,16 +96,26 @@ fn assert_bilateral_capsule_sweep(
 }
 
 fn walk_to_tile(game: &mut ActionGame, target: Tile3D, max_ticks: usize) {
-    for _ in 0..max_ticks {
+    walk_until(game, target, max_ticks, |game| {
         let body = game.player_body();
-        let pos = body.position.xy();
-        let floor = game.player_pose().floor;
-        let dist = pos.distance(target.center());
-        let speed = body.velocity.xy().length();
-        if floor == target.floor && dist <= 0.18 && speed <= 0.4 {
+        game.player_pose().floor == target.floor
+            && body.position.xy().distance(target.center()) <= 0.18
+            && body.velocity.xy().length() <= 0.4
+    });
+}
+
+fn walk_until(
+    game: &mut ActionGame,
+    target: Tile3D,
+    max_ticks: usize,
+    arrived: impl Fn(&ActionGame) -> bool,
+) {
+    for _ in 0..max_ticks {
+        if arrived(game) {
             return;
         }
-        let delta = target.center() - pos;
+        let delta = target.center() - game.player_body().position.xy();
+        let dist = delta.length();
         let movement = if dist > 0.12 {
             let scale = (dist * 1.5).clamp(0.2, 1.0);
             delta.normalized() * scale
@@ -464,7 +474,11 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
     // Walk on foot inside the fort (Keep F0 -> Courtyard N -> Courtyard S -> Keep stairs F0->F1 -> F1 -> F0)
     // and interact with every single fort cache!
     let loot_at = |game: &mut ActionGame, target: Tile3D| {
-        walk_to_tile(game, target, 400);
+        walk_until(game, target, 400, |game| {
+            let player = game.player_render_state();
+            player.interact_prompt == InteractPrompt::Search
+                && player.near_interact_tile == Some(target)
+        });
         game.step(ActionInput {
             interact: true,
             ..ActionInput::default()
@@ -800,7 +814,15 @@ fn full_five_wave_siege_lifecycle_win_loss_and_ally_survival() {
     let mut won_events = 0usize;
 
     // Clear attackers with heat to exercise the siege lifecycle independently of weapon balance.
-    for _tick in 0..10_000 {
+    let scheduled_ticks: usize = FORT_DEFENSE_WAVES
+        .iter()
+        .map(|wave| {
+            usize::from(wave.breather_before_ticks)
+                + wave.total_count() * (usize::from(wave.spawn_interval_ticks) + 1)
+        })
+        .sum();
+    // Allow time for occupied spawn tiles, the live cap, and the last infected to clear.
+    for _tick in 0..(scheduled_ticks + scheduled_ticks / 3) {
         let status = game.siege_status();
         let hud = game.hud();
 
@@ -821,7 +843,7 @@ fn full_five_wave_siege_lifecycle_win_loss_and_ally_survival() {
                 waves_seen.push(status[0]);
                 assert_eq!(
                     hud.zombies_total,
-                    [40, 56, 72, 88, 112][usize::from(status[0] - 1)]
+                    [160, 224, 288, 352, 448][usize::from(status[0] - 1)]
                 );
             }
             assert_eq!(

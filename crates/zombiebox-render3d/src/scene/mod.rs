@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use zombiebox_core::spatial::SpatialWorld;
 
 use zombiebox_core::{
-    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Position, Tile3D, TileKind,
-    TileVisibility, Vec2 as SimVec2,
+    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Floor, MonsterView, Position,
+    Tile3D, TileKind, TileVisibility, Vec2 as SimVec2,
 };
 
 use crate::camera::CameraFrame;
@@ -25,6 +25,36 @@ pub use snapshot::{
 };
 
 pub const CUTAWAY_FADE_S: f32 = 0.16;
+
+pub(crate) fn cross_floor_sight_candidate(
+    game: &ActionGame,
+    visibility: &LocalVisibilityGrid,
+    position: SimVec2,
+    floor: Floor,
+) -> bool {
+    const STAIR_SIGHT_RANGE_SQUARED: f32 = 12.0 * 12.0;
+    let viewer = game.player_pose();
+    viewer.floor.abs_diff(floor) == 1
+        && (position - viewer.position).length_squared() <= STAIR_SIGHT_RANGE_SQUARED
+        && visibility
+            .sample(Tile3D::from_vec2(position, floor))
+            .is_some_and(|cell| cell.visibility != TileVisibility::Visible)
+}
+
+fn cross_floor_monster_visible(
+    game: &ActionGame,
+    visibility: &LocalVisibilityGrid,
+    monster: &MonsterView,
+) -> bool {
+    if !cross_floor_sight_candidate(game, visibility, monster.pos, monster.floor) {
+        return false;
+    }
+
+    // An actor can be visible through a stair opening before its foot reaches the next floor.
+    // Sample the actual body so the floor, railings, and walls can still occlude it.
+    let torso = monster.body.position + (monster.eye_pos - monster.body.position) * 0.55;
+    game.has_line_of_sight_to_point(monster.eye_pos) || game.has_line_of_sight_to_point(torso)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneConfig {
@@ -423,6 +453,13 @@ impl SceneManager {
             Vec::new()
         };
 
+        let monsters = game.monster_views();
+        let cross_floor_visible_monsters = monsters
+            .iter()
+            .filter(|monster| cross_floor_monster_visible(game, &local_visibility, monster))
+            .map(|monster| monster.id)
+            .collect();
+
         let dynamic = DynamicSceneState {
             sim_tick: tick,
             mode: game.mode(),
@@ -440,7 +477,8 @@ impl SceneManager {
             player,
             vehicles: game.vehicle_views().collect(),
             mounted_vehicle: game.mounted_vehicle(),
-            monsters: game.monster_views(),
+            monsters,
+            cross_floor_visible_monsters,
             survivors: game.survivor_views(),
             projectiles: game.projectiles(),
             caches,
@@ -532,7 +570,7 @@ mod tests {
     use super::*;
     use crate::camera::{CameraMode, CameraRig, CameraTarget};
     use crate::coords::tile_local_in_chunk;
-    use zombiebox_core::{ActionInput, DamageKind, Weapon};
+    use zombiebox_core::{ActionInput, DamageKind, InteractPrompt, Weapon};
 
     #[test]
     fn cutaways_follow_occupied_wings_and_floor_height() {
@@ -826,13 +864,10 @@ mod tests {
             .find(|c| !c.opened)
             .expect("residential has an unopened cache");
 
-        // Walk toward starter cache
+        // Approach the solid crate until it is within interaction reach.
         for _ in 0..90 {
             let p = game.player_body().position.xy();
             let delta = starter_cache.pos.center() - p;
-            if delta.length() < 0.6 {
-                break;
-            }
             game.step(ActionInput {
                 movement: delta.normalized(),
                 ..Default::default()
@@ -843,6 +878,12 @@ mod tests {
                 frame.dirty_chunks.is_empty(),
                 "walking visibility/cutaway caused rebuilds"
             );
+            let player = frame.dynamic.player.render;
+            if player.interact_prompt == InteractPrompt::Search
+                && player.near_interact_tile == Some(starter_cache.pos)
+            {
+                break;
+            }
         }
 
         // Interact to loot the cache
@@ -907,6 +948,83 @@ mod tests {
         let snap_fresh = manager.prepare_at_focus(&fresh, fresh.player_tile().pos(), 0.016);
         assert!(!snap_fresh.dirty_chunks.is_empty());
         assert_eq!(snap_fresh.dynamic.seed, 99);
+    }
+
+    #[test]
+    fn fort_stair_opening_reveals_climbing_zombie_without_revealing_below_slab() {
+        use crate::animation::zombie::{ZombieSkeleton, visible_zombie_records, zombie_archetype};
+        use zombiebox_core::MonsterId;
+
+        let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+        let layout = game.fort_layout().expect("fort layout");
+        let stair = layout.stairs_bottom;
+        let landing = Tile3D::new(stair.x + 1, stair.y, 1);
+        let foundation_z = layout.foundation_z;
+        assert_eq!(game.teleport(landing), Some(landing));
+
+        let mut climbing = ActionGame::residential(42).monster_views()[0];
+        let eye_height = climbing.eye_pos.z - climbing.body.position.z;
+        let rig = [(
+            zombie_archetype(climbing.kind, climbing.id),
+            ZombieSkeleton { joints: Vec::new() },
+        )];
+        let place = |monster: &mut MonsterView, pos: SimVec2, z: f32| {
+            monster.floor = 0;
+            monster.pos = pos;
+            monster.body.position = pos.extend(z);
+            monster.elevation = z;
+            monster.eye_pos = pos.extend(z + eye_height);
+        };
+        let mut blocked = climbing;
+        blocked.id = MonsterId(climbing.id.0 + 2);
+        place(&mut blocked, landing.center(), foundation_z);
+
+        let mut manager = SceneManager::new();
+        let mut scene = manager.prepare_at_focus(&game, landing.pos(), 0.0).dynamic;
+        assert!(
+            !scene
+                .local_visibility
+                .is_actor_visible(blocked.pos, blocked.floor)
+        );
+        assert!(!cross_floor_monster_visible(
+            &game,
+            &scene.local_visibility,
+            &blocked,
+        ));
+
+        // These points lie on the same flight while the zombie's semantic floor is still F0.
+        for x in [-0.3, 0.0, 0.3] {
+            let pos = stair.center() + SimVec2::new(x, 0.0);
+            let mut supports = Vec::new();
+            game.spatial().supports_at(pos, &mut supports);
+            let z = supports
+                .iter()
+                .find(|support| support.is_stair)
+                .expect("support on Keep stairs")
+                .z;
+            place(&mut climbing, pos, z);
+            assert!(
+                !scene
+                    .local_visibility
+                    .is_actor_visible(climbing.pos, climbing.floor)
+            );
+
+            scene.monsters = vec![climbing, blocked];
+            scene.cross_floor_visible_monsters = scene
+                .monsters
+                .iter()
+                .filter(|monster| {
+                    cross_floor_monster_visible(&game, &scene.local_visibility, monster)
+                })
+                .map(|monster| monster.id)
+                .collect();
+            let records = visible_zombie_records(&scene, &rig);
+            assert_eq!(
+                records.iter().map(|record| record.id).collect::<Vec<_>>(),
+                vec![climbing.id],
+                "the zombie must be visible at offset {x}, while the slab hides the other one"
+            );
+        }
     }
 
     #[test]

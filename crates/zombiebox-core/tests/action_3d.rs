@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionInput, BuildingKind, ColliderKind, FLOOR_H, FloorTransition,
@@ -15,6 +15,7 @@ fn pos_center(p: Position) -> Vec2 {
 fn find_tile_path_on_floor(game: &ActionGame, start: Tile3D, goal: Tile3D) -> Option<Vec<Tile3D>> {
     assert_eq!(start.floor, goal.floor);
     let fl = start.floor;
+    let crates: HashSet<_> = game.caches().into_iter().map(|cache| cache.pos).collect();
     let mut visited: HashMap<Position, Position> = HashMap::new();
     let mut queue = VecDeque::new();
     visited.insert(start.pos(), start.pos());
@@ -33,7 +34,9 @@ fn find_tile_path_on_floor(game: &ActionGame, start: Tile3D, goal: Tile3D) -> Op
         }
         for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
             let next = Position::new(cur.x + dx, cur.y + dy);
-            if visited.contains_key(&next) {
+            if visited.contains_key(&next)
+                || (next != goal.pos() && crates.contains(&Tile3D::from_pos(next, fl)))
+            {
                 continue;
             }
             let Some(info) = game.tile_render_info(next, fl) else {
@@ -64,11 +67,23 @@ fn walk_path_on_floor(game: &mut ActionGame, goal: Tile3D, max_ticks_per_tile: u
     if start == goal {
         return true;
     }
+    let searching = game
+        .caches()
+        .iter()
+        .any(|cache| cache.pos == goal && !cache.opened);
     let Some(path) = find_tile_path_on_floor(game, start, goal) else {
         return false;
     };
     for wp in path {
         for _ in 0..max_ticks_per_tile {
+            if searching {
+                let player = game.player_render_state();
+                if player.interact_prompt == InteractPrompt::Search
+                    && player.near_interact_tile == Some(goal)
+                {
+                    return true;
+                }
+            }
             if game.player_pose().floor != wp.floor {
                 return wp == goal;
             }
@@ -85,7 +100,12 @@ fn walk_path_on_floor(game: &mut ActionGame, goal: Tile3D, max_ticks_per_tile: u
             });
         }
     }
-    game.player_tile() == goal || game.player_pose().position.distance(goal.center()) <= 0.45
+    if searching {
+        let player = game.player_render_state();
+        player.interact_prompt == InteractPrompt::Search && player.near_interact_tile == Some(goal)
+    } else {
+        game.player_tile() == goal || game.player_pose().position.distance(goal.center()) <= 0.45
+    }
 }
 
 #[test]

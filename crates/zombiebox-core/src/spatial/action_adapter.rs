@@ -312,6 +312,7 @@ pub(crate) trait SpatialStageSource {
     fn floors_at(&self, pos: Position) -> Floor;
     fn playable_bounds(&self) -> (Position, Position);
     fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell>;
+    fn has_supply_crate(&self, tile: Tile3D) -> bool;
     fn building_by_id(&self, id: BuildingId) -> Option<&BuildingInfo>;
     fn authored_stair_landing(&self, _tile: Tile3D) -> Option<(i8, i8)> {
         None
@@ -466,6 +467,10 @@ impl SpatialStageSource for ActionGame {
 
     fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell> {
         self.spatial_cell(tile)
+    }
+
+    fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.has_supply_crate(tile)
     }
 
     fn building_by_id(&self, id: BuildingId) -> Option<&BuildingInfo> {
@@ -1246,6 +1251,32 @@ pub(crate) fn stage_colliders_in<S: SpatialStageSource + ?Sized>(
                 };
 
                 emit_tile_floor_colliders(src, tile, cell, z_base, b_info, bounds, out);
+
+                if src.has_supply_crate(tile) {
+                    let z = if b_info.is_some() {
+                        z_base
+                    } else {
+                        world
+                            .terrain_at(tile.center())
+                            .map_or(z_base, |terrain| terrain.z)
+                    };
+                    // Match the body of the visible loot crate, including the lid lip.
+                    let center = tile.center().extend(z);
+                    let collider = Collider {
+                        bounds: Aabb3::new(
+                            center + Vec3::new(-0.40, -0.32, 0.0),
+                            center + Vec3::new(0.40, 0.32, 0.58),
+                        ),
+                        kind: ColliderKind::Prop {
+                            tile,
+                            prop: Some(PropKind::Crate),
+                        },
+                        material: Material::WoodLight,
+                    };
+                    if collider.bounds.intersects(bounds) {
+                        out.push(collider);
+                    }
+                }
 
                 if let Some(b) = b_info {
                     if fl >= 1 && !matches!(cell.kind, TileKind::StairsDown | TileKind::StairsBoth)

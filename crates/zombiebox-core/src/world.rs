@@ -782,12 +782,16 @@ impl World {
         if floor == 0 {
             return self.tile_at(p).is_some_and(Tile::walkable);
         }
+        self.authored_feature_at(p, floor)
+            .is_some_and(|f| f != Feature::Empty && f.walkable())
+    }
+
+    pub(crate) fn authored_feature_at(&self, p: Position, floor: u8) -> Option<Feature> {
         p.index()
             .and_then(|i| {
                 let c = self.county.as_ref()?;
                 c.parcels.feature_at(p, i, floor, self.seed, &c.tiles)
             })
-            .is_some_and(|f| f != Feature::Empty && f.walkable())
     }
 
     pub fn district_at(&self, p: Position) -> Option<District> {

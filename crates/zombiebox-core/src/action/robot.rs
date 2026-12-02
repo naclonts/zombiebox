@@ -1,9 +1,11 @@
 //! Deterministic companion robot policy, navigation, and local threat memory.
 
 use crate::spatial::{BodyShape, BodyState, Vec2, Vec3};
+use crate::spatial::kinematics::BodyObstacle;
 
+use super::actors::CombatTarget;
 use super::ai::{self, Monster, Pathfinder};
-use super::types::{CombatWorld, MonsterId, MonsterKind, NoiseEvent, Pose, Tile3D, mix64};
+use super::types::{CombatWorld, DT, MonsterId, MonsterKind, NoiseEvent, Pose, Tile3D, mix64};
 
 use super::vehicles::MPH_PER_UNIT_PER_SECOND;
 
@@ -14,6 +16,7 @@ pub(super) const ROBOT_MAX_HEALTH: u8 = 6;
 /// Top travel speed, in world units per second (60 mph).
 const SPEED: f32 = 60.0 / MPH_PER_UNIT_PER_SECOND;
 const RETURN_SPEED: f32 = SPEED;
+const TURN_RATE: f32 = 6.0;
 const ATTACK_RANGE: f32 = 0.88;
 const ATTACK_WINDUP: u8 = 12;
 const ATTACK_RECOVERY: u8 = 24;
@@ -281,6 +284,7 @@ impl Robot {
     }
 
     /// Advances policy and kinematics once. Attack intent is resolved by the action runtime.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -292,6 +296,22 @@ impl Robot {
         noises: &[NoiseEvent],
         seed: u64,
         tick: u64,
+    ) -> Option<RobotAttackIntent> {
+        self.step_with_bodies(world, pathfinder, player, player_body, monsters, noises, seed, tick, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_with_bodies(
+        &mut self,
+        world: &dyn CombatWorld,
+        pathfinder: &mut Pathfinder,
+        player: Pose,
+        player_body: BodyState,
+        monsters: &[Monster],
+        noises: &[NoiseEvent],
+        seed: u64,
+        tick: u64,
+        humans: &[CombatTarget],
     ) -> Option<RobotAttackIntent> {
         if !self.active || self.health == 0 {
             self.behavior = RobotBehavior::Inactive;
@@ -435,14 +455,24 @@ impl Robot {
                 self.attack_ticks = ATTACK_WINDUP;
                 self.behavior = RobotBehavior::Attack;
                 self.velocity = Vec2::ZERO;
-                self.pose.facing = (enemy.pos - self.pose.position).normalized();
             }
         }
 
+        let nearby = |at: Vec2| (at - self.pose.position).length_squared() <= 16.0;
+        let mut obstacles = vec![BodyObstacle {
+            foot: player_body.position,
+            shape: super::PLAYER_SHAPE,
+        }];
+        obstacles.extend(monsters.iter()
+            .filter(|monster| monster.is_alive() && nearby(monster.pos))
+            .map(Monster::movement_obstacle));
+        obstacles.extend(humans.iter().copied()
+            .filter(|human| nearby(human.foot.xy()))
+            .map(CombatTarget::movement_obstacle));
         let mut desired = Vec2::ZERO;
         if self.attack_target.is_none() {
             if let Some(destination) = destination {
-                let Some(velocity) = self.path_velocity(world, pathfinder, destination) else {
+                let Some(velocity) = self.path_velocity(world, pathfinder, destination, &obstacles) else {
                     return None;
                 };
                 desired = velocity;
@@ -469,19 +499,18 @@ impl Robot {
         self.velocity += self.hurt_impulse;
         self.hurt_impulse *= 0.78;
         self.velocity = self.velocity.clamp_length(self.travel_speed());
-        if self.velocity.length_squared() > 0.01 {
-            let want = self.velocity.normalized();
-            let turn = (want - self.pose.facing).clamp_length(4.2 / 60.0);
-            self.pose.facing = (self.pose.facing + turn).normalized();
+        let desired_facing = self
+            .attack_target
+            .and_then(|id| monsters.iter().find(|enemy| enemy.id == id && enemy.alive))
+            .map_or(self.velocity, |enemy| enemy.pos - self.pose.position);
+        if desired_facing.length_squared() > 0.01 {
+            self.pose.facing = self
+                .pose
+                .facing
+                .turn_toward(desired_facing, TURN_RATE * DT);
         }
         self.body.heading = self.pose.facing.y.atan2(self.pose.facing.x);
-        self.body = ai::step_actor_kinematic(
-            world,
-            self.body,
-            self.pose.floor,
-            ROBOT_SHAPE,
-            self.velocity,
-        );
+        self.body = ai::step_actor_kinematic(world, self.body, ROBOT_SHAPE, self.velocity, &obstacles);
         self.pose.position = self.body.position.xy();
         self.pose.floor =
             crate::spatial::semantic_floor_for_body(world, self.body, self.pose.floor);
@@ -605,6 +634,7 @@ impl Robot {
         world: &dyn CombatWorld,
         pathfinder: &mut Pathfinder,
         destination: Tile3D,
+        obstacles: &[BodyObstacle],
     ) -> Option<Vec2> {
         let here = Tile3D::from_vec2(self.pose.position, self.pose.floor);
         let version = world.terrain_version();
@@ -649,8 +679,11 @@ impl Robot {
             if self.stair_cooldown > 0 {
                 return Some(Vec2::ZERO);
             }
-            self.body =
-                ai::actor_stair_landing(world, paired, landing_dir, self.pose.facing, false);
+            let landing = ai::actor_stair_landing(world, paired, landing_dir, self.pose.facing, false);
+            if obstacles.iter().any(|body| body.overlaps(landing.position, ROBOT_SHAPE)) {
+                return Some(Vec2::ZERO);
+            }
+            self.body = landing;
             self.pose.floor = paired.floor;
             self.pose.position = self.body.position.xy();
             self.velocity = Vec2::ZERO;

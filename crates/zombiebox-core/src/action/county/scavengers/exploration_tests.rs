@@ -564,5 +564,20 @@ fn scavenger_walks_from_room_to_upper_floor() {
             return;
         }
     }
-    panic!("collector did not walk from its room onto the upper floor");
+    let group = &stage.scavengers.as_ref().unwrap().groups[&region];
+    let (_, human) = group
+        .roster
+        .iter()
+        .find(|(member, _)| *member == id)
+        .unwrap();
+    panic!(
+        "collector did not walk from {start:?} onto {goal:?}: pose={:?}, next={:?}, bodies={:?}",
+        human.pose,
+        human.route.first(),
+        group
+            .roster
+            .iter()
+            .map(|(_, human)| human.pose.position)
+            .collect::<Vec<_>>()
+    );
 }

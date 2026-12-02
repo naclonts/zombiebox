@@ -5,6 +5,116 @@ use super::query::{Collider, ColliderKind, SpatialWorld, SupportSurface};
 use super::support::{select_grounded_support, sweep_airborne_support};
 use super::{BodyShape, BodyState, MotionState, SupportId, Vec2, Vec3, WINDOW_LINTEL_Z};
 
+/// A living actor's movement-only cylindrical obstacle.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyObstacle {
+    pub foot: Vec3,
+    pub shape: BodyShape,
+}
+
+impl BodyObstacle {
+    pub fn overlaps(self, foot: Vec3, shape: BodyShape) -> bool {
+        self.overlaps_height(foot.z, shape.height) && self.overlaps_xy(foot.xy(), shape.radius)
+    }
+
+    fn overlaps_height(self, z: f32, height: f32) -> bool {
+        self.foot.z < z + height - 1e-3 && self.foot.z + self.shape.height > z + 1e-3
+    }
+
+    fn overlaps_xy(self, position: Vec2, radius: f32) -> bool {
+        (position - self.foot.xy()).length_squared() < (radius + self.shape.radius - 1e-3).powi(2)
+    }
+}
+
+fn enters_body(obstacles: &[BodyObstacle], before: Vec3, after: Vec3, shape: BodyShape) -> bool {
+    obstacles
+        .iter()
+        .any(|obstacle| obstacle.overlaps(after, shape) && !obstacle.overlaps(before, shape))
+}
+
+fn first_body_contact(
+    obstacles: &[BodyObstacle],
+    foot: Vec3,
+    shape: BodyShape,
+    delta: Vec2,
+) -> Option<(f32, Vec2)> {
+    let a = delta.length_squared();
+    if a <= 1e-12 {
+        return None;
+    }
+    obstacles
+        .iter()
+        .filter_map(|&obstacle| {
+            if !obstacle.overlaps_height(foot.z, shape.height) {
+                return None;
+            }
+            let offset = foot.xy() - obstacle.foot.xy();
+            let b = offset.dot(delta);
+            if b >= 0.0 {
+                // Actors that spawned in contact can move apart.
+                return None;
+            }
+            let radius = shape.radius + obstacle.shape.radius;
+            let c = offset.length_squared() - radius * radius;
+            if c <= 0.0 {
+                return Some((0.0, offset.normalized()));
+            }
+            let discriminant = b * b - a * c;
+            if discriminant <= 0.0 {
+                return None;
+            }
+            let t = (-b - discriminant.sqrt()) / a;
+            (t <= 1.0).then(|| (t, (offset + delta * t).normalized()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Apply physical contacts to the detailed scavenger subsystem's horizontal movement.
+/// Its route follower owns floor changes and keeps the underlying tile constraints.
+pub(crate) fn slide_actor_step(
+    foot: Vec3,
+    shape: BodyShape,
+    delta: Vec2,
+    bodies: &[BodyObstacle],
+    props: &[Collider],
+) -> Vec2 {
+    let mut position = foot.xy();
+    let mut remaining = delta;
+    for _ in 0..3 {
+        if remaining.length_squared() < 1e-12 {
+            break;
+        }
+        let contact = first_body_contact(bodies, position.extend(foot.z), shape, remaining);
+        let prop_hits = props.iter().filter_map(|prop| {
+            if !matches!(prop.kind, ColliderKind::Prop { .. })
+                || prop.bounds.max.z <= foot.z + MoveParams::default().max_step_up
+                || prop.bounds.min.z >= foot.z + shape.height
+            {
+                return None;
+            }
+            sweep_circle_rect_2d(
+                position,
+                remaining,
+                shape.radius,
+                prop.bounds.min.xy(),
+                prop.bounds.max.xy(),
+            )
+        });
+        let Some((t, normal)) = contact
+            .into_iter()
+            .chain(prop_hits)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        else {
+            position += remaining;
+            break;
+        };
+        position += remaining * (t - 1e-4).max(0.0);
+        remaining *= 1.0 - t;
+        remaining -= normal * remaining.dot(normal).min(0.0);
+    }
+    position - foot.xy()
+}
+
 /// Tuning parameters for [`step_kinematic_body`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoveParams {
@@ -271,9 +381,20 @@ fn find_blocking_obstacle(
 pub fn step_kinematic_body(
     world: &dyn SpatialWorld,
     shape: BodyShape,
+    state: BodyState,
+    dt: f32,
+    params: &MoveParams,
+) -> MoveResult {
+    step_kinematic_body_with_obstacles(world, shape, state, dt, params, &[])
+}
+
+fn step_kinematic_body_with_obstacles(
+    world: &dyn SpatialWorld,
+    shape: BodyShape,
     mut state: BodyState,
     dt: f32,
     params: &MoveParams,
+    obstacles: &[BodyObstacle],
 ) -> MoveResult {
     if dt <= 0.0 || !dt.is_finite() {
         return MoveResult {
@@ -352,7 +473,13 @@ pub fn step_kinematic_body(
                     }
                     let z0 = state.position.z + 1e-3;
                     let z1 = state.position.z + shape.height - 1e-3;
-                    let mut earliest: Option<(f32, Vec2, ColliderKind)> = None;
+                    let mut earliest = first_body_contact(
+                        obstacles,
+                        cur_xy.extend(state.position.z),
+                        shape,
+                        rem_xy,
+                    )
+                    .map(|(t, normal)| (t, normal, None));
 
                     for c in &colliders {
                         if !collider_blocks_body(c, &colliders, params) {
@@ -392,7 +519,7 @@ pub fn step_kinematic_body(
                             c.bounds.max.xy(),
                         ) && earliest.is_none_or(|(best_t, _, _)| t_hit < best_t)
                         {
-                            earliest = Some((t_hit, n_xy, c.kind));
+                            earliest = Some((t_hit, n_xy, Some(c.kind)));
                         }
                     }
 
@@ -401,11 +528,14 @@ pub fn step_kinematic_body(
                         break;
                     };
 
-                    record_hit(&mut hit_colliders, kind);
+                    if let Some(kind) = kind {
+                        record_hit(&mut hit_colliders, kind);
+                    }
                     cur_xy += rem_xy * (t_hit - 1e-4).max(0.0);
 
                     if iter == 0
                         && params.doorway_assist
+                        && kind.is_some()
                         && let Some(nudged_xy) = try_doorway_assist(
                             cur_xy,
                             rem_xy * (1.0 - t_hit),
@@ -415,6 +545,13 @@ pub fn step_kinematic_body(
                             &colliders,
                             params,
                         )
+                        && first_body_contact(
+                            obstacles,
+                            cur_xy.extend(state.position.z),
+                            shape,
+                            nudged_xy - cur_xy,
+                        )
+                        .is_none()
                     {
                         cur_xy = nudged_xy;
                         rem_xy *= 1.0 - t_hit;
@@ -482,6 +619,12 @@ pub fn step_kinematic_body(
 
                 if let Some(s) = matched {
                     let new_z = s.z.max(min_collider_step_z).max(bridge_edge_z);
+                    if enters_body(obstacles, state.position, cand_xy.extend(new_z), shape) {
+                        blocked_xy = true;
+                        state.velocity.x = 0.0;
+                        state.velocity.y = 0.0;
+                        continue;
+                    }
                     if new_z - state.position.z > 0.035
                         && ((!s.is_stair && (s.id != cur_sup || s.normal.z > 0.99))
                             || min_collider_step_z > s.z)
@@ -538,6 +681,12 @@ pub fn step_kinematic_body(
                         )
                         .filter(|s| {
                             has_headroom_at(slide_cand.extend(s.z), shape, &colliders, params)
+                                && !enters_body(
+                                    obstacles,
+                                    state.position,
+                                    slide_cand.extend(s.z),
+                                    shape,
+                                )
                         });
                         if let Some(s2) = matched {
                             cand_xy = slide_cand;
@@ -589,7 +738,13 @@ pub fn step_kinematic_body(
                     if rem_xy.length_squared() <= 1e-12 {
                         break;
                     }
-                    let mut earliest: Option<(f32, Vec2, ColliderKind)> = None;
+                    let mut earliest = first_body_contact(
+                        obstacles,
+                        cur_xy.extend(state.position.z),
+                        shape,
+                        rem_xy,
+                    )
+                    .map(|(t, normal)| (t, normal, None));
                     for c in &colliders {
                         if !collider_blocks_body(c, &colliders, params) {
                             continue;
@@ -605,14 +760,16 @@ pub fn step_kinematic_body(
                             c.bounds.max.xy(),
                         ) && earliest.is_none_or(|(best_t, _, _)| t_hit < best_t)
                         {
-                            earliest = Some((t_hit, n_xy, c.kind));
+                            earliest = Some((t_hit, n_xy, Some(c.kind)));
                         }
                     }
                     let Some((t_hit, n_xy, kind)) = earliest else {
                         cur_xy += rem_xy;
                         break;
                     };
-                    record_hit(&mut hit_colliders, kind);
+                    if let Some(kind) = kind {
+                        record_hit(&mut hit_colliders, kind);
+                    }
                     cur_xy += rem_xy * (t_hit - 1e-4).max(0.0);
                     blocked_xy = true;
                     if n_xy.x.abs() > 0.25 {
@@ -637,7 +794,16 @@ pub fn step_kinematic_body(
                 let dz = delta_sub.z;
                 let r_inner = (shape.radius - 1e-4).max(0.0);
                 if dz > 0.0 {
-                    let mut min_ceil: Option<(f32, ColliderKind)> = None;
+                    let head_z = state.position.z + shape.height;
+                    let mut min_ceil = obstacles
+                        .iter()
+                        .filter_map(|obstacle| {
+                            (obstacle.foot.z >= head_z - 1e-4
+                                && obstacle.foot.z <= head_z + dz
+                                && obstacle.overlaps_xy(cur_xy, shape.radius))
+                            .then_some((obstacle.foot.z, None))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
                     for c in &colliders {
                         if !collider_blocks_body(c, &colliders, params) {
                             continue;
@@ -653,14 +819,16 @@ pub fn step_kinematic_body(
                             )
                             && min_ceil.is_none_or(|(bz, _)| min_z < bz)
                         {
-                            min_ceil = Some((min_z, c.kind));
+                            min_ceil = Some((min_z, Some(c.kind)));
                         }
                     }
                     if let Some((min_ceil_z, kind)) = min_ceil {
                         state.position.z = (min_ceil_z - shape.height - 1e-4).max(state.position.z);
                         state.velocity.z = 0.0;
                         hit_ceiling = true;
-                        record_hit(&mut hit_colliders, kind);
+                        if let Some(kind) = kind {
+                            record_hit(&mut hit_colliders, kind);
+                        }
                     } else {
                         state.position.z += dz;
                     }
@@ -701,7 +869,24 @@ pub fn step_kinematic_body(
                         }
                     }
 
-                    if let Some(sh) = support_hit
+                    let body_top = obstacles
+                        .iter()
+                        .filter_map(|obstacle| {
+                            let top = obstacle.foot.z + obstacle.shape.height;
+                            (top >= z_next - 1e-4
+                                && top <= state.position.z + 1e-4
+                                && obstacle.overlaps_xy(cur_xy, shape.radius))
+                            .then_some(top)
+                        })
+                        .max_by(f32::total_cmp);
+                    if let Some(top) = body_top
+                        && support_hit.is_none_or(|sh| top > sh.surface.z)
+                        && best_collider_top.is_none_or(|collider_top| top > collider_top)
+                    {
+                        // Yield to moving bodies without making them persistent terrain supports.
+                        state.position.z = top;
+                        state.velocity.z = 0.0;
+                    } else if let Some(sh) = support_hit
                         && best_collider_top.is_none_or(|ct| sh.surface.z >= ct - 1e-4)
                     {
                         if sh.can_land {
@@ -754,4 +939,47 @@ pub fn move_kinematic_with_horizontal_vel(
     state.velocity.x = horizontal_vel.x;
     state.velocity.y = horizontal_vel.y;
     step_kinematic_body(world, shape, state, dt, params)
+}
+
+pub(crate) fn move_kinematic_avoiding_bodies(
+    world: &dyn SpatialWorld,
+    shape: BodyShape,
+    mut state: BodyState,
+    horizontal_vel: Vec2,
+    dt: f32,
+    params: &MoveParams,
+    obstacles: &[BodyObstacle],
+) -> MoveResult {
+    state.velocity.x = horizontal_vel.x;
+    state.velocity.y = horizontal_vel.y;
+    step_kinematic_body_with_obstacles(world, shape, state, dt, params, obstacles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn living_body_contact_uses_physical_height_and_allows_spawn_overlap_to_clear() {
+        let shape = BodyShape::new(0.25, 1.0);
+        let obstacle = BodyObstacle {
+            foot: Vec3::ZERO,
+            shape,
+        };
+        let obstacles = [obstacle];
+        let toward = Vec2::new(1.0, 0.0);
+        let foot = Vec3::new(-0.8, 0.0, 0.0);
+        let contact = first_body_contact(&obstacles, foot, shape, toward).unwrap();
+        assert!((contact.0 - 0.3).abs() < 1e-5);
+        assert_eq!(contact.1, -toward);
+        assert!(first_body_contact(&obstacles, foot.with_z(1.75), shape, toward).is_none());
+        let overlapping = Vec3::new(-0.1, 0.0, 0.0);
+        assert_eq!(
+            first_body_contact(&obstacles, overlapping, shape, toward)
+                .unwrap()
+                .0,
+            0.0
+        );
+        assert!(first_body_contact(&obstacles, overlapping, shape, -toward).is_none());
+    }
 }

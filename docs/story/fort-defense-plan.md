@@ -352,16 +352,16 @@ flowchart TD
      }
 
      pub const FORT_DEFENSE_WAVES: [WaveSpec; 5] = [
-         // Wave 1 (40): probing perimeter from all 4 sides
-         WaveSpec { shamblers: 32, brisks: 8, bloaters: 0, shooters: 0, breather_before_ticks: 360, spawn_interval_ticks: 18 },
-         // Wave 2 (56): fast flankers + first ranged pressure
-         WaveSpec { shamblers: 28, brisks: 20, bloaters: 0, shooters: 8, breather_before_ticks: 600, spawn_interval_ticks: 15 },
-         // Wave 3 (72): Bloater breachers enter the siege
-         WaveSpec { shamblers: 28, brisks: 20, bloaters: 12, shooters: 12, breather_before_ticks: 600, spawn_interval_ticks: 14 },
-         // Wave 4 (88): sustained mixed pressure on all 4 gates
-         WaveSpec { shamblers: 24, brisks: 28, bloaters: 16, shooters: 20, breather_before_ticks: 600, spawn_interval_ticks: 12 },
-         // Wave 5 (112): final all-archetype siege
-         WaveSpec { shamblers: 32, brisks: 32, bloaters: 24, shooters: 24, breather_before_ticks: 600, spawn_interval_ticks: 10 },
+         // Wave 1 (160): probing perimeter from all 4 sides
+         WaveSpec { shamblers: 128, brisks: 32, bloaters: 0, shooters: 0, breather_before_ticks: 360, spawn_interval_ticks: 18 },
+         // Wave 2 (224): fast flankers + first ranged pressure
+         WaveSpec { shamblers: 112, brisks: 80, bloaters: 0, shooters: 32, breather_before_ticks: 600, spawn_interval_ticks: 15 },
+         // Wave 3 (288): Bloater breachers enter the siege
+         WaveSpec { shamblers: 112, brisks: 80, bloaters: 48, shooters: 48, breather_before_ticks: 600, spawn_interval_ticks: 14 },
+         // Wave 4 (352): sustained mixed pressure on all 4 gates
+         WaveSpec { shamblers: 96, brisks: 112, bloaters: 64, shooters: 80, breather_before_ticks: 600, spawn_interval_ticks: 12 },
+         // Wave 5 (448): final all-archetype siege
+         WaveSpec { shamblers: 128, brisks: 128, bloaters: 96, shooters: 96, breather_before_ticks: 600, spawn_interval_ticks: 10 },
      ];
      ```
      - `pub const MAX_CONCURRENT_SIEGE_MONSTERS: usize = 28;` (caps live count for smooth 60 Hz mobile frame pacing; queued infected spawn as slots open up).

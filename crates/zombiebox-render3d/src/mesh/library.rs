@@ -140,6 +140,7 @@ impl PropMeshLibrary {
         for (id, mesh) in [
             (PropId::GondolaShelf, kit::build_gondola_shelf(2)),
             (PropId::FuelPump, kit::build_fuel_pump()),
+            (PropId::GasTank, kit::build_gas_tank()),
             (PropId::FuelPylon, kit::build_fuel_pylon()),
             (PropId::CheckoutLane, kit::build_checkout_lane(2)),
             // The converted `television-vintage` asset is a microwave, so the

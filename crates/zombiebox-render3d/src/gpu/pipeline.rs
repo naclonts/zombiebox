@@ -83,6 +83,7 @@ const SKIN_PALETTE_BYTES: u64 = (SKIN_PALETTE_JOINTS * 64) as u64;
 pub struct GpuRenderer {
     config: RenderPipelineConfig,
     world_pipeline: wgpu::RenderPipeline,
+    effects_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     skinned_pipeline: wgpu::RenderPipeline,
     skinned_palette_layout: wgpu::BindGroupLayout,
@@ -275,50 +276,59 @@ impl GpuRenderer {
 
         let vertex_buffers = [Some(world_vertex_layout()), Some(instance_raw_layout())];
 
-        let world_pipeline = ctx
+        let world_descriptor = wgpu::RenderPipelineDescriptor {
+            label: Some("world_render_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        };
+        let world_pipeline = ctx.device.create_render_pipeline(&world_descriptor);
+        let effects_pipeline = ctx
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("world_render_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &world_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &vertex_buffers,
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &world_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
+                label: Some("transient_effects_pipeline"),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                    depth_write_enabled: Some(false),
+                    ..world_descriptor.depth_stencil.clone().unwrap()
                 }),
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
+                ..world_descriptor
             });
 
         let sky_shader = ctx
@@ -496,6 +506,7 @@ impl GpuRenderer {
         Self {
             config,
             world_pipeline,
+            effects_pipeline,
             sky_pipeline,
             skinned_pipeline,
             skinned_palette_layout,
@@ -740,6 +751,29 @@ impl GpuRenderer {
             triangles_submitted += (proto.mesh.index_count / 3) as u64;
         }
         (instances_drawn, instances_drawn, triangles_submitted)
+    }
+
+    fn draw_effects(
+        &self,
+        ctx: &GpuContext,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: Option<&MeshBuffer>,
+    ) -> u64 {
+        let Some(mesh) = mesh.filter(|mesh| !mesh.is_empty()) else {
+            return 0;
+        };
+        let Some(mesh) = GpuMesh::upload(&ctx.device, "transient_mesh", mesh) else {
+            return 0;
+        };
+        // Test against opaque world and actors. A translucent puff must blend
+        // over whatever is behind it without masking other effects in depth.
+        pass.set_pipeline(&self.effects_pipeline);
+        pass.set_bind_group(0, &self.world_bind_group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.identity_instance_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        (mesh.index_count / 3) as u64
     }
 
     /// Number of retained prototype slots (test-only budget assertion).
@@ -1027,22 +1061,6 @@ impl GpuRenderer {
             (chunks_drawn, chunks_culled, triangles_submitted) =
                 self.draw_chunks(&mut pass, camera);
 
-            // Draw transient mesh if present
-            if let Some(tm) = transient_mesh {
-                if !tm.is_empty() {
-                    if let Some(gpu_tm) = GpuMesh::upload(&ctx.device, "transient_mesh", tm) {
-                        pass.set_vertex_buffer(0, gpu_tm.vertex_buffer.slice(..));
-                        pass.set_vertex_buffer(1, self.identity_instance_buffer.slice(..));
-                        pass.set_index_buffer(
-                            gpu_tm.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..gpu_tm.index_count, 0, 0..1);
-                        triangles_submitted += (gpu_tm.index_count / 3) as u64;
-                    }
-                }
-            }
-
             // Draw instanced batches from their own slices of the shared buffer
             if let Some(inst_buf) = self.dynamic_instance_buffer.buffer() {
                 pass.set_vertex_buffer(1, inst_buf.slice(..));
@@ -1069,6 +1087,7 @@ impl GpuRenderer {
             prototype_batches_drawn += skinned_batches;
             instances_drawn += skinned_instances;
             triangles_submitted += skinned_triangles;
+            triangles_submitted += self.draw_effects(ctx, &mut pass, transient_mesh);
         }
 
         self.last_stats = FrameStats {
@@ -1296,21 +1315,6 @@ impl GpuRenderer {
             (chunks_drawn, chunks_culled, triangles_submitted) =
                 self.draw_chunks(&mut pass, camera);
 
-            if let Some(tm) = transient_mesh {
-                if !tm.is_empty() {
-                    if let Some(gpu_tm) = GpuMesh::upload(&ctx.device, "transient_mesh", tm) {
-                        pass.set_vertex_buffer(0, gpu_tm.vertex_buffer.slice(..));
-                        pass.set_vertex_buffer(1, self.identity_instance_buffer.slice(..));
-                        pass.set_index_buffer(
-                            gpu_tm.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..gpu_tm.index_count, 0, 0..1);
-                        triangles_submitted += (gpu_tm.index_count / 3) as u64;
-                    }
-                }
-            }
-
             if let Some(inst_buf) = self.dynamic_instance_buffer.buffer() {
                 pass.set_vertex_buffer(1, inst_buf.slice(..));
                 for batch in &prepared_batches {
@@ -1336,6 +1340,7 @@ impl GpuRenderer {
             prototype_batches_drawn += skinned_batches;
             instances_drawn += skinned_instances;
             triangles_submitted += skinned_triangles;
+            triangles_submitted += self.draw_effects(ctx, &mut pass, transient_mesh);
         }
 
         self.last_stats = FrameStats {
@@ -1425,6 +1430,51 @@ mod tests {
     use super::*;
     use crate::camera::CameraRig;
     use crate::mesh::{MeshBuilder, VertexMeta};
+
+    #[test]
+    fn translucent_effects_blend_over_actors_and_respect_their_depth() {
+        use crate::mesh::MaterialFlags;
+
+        let ctx = GpuContext::new_headless().expect("GpuContext init failed");
+        let mut renderer = GpuRenderer::new(&ctx, RenderPipelineConfig::default());
+        let mut rig = CameraRig::new(96, 96);
+        rig.set_mode(crate::CameraMode::Overhead);
+        let camera = rig.update(crate::camera::CameraTarget::default(), 0.0);
+        let lighting = SceneLightingUniforms::dusk_default();
+        let quad = |y, color| {
+            let mut mesh = MeshBuilder::new();
+            mesh.push_quad(
+                Vec3::new(-2.0, y, -2.0),
+                Vec3::new(-2.0, y, 2.0),
+                Vec3::new(2.0, y, 2.0),
+                Vec3::new(2.0, y, -2.0),
+                color,
+                VertexMeta::DEFAULT.with_flags(MaterialFlags::UNLIT),
+            );
+            mesh.build()
+        };
+        let actor =
+            renderer.register_prototype(&ctx, "opaque_actor", &quad(1.0, [0.0, 0.0, 1.0, 1.0]));
+        let actors = [InstanceBatch {
+            mesh: actor,
+            instances: &[InstanceRaw::IDENTITY],
+        }];
+        let mut render_center = |effect: Option<&MeshBuffer>| {
+            renderer
+                .render_offscreen_rgba8(&ctx, &camera, &lighting, &actors, effect)
+                .unwrap()
+                .pixel(48, 48)
+        };
+        let baseline = render_center(None);
+        let translucent = [1.0, 0.0, 0.0, 0.5];
+        assert_eq!(render_center(Some(&quad(0.5, translucent))), baseline);
+        let blended = render_center(Some(&quad(1.5, translucent)));
+        assert!(blended[0] > baseline[0] + 50, "{blended:?}");
+        assert!(
+            blended[2] > 50 && blended[2] < baseline[2] - 50,
+            "{blended:?}"
+        );
+    }
 
     #[test]
     fn county_sun_shadow_falls_away_from_the_light_with_a_shifted_render_origin() {

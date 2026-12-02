@@ -1,8 +1,8 @@
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
     CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor, Ground,
-    LightSourceView, Material, MonsterView, Position, ProjectileView, PropKind, PropView, Surface,
-    SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
+    LightSourceView, Material, MonsterId, MonsterView, Position, ProjectileView, PropKind, PropView,
+    Surface, SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
     VehicleView, WallOrientation, World,
 };
 
@@ -502,6 +502,8 @@ pub struct DynamicSceneState {
     pub vehicles: Vec<(VehicleId, VehicleView)>,
     pub mounted_vehicle: Option<VehicleId>,
     pub monsters: Vec<MonsterView>,
+    /// Infected with clear sight across adjacent floors despite the room visibility grid.
+    pub cross_floor_visible_monsters: Vec<MonsterId>,
     /// Friendly county survivors are published separately from infected so
     /// hosts can use the existing human survivor rig and HUD threat counts do
     /// not include allies.

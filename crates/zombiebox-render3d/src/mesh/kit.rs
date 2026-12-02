@@ -1,6 +1,9 @@
-//! Modular, bottom-centered retail props in renderer coordinates.
+//! Modular, bottom-centered props in renderer coordinates.
 
-use super::{FaceMask, MeshBuffer, MeshBuilder, VertexMeta, primitives::emit_box_min_max};
+use super::{
+    FaceMask, MeshBuffer, MeshBuilder, VertexMeta,
+    primitives::{emit_box_min_max, emit_cylinder},
+};
 use glam::Vec3;
 
 const FRAME: [f32; 4] = [0.30, 0.33, 0.31, 1.0];
@@ -131,6 +134,39 @@ pub fn build_fuel_pump() -> MeshBuffer {
     piece(&mut mesh, [-0.32, 1.04, -0.32], [0.32, 1.38, -0.30], SCREEN);
     piece(&mut mesh, [0.38, 0.35, -0.18], [0.45, 1.20, -0.08], BELT);
     piece(&mut mesh, [-0.40, 1.50, -0.32], [0.40, 1.65, 0.32], FRAME);
+    mesh.build()
+}
+
+/// Bright, bottom-centered pressure cylinder with a dark valve guard.
+pub fn build_gas_tank() -> MeshBuffer {
+    let mut mesh = MeshBuilder::new();
+    let enamel = [0.68, 0.09, 0.045, 1.0];
+    let collar = [0.88, 0.58, 0.11, 1.0];
+    let mut cylinder = |y, bottom, top, height, color| {
+        emit_cylinder(
+            &mut mesh,
+            Vec3::Y * y,
+            bottom,
+            top,
+            height,
+            12,
+            false,
+            true,
+            color,
+            VertexMeta::DEFAULT,
+        );
+    };
+    cylinder(0.00, 0.24, 0.24, 0.08, BELT);
+    cylinder(0.08, 0.24, 0.31, 0.10, enamel);
+    cylinder(0.18, 0.31, 0.31, 0.37, enamel);
+    cylinder(0.55, 0.32, 0.32, 0.09, collar);
+    cylinder(0.64, 0.31, 0.31, 0.14, enamel);
+    cylinder(0.78, 0.31, 0.14, 0.12, enamel);
+    cylinder(0.90, 0.075, 0.055, 0.10, collar);
+    for x in [-0.15_f32, 0.10] {
+        piece(&mut mesh, [x, 0.88, -0.08], [x + 0.05, 1.00, 0.08], BELT);
+    }
+    piece(&mut mesh, [-0.15, 1.00, -0.08], [0.15, 1.03, 0.08], BELT);
     mesh.build()
 }
 

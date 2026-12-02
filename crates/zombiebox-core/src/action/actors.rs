@@ -5,6 +5,7 @@ use super::robot::{ROBOT_SHAPE, Robot};
 use super::{
     ActionEvent, MonsterId, PLAYER_HURT_IFRAMES, PLAYER_SHAPE, Pose, WEAPON_MUZZLE_HEIGHT,
 };
+use crate::spatial::kinematics::BodyObstacle;
 use crate::spatial::{BodyShape, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +76,13 @@ impl CombatTarget {
 
     pub fn chest(self) -> Vec3 {
         self.foot + Vec3::Z * WEAPON_MUZZLE_HEIGHT.min(self.shape.height * 0.8)
+    }
+
+    pub(super) fn movement_obstacle(self) -> BodyObstacle {
+        BodyObstacle {
+            foot: self.foot,
+            shape: self.shape,
+        }
     }
 }
 

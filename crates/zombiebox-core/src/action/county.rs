@@ -74,11 +74,18 @@ pub(crate) fn county_cache_specs(world: &World, cx: i32, cy: i32) -> Vec<CountyC
         return Vec::new();
     };
     let expansion = world.expansion_sites(cx, cy);
-    sites
+    let loot_sites: Vec<_> = sites
         .loot
+        .iter()
+        .map(|site| **site)
+        .chain(expansion.loot.iter().copied())
+        .collect();
+    let mut used: HashSet<_> = loot_sites
+        .iter()
+        .map(|site| Tile3D::from_pos(site.position, site.floor))
+        .collect();
+    loot_sites
         .into_iter()
-        .copied()
-        .chain(expansion.loot)
         .enumerate()
         .map(|(slot, site)| {
             let district = world
@@ -86,9 +93,72 @@ pub(crate) fn county_cache_specs(world: &World, cx: i32, cy: i32) -> Vec<CountyC
                 .map_or(District::Farm, |t| t.district);
             let (kind, loot) =
                 roll_cache_loot(world.seed(), site.position, site.floor, site.kind, district);
+            let original = Tile3D::from_pos(site.position, site.floor);
+            let feature_at = |p| {
+                sites
+                    .structures
+                    .iter()
+                    .find_map(|structure| {
+                        structure
+                            .cell_at_world(p, site.floor)
+                            .map(|(cell, _)| cell.kind.to_feature(cell.material))
+                    })
+                    .or_else(|| expansion.feature_at(p, site.floor))
+                    .or_else(|| world.authored_feature_at(p, site.floor))
+                    .or_else(|| {
+                        (site.floor == 0)
+                            .then(|| world.tile_at(p).map(|tile| tile.feature))
+                            .flatten()
+                    })
+            };
+            let valid_crate_tile = |tile: Tile3D| {
+                let feature = feature_at(tile.pos());
+                if !matches!(feature, Some(Feature::Floor | Feature::Empty)) {
+                    return false;
+                }
+                if feature == Some(Feature::Empty)
+                    && !world
+                        .tile_at(tile.pos())
+                        .is_some_and(|tile| tile.ground.walkable() && !tile.ground.is_road())
+                {
+                    return false;
+                }
+                let neighbors = [(0, -1), (-1, 0), (1, 0), (0, 1)]
+                    .map(|(dx, dy)| feature_at(Position::new(tile.x + dx, tile.y + dy)));
+                if neighbors.iter().any(|feature| {
+                    matches!(
+                        feature,
+                        Some(Feature::Door | Feature::Gate | Feature::Stairs)
+                    )
+                }) {
+                    return false;
+                }
+                let open = neighbors.map(|feature| feature.is_some_and(|feat| feat.walkable()));
+                // A side recess or a wide area leaves a route around the crate.
+                let open_count = open.iter().filter(|&&side| side).count();
+                open_count > 0 && (open_count != 2 || !(open[0] && open[3] || open[1] && open[2]))
+            };
+            let mut pos = original;
+            if !valid_crate_tile(original) {
+                let chunk_x = cx * CHUNK_SIZE;
+                let chunk_y = cy * CHUNK_SIZE;
+                let indoors = feature_at(original.pos()) == Some(Feature::Floor);
+                pos = (chunk_y..chunk_y + CHUNK_SIZE)
+                    .flat_map(|y| {
+                        (chunk_x..chunk_x + CHUNK_SIZE).map(move |x| Tile3D::new(x, y, site.floor))
+                    })
+                    .filter(|tile| {
+                        !used.contains(tile)
+                            && (feature_at(tile.pos()) == Some(Feature::Floor)) == indoors
+                            && valid_crate_tile(*tile)
+                    })
+                    .min_by_key(|tile| (original.manhattan_2d(*tile), tile.y, tile.x))
+                    .unwrap_or(original);
+            }
+            used.insert(pos);
             CountyCacheSpec {
                 id: pack_chunk_slot_id(cx, cy, slot as u16),
-                pos: Tile3D::from_pos(site.position, site.floor),
+                pos,
                 kind,
                 loot,
             }
@@ -204,6 +274,7 @@ pub struct CountyStage {
     blueprint_readables: Vec<(ReadableId, PropAnchor)>,
     blueprint_readable_uids: HashSet<u64>,
     cache_index_by_id: HashMap<CacheId, usize>,
+    cache_ids_by_tile: HashMap<Tile3D, Vec<CacheId>>,
     opened_cache_ids: HashSet<CacheId>,
     protected_cache_ids: HashSet<CacheId>,
     window_max_floors: u8,
@@ -268,6 +339,7 @@ impl CountyStage {
             blueprint_readables: Vec::new(),
             blueprint_readable_uids: HashSet::new(),
             cache_index_by_id: HashMap::new(),
+            cache_ids_by_tile: HashMap::new(),
             opened_cache_ids: HashSet::new(),
             protected_cache_ids: HashSet::new(),
             window_max_floors: 1,
@@ -359,7 +431,34 @@ impl CountyStage {
         {
             let entry = starter.front_door;
             let (dx, dy) = plan.frontage.side.inward();
-            let pistol = Position::new(entry.x + dx, entry.y + dy);
+            let apron = Position::new(entry.x + dx, entry.y + dy);
+            let fixtures = starter.props_world();
+            let pistol = starter
+                .world_cells()
+                .filter_map(|(local, pos, cell)| {
+                    let tile = Tile3D::from_pos(pos, local.floor);
+                    (local.floor == 0
+                        && pos != apron
+                        && pos.distance(entry) >= 2
+                        && cell.indoor
+                        && matches!(cell.kind, crate::BlueprintKind::Floor)
+                        && !any_cardinal_neighbor(pos, |neighbor| {
+                            matches!(
+                                stage.tile_kind(Tile3D::from_pos(neighbor, 0)),
+                                TileKind::Door { .. } | TileKind::GarageDoor { .. }
+                            )
+                        })
+                        && !stage.has_supply_crate(tile)
+                        && !fixtures.iter().any(|prop| {
+                            prop.span
+                                .covered_tiles(prop.tile)
+                                .any(|occupied| occupied == tile)
+                        }))
+                    .then_some(pos)
+                })
+                .min_by_key(|pos| (pos.distance(apron), pos.y, pos.x))
+                .or_else(|| stage.find_starter_supply_tile(entry, wake))
+                .unwrap_or(apron);
             stage.add_starter_cache(
                 (1 << 63) | 1,
                 pistol,
@@ -1192,6 +1291,10 @@ impl CountyStage {
         // 3. Materialize chunk-owned loot caches.
         for spec in county_cache_specs(world, cx, cy) {
             self.cache_index_by_id.insert(spec.id, self.caches.len());
+            self.cache_ids_by_tile
+                .entry(spec.pos)
+                .or_default()
+                .push(spec.id);
             self.caches.push(SupplyCache {
                 id: spec.id,
                 pos: spec.pos,
@@ -1284,9 +1387,11 @@ impl CountyStage {
         // Run-owned IDs live outside the generated chunk-slot space.
         self.protected_cache_ids.insert(id);
         self.cache_index_by_id.insert(id, self.caches.len());
+        let pos = Tile3D::from_pos(pos, 0);
+        self.cache_ids_by_tile.entry(pos).or_default().push(id);
         self.caches.push(SupplyCache {
             id,
-            pos: Tile3D::from_pos(pos, 0),
+            pos,
             kind: CacheKind::Weapon,
             loot,
             opened: false,
@@ -1314,6 +1419,30 @@ impl CountyStage {
                     continue;
                 }
                 if self.caches.iter().any(|c| c.pos == t) {
+                    continue;
+                }
+                if any_cardinal_neighbor(p, |neighbor| {
+                    matches!(
+                        self.tile_kind(Tile3D::from_pos(neighbor, 0)),
+                        TileKind::Door { .. } | TileKind::GarageDoor { .. }
+                    )
+                }) {
+                    continue;
+                }
+                if self
+                    .world
+                    .tile_at(p)
+                    .is_some_and(|tile| tile.ground.is_road() || tile.feature == Feature::Path)
+                {
+                    continue;
+                }
+                if self.world.fixture_plans_iter().any(|plan| {
+                    plan.frontage.access == p
+                        || plan.outdoor.paths.iter().any(|&(a, b)| {
+                            (a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x)
+                                && (a.y.min(b.y)..=a.y.max(b.y)).contains(&p.y)
+                        })
+                }) {
                     continue;
                 }
                 let d_entry = p.distance(entry);
@@ -1628,6 +1757,10 @@ impl CountyStage {
 
     pub fn caches(&self) -> &[SupplyCache] {
         &self.caches
+    }
+
+    pub(super) fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.in_window(tile.pos()) && self.cache_ids_by_tile.contains_key(&tile)
     }
 
     pub fn take_cache(&mut self, id: CacheId) -> Option<CacheLoot> {
@@ -2715,6 +2848,16 @@ impl CountyStage {
             self.protected_cache_ids.insert(id);
         }
         if let Some(&idx) = self.cache_index_by_id.get(&id) {
+            let previous = self.caches[idx].pos;
+            if previous != pos {
+                if let Some(ids) = self.cache_ids_by_tile.get_mut(&previous) {
+                    ids.retain(|&cache_id| cache_id != id);
+                    if ids.is_empty() {
+                        self.cache_ids_by_tile.remove(&previous);
+                    }
+                }
+                self.cache_ids_by_tile.entry(pos).or_default().push(id);
+            }
             self.caches[idx] = SupplyCache {
                 id,
                 pos,
@@ -2725,6 +2868,7 @@ impl CountyStage {
             return;
         }
         self.cache_index_by_id.insert(id, self.caches.len());
+        self.cache_ids_by_tile.entry(pos).or_default().push(id);
         self.caches.push(SupplyCache {
             id,
             pos,
@@ -2801,6 +2945,10 @@ impl SpatialStageSource for CountyStage {
 
     fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell> {
         self.spatial_cell(tile)
+    }
+
+    fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.has_supply_crate(tile)
     }
 
     fn building_by_id(&self, id: BuildingId) -> Option<&BuildingInfo> {
@@ -2892,6 +3040,10 @@ impl CombatWorld for CountyStage {
             return false;
         }
         self.is_walkable_world(tile, can_vault_window)
+    }
+
+    fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.has_supply_crate(tile)
     }
 
     fn building_id(&self, tile: Tile3D) -> BuildingId {

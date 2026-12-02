@@ -187,6 +187,16 @@ pub const fn weapon_spec(weapon: Weapon) -> &'static WeaponSpec {
     &WEAPON_SPECS[weapon.slot()]
 }
 
+/// Travel limits for player fire, separate from scavenger engagement ranges.
+pub(super) const fn player_weapon_range(weapon: Weapon) -> f32 {
+    match weapon {
+        Weapon::Pistol => 128.0,
+        Weapon::Shotgun => 96.0,
+        Weapon::AssaultRifle | Weapon::RocketLauncher => 256.0,
+        Weapon::Axe | Weapon::Flamethrower => weapon_spec(weapon).range,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReloadState {
     pub weapon: Weapon,
@@ -887,6 +897,11 @@ fn fire_or_swing_owned_3d(
 
     let spec = weapon_spec(weapon);
     let slot = weapon.slot();
+    let range = if owner == ActorId::Player {
+        player_weapon_range(weapon)
+    } else {
+        spec.range
+    };
 
     // Check active reload: SingleShell can be interrupted to fire as soon as mag > 0.
     if let Some(reload) = inventory.reload {
@@ -915,16 +930,11 @@ fn fire_or_swing_owned_3d(
     inventory.fire_cooldown = spec.fire_cooldown;
 
     let (muzzle_pos, aim_dir3) = match aim_override {
-        AimOverride::Auto => compute_player_aim_3d(
-            world,
-            player_body,
-            player.floor,
-            facing,
-            spec.range,
-            monsters,
-        ),
+        AimOverride::Auto => {
+            compute_player_aim_3d(world, player_body, player.floor, facing, range, monsters)
+        }
         AimOverride::DirectPitch(pitch) => {
-            direct_player_aim_3d(world, player_body, facing, pitch, spec.range)
+            direct_player_aim_3d(world, player_body, facing, pitch, range)
         }
         AimOverride::ExplicitRay { muzzle, dir } => {
             let dir = if dir.length_squared() > 1e-8 {
@@ -961,7 +971,7 @@ fn fire_or_swing_owned_3d(
                 muzzle_pos,
                 player.floor,
                 aim_dir3,
-                spec.range,
+                range,
                 DamageKind::Bullet,
                 monsters,
                 events,
@@ -1030,7 +1040,7 @@ fn fire_or_swing_owned_3d(
                     muzzle_pos,
                     player.floor,
                     dir3,
-                    spec.range,
+                    range,
                     DamageKind::ShotgunPellet,
                     monsters,
                     events,
@@ -1090,9 +1100,9 @@ fn fire_or_swing_owned_3d(
             // point instead of inheriting the shooter's floor.
             let spawn_floor = semantic_floor_at_point(world, muzzle_pos);
             let rocket_range = if player.floor > 0 && aim_dir3.z < -0.05 {
-                spec.range + UPPER_WINDOW_EXTRA_RANGE
+                range + UPPER_WINDOW_EXTRA_RANGE
             } else {
-                spec.range
+                range
             };
             projectiles.push(Projectile {
                 id,
@@ -2364,12 +2374,12 @@ pub(crate) fn is_rocket_danger_close_3d(
         return false;
     }
 
-    let range = weapon_spec(Weapon::RocketLauncher).range;
-    let (mut muzzle, mut aim_dir3) =
-        compute_player_aim_3d(world, player_body, player.floor, dir, range, monsters);
-    if let Some(pitch) = direct_pitch {
-        (muzzle, aim_dir3) = direct_player_aim_3d(world, player_body, dir, pitch, range);
-    }
+    let range = player_weapon_range(Weapon::RocketLauncher);
+    let (muzzle, aim_dir3) = if let Some(pitch) = direct_pitch {
+        direct_player_aim_3d(world, player_body, dir, pitch, range)
+    } else {
+        compute_player_aim_3d(world, player_body, player.floor, dir, range, monsters)
+    };
     let end = muzzle + aim_dir3 * ROCKET_BLAST_RADIUS;
 
     // Any living monster swept within blast radius is danger close.
@@ -3153,6 +3163,89 @@ mod tests {
             }
         )));
         assert!(noises.iter().any(|n| n.kind == NoiseKind::GlassShatter));
+    }
+
+    #[test]
+    fn player_firearms_hit_distant_cover() {
+        let player = Pose {
+            position: Vec2::new(5.0, 32.0),
+            facing: Vec2::new(1.0, 0.0),
+            floor: 0,
+        };
+        let body = BodyState::from_pose_2d(player.position, player.facing, 0.0, SupportId::Terrain);
+
+        for (weapon, wall_x) in [
+            (Weapon::Pistol, 100),
+            (Weapon::Shotgun, 36),
+            (Weapon::AssaultRifle, 200),
+            (Weapon::RocketLauncher, 200),
+        ] {
+            let mut world = MockWorld::new(270, 64, 1);
+            for y in 16..=48 {
+                world.set_tile(
+                    Tile3D::new(wall_x, y, 0),
+                    TileObstruction::Wall(Material::BrickMasonry),
+                    500,
+                );
+            }
+            let mut inventory = Inventory::new();
+            inventory.equipped = Some(weapon);
+            inventory.mag[weapon.slot()] = 1;
+            let mut projectiles = Vec::new();
+            let mut next_projectile_id = 1;
+            let mut events = Vec::new();
+            let mut noises = Vec::new();
+            try_fire_or_swing_3d(
+                &mut world,
+                &mut inventory,
+                player,
+                body,
+                Some(0.0),
+                &mut [],
+                &mut projectiles,
+                &mut next_projectile_id,
+                42,
+                1,
+                &mut events,
+                &mut noises,
+            );
+
+            let near_wall = |pos: Vec3| (pos.x - wall_x as f32).abs() < 1.0;
+            if weapon == Weapon::RocketLauncher {
+                let mut health = 6;
+                let mut iframes = 0;
+                let mut knockback = Vec2::ZERO;
+                for _ in 0..1200 {
+                    if projectiles.is_empty() {
+                        break;
+                    }
+                    step_projectiles(
+                        &mut world,
+                        &mut projectiles,
+                        player,
+                        0.23,
+                        &mut health,
+                        &mut iframes,
+                        &mut knockback,
+                        &mut [],
+                        &mut events,
+                        &mut noises,
+                    );
+                }
+                assert!(events.iter().any(
+                    |event| matches!(event, ActionEvent::RocketBlast { at, .. } if near_wall(*at))
+                ));
+            } else {
+                assert!(
+                    events.iter().any(|event| matches!(
+                        event,
+                        ActionEvent::BulletTrace { to, hit_material, .. }
+                            if near_wall(*to) && *hit_material != MaterialCategory::None
+                    )),
+                    "{weapon:?} must hit the distant wall"
+                );
+            }
+        }
     }
 
     #[test]

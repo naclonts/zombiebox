@@ -8,10 +8,12 @@ use std::collections::VecDeque;
 use crate::spatial::Vec2;
 use crate::{CHUNK_SIZE, Feature, Ground, Position, WORLD_SIZE, World};
 
+use super::PropId;
 use super::county::CountyStage;
+use super::props::{PropAnchor, PropFacing};
 use super::types::{
     BuildingId, BuildingInfo, BuildingStyle, BuildingUid, CacheId, CacheKind, CacheLoot,
-    CustomCellSpec, DoorAxis, Floor, Material, Surface, Tile3D, TileKind, Weapon,
+    CustomCellSpec, DoorAxis, Floor, Material, Surface, Tile3D, TileKind, Vec3, Weapon,
 };
 
 /// Outer footprint width/height of the standard fortified compound (19×19 tiles).
@@ -644,6 +646,35 @@ impl FortLayout {
             .map(|c| c.id)
             .collect()
     }
+
+    pub(super) fn gas_tanks(&self) -> [PropAnchor; 8] {
+        let id = PropId::GasTank;
+        let def = id.def();
+        // Two pairs in the courtyard can chain together. The outer tanks sit on
+        // the lateral edges of the cleared approaches, away from the gate axes.
+        let offsets = [
+            (4, 3),
+            (6, 3),
+            (12, 15),
+            (14, 15),
+            (7, -2),
+            (20, 7),
+            (11, 20),
+            (-2, 11),
+        ];
+        std::array::from_fn(|index| {
+            let (dx, dy) = offsets[index];
+            PropAnchor {
+                anchor_uid: 0x464f_5254_4741_5300 + index as u64,
+                tile: Tile3D::new(self.origin.x + dx, self.origin.y + dy, 0),
+                id,
+                span: def.span,
+                attachment: def.attachment,
+                facing: PropFacing::North,
+                offset: Vec3::ZERO,
+            }
+        })
+    }
 }
 
 /// Stamp the standard 19×19 fort with central 7×7 two-story Keep onto `stage`.
@@ -1123,8 +1154,8 @@ fn count_min_cardinal_spawns(world: &World, stage: &CountyStage, origin: Positio
 mod tests {
     use super::*;
     use crate::action::{
-        ActionGame, ActionInput, EnvironmentLighting, ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS,
-        RobotBehavior, RobotCommand,
+        ActionEvent, ActionGame, ActionInput, EnvironmentLighting, ObjectiveKind, PLAYER_HEIGHT,
+        PLAYER_RADIUS, RobotBehavior, RobotCommand,
     };
     use crate::spatial::collision::sweep_circle_rect_2d;
     use crate::spatial::{Aabb3, ColliderKind, FLOOR_H, SpatialWorld, Vec3};
@@ -1308,6 +1339,64 @@ mod tests {
         assert_eq!(la.player_spawn, lb.player_spawn);
         assert_eq!(la.caches, lb.caches);
         assert_eq!(la.defender_posts, lb.defender_posts);
+        let tanks = |game: &ActionGame| {
+            game.prop_anchors()
+                .iter()
+                .copied()
+                .filter(|anchor| anchor.id == PropId::GasTank)
+                .collect::<Vec<_>>()
+        };
+        let placed = tanks(&a);
+        assert_eq!(placed, tanks(&b));
+        assert_eq!(placed.len(), 8);
+        assert_eq!(
+            placed.iter().filter(|a| la.contains(a.tile.pos())).count(),
+            4
+        );
+    }
+
+    #[test]
+    fn fort_defense_gas_tanks_chain_once_after_player_shoots_one() {
+        let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+        let origin = game.fort_layout().unwrap().origin;
+        let start = Tile3D::new(origin.x + 1, origin.y + 3, 0);
+        let pair = [
+            Tile3D::new(origin.x + 4, origin.y + 3, 0),
+            Tile3D::new(origin.x + 6, origin.y + 3, 0),
+        ];
+        assert_eq!(game.teleport(start), Some(start));
+        for tile in pair {
+            assert_eq!(
+                game.prop_anchor_at(tile).map(|a| a.id),
+                Some(PropId::GasTank)
+            );
+        }
+
+        let mut blasts = Vec::new();
+        for _ in 0..60 {
+            game.step(ActionInput {
+                aim: Some(Vec2::new(1.0, 0.0)),
+                fire: blasts.is_empty(),
+                select_weapon: Some(Weapon::Pistol),
+                ..ActionInput::default()
+            });
+            blasts.extend(game.events().iter().filter_map(|event| match *event {
+                ActionEvent::FuelPumpBlast { at, floor, .. } => {
+                    Some(Tile3D::from_vec2(at.xy(), floor))
+                }
+                _ => None,
+            }));
+        }
+        assert_eq!(blasts, pair);
+        assert_eq!(game.hud().health, game.hud().max_health);
+        for tile in pair {
+            assert!(
+                game.prop_views()
+                    .iter()
+                    .all(|view| view.anchor.tile != tile),
+                "spent gas tanks should disappear"
+            );
+        }
     }
 
     #[test]

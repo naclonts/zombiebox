@@ -6,7 +6,7 @@ use super::actors::{CombatTarget, SurvivorDamage};
 use super::elements::{ElementField, FLAME_HEAT_PULSE, FireTarget, ThermalProfile};
 use super::{
     ActionEvent, ActionGame, CombatWorld, DamageKind, Floor, Material, PLAYER_RADIUS, PropAnchor,
-    Tile3D, TileDamageResult, Vec2, Vec3, ai, block, weapons,
+    PropId, Tile3D, TileDamageResult, Vec2, Vec3, ai, block, weapons,
 };
 use crate::spatial::{FLOOR_H, resolve_tile_support};
 
@@ -202,21 +202,23 @@ impl ActionGame {
         if self.elements.scanned_prop_revision != self.prop_revision {
             self.elements.scanned_prop_revision = self.prop_revision;
             for anchor in &self.prop_anchors {
-                if anchor.id == super::PropId::FuelPump
+                if matches!(anchor.id, PropId::FuelPump | PropId::GasTank)
                     && self.prop_hp.get(&anchor.anchor_uid) == Some(&0)
-                    && self.elements.spent_pumps.insert(anchor.anchor_uid)
+                    && self.elements.spent_fuel_fixtures.insert(anchor.anchor_uid)
                 {
-                    self.elements.pump_queue.push_back(anchor.tile);
+                    self.elements.fuel_blast_queue.push_back(anchor.tile);
                 }
             }
         }
         for _ in 0..8 {
-            let Some(tile) = self.elements.pump_queue.pop_front() else {
+            let Some(tile) = self.elements.fuel_blast_queue.pop_front() else {
                 break;
             };
             let pos = tile
                 .center()
                 .extend(resolve_tile_support(&self.stage, tile).0 + 0.7);
+            self.stage
+                .register_dynamic_flash(pos, tile.floor, 7.5, 220, 10);
             self.events.push(ActionEvent::FuelPumpBlast {
                 at: pos,
                 floor: tile.floor,

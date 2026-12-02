@@ -68,6 +68,12 @@ impl Vec2 {
         Self::new(self.x * c - self.y * s, self.x * s + self.y * c)
     }
 
+    /// Turns a unit facing along the shorter arc toward a nonzero direction.
+    pub(crate) fn turn_toward(self, direction: Self, max_radians: f32) -> Self {
+        let angle = self.perp_dot(direction).atan2(self.dot(direction));
+        self.rotate(angle.clamp(-max_radians, max_radians)).normalized()
+    }
+
     #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
         Self::new(

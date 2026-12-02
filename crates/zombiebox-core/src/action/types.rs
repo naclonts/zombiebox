@@ -604,6 +604,10 @@ pub trait CombatWorld: SpatialWorld {
     fn has_floor(&self, tile: Tile3D) -> bool;
     /// True if an actor can walk onto `tile`.
     fn is_walkable(&self, tile: Tile3D, can_vault_window: bool) -> bool;
+    /// Reserved obstacle tiles may be approached as interaction goals.
+    fn has_supply_crate(&self, _tile: Tile3D) -> bool {
+        false
+    }
     /// Building ID (`0` = outdoors, `1..` = buildings).
     fn building_id(&self, tile: Tile3D) -> BuildingId;
     /// If `tile` is a stair tile, returns `(paired_tile_on_other_floor, landing_dir)`.
@@ -1009,7 +1013,7 @@ pub enum ActionEvent {
         floor: Floor,
         radius: f32,
     },
-    /// Destruction of a fuel pump, kept distinct from a launched rocket impact.
+    /// Destruction of an explosive fuel fixture, including a pump or a gas tank.
     FuelPumpBlast {
         at: Vec3,
         floor: Floor,

@@ -75,6 +75,7 @@ fn setup() -> (ActionGame, GroupMemberId, Vec2, f32) {
         .unwrap();
     human.pose.position = pos;
     human.pose.floor = 0;
+    human.pose.facing = Vec2::new(1.0, 0.0);
     // Move the player well away from the line without moving the active window.
     game.player.position = pos + Vec2::new(0.0, 15.0);
     game.player_body.position = game.player.position.extend(z);
@@ -165,6 +166,59 @@ fn set_target(game: &mut ActionGame, pos: Vec2, z: f32, distance: f32) {
         crate::spatial::SupportId::Terrain,
     );
     game.monsters = vec![monster];
+}
+
+#[test]
+fn scavenger_turns_before_firing_at_a_target_to_the_side() {
+    let (mut game, id, pos, z) = setup();
+    set_target(&mut game, pos, z, 3.0);
+    let Stage::County(county) = &mut game.stage else {
+        unreachable!()
+    };
+    let GroupId::Scavengers(region) = id.group else {
+        unreachable!()
+    };
+    let human = county
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .get_mut(&region)
+        .unwrap()
+        .roster
+        .get_mut(id)
+        .unwrap();
+    human.pose.facing = Vec2::new(0.0, 1.0);
+    human.inventory = Inventory::new();
+    human.inventory.accept_loot(CacheLoot {
+        weapon: Some(Weapon::Pistol),
+        pistol_ammo: 8,
+        ..CacheLoot::default()
+    });
+
+    let mut facing = human.pose.facing;
+    for tick in 1..=15 {
+        game.tick = tick;
+        game.step_scavenger_combat();
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let current = county
+            .local_scavengers(pos)
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        let turn = facing
+            .perp_dot(current.pose.facing)
+            .atan2(facing.dot(current.pose.facing));
+        assert!(turn.abs() <= TURN_RATE * DT + 0.001);
+        facing = current.pose.facing;
+        if current.inventory.fire_cooldown > 0 {
+            assert!(tick > 1 && facing.x >= AIM_FACING_COS);
+            return;
+        }
+    }
+    panic!("scavenger should fire once facing the target");
 }
 
 #[test]

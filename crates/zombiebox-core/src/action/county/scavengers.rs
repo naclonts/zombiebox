@@ -10,10 +10,11 @@ use crate::action::fort::FortPostRole;
 use crate::action::groups::{GroupId, GroupMemberId, GroupRoster, RegionKey};
 use crate::action::weapons::Inventory;
 use crate::action::{
-    BuildingId, CacheId, CacheLoot, CombatWorld, DT, Pose, SurvivorView, Tile3D, TileObstruction,
-    Vec2, Weapon,
+    BuildingId, CacheId, CacheLoot, CombatWorld, DT, FixtureColliders, PLAYER_SHAPE, Pose,
+    SurvivorView, Tile3D, TileObstruction, Vec2, Weapon,
 };
-use crate::spatial::resolve_actor_support;
+use crate::spatial::kinematics::{BodyObstacle, slide_actor_step};
+use crate::spatial::{Collider, SpatialWorld, Vec3, resolve_actor_support};
 use crate::world::scavengers::{
     SiteKey, SitePlan, describe_region, search_route, site_route, site_stair_link,
 };
@@ -22,6 +23,9 @@ use economy::Supplies;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MOVE_SPEED: f32 = 4.16;
+const TURN_RATE: f32 = 8.0;
+const AIM_FACING_COS: f32 = 0.9925; // cos(7°)
+const CACHE_SEARCH_REACH: f32 = 0.95;
 const SEARCH_TICKS: u64 = 120;
 const RESUPPLY_SEARCH_TICKS: u64 = SEARCH_TICKS / 4;
 const DEFEND_SEARCH_BUDGET: usize = 2;
@@ -68,8 +72,24 @@ struct Human {
     last_flame: Option<u64>,
     speed: f32,
     last_tick: u64,
+    turn_start: Option<(u64, Vec2)>,
     door_wait_until: u64,
     door_to_close: Option<Tile3D>,
+}
+
+impl Human {
+    fn turn_toward(&mut self, direction: Vec2, tick: u64) {
+        // Combat aim can override movement later in the same tick. Both use
+        // the start-of-tick facing so the override cannot spend a second turn.
+        let start = match self.turn_start {
+            Some((start_tick, facing)) if start_tick == tick => facing,
+            _ => {
+                self.turn_start = Some((tick, self.pose.facing));
+                self.pose.facing
+            }
+        };
+        self.pose.facing = start.turn_toward(direction, TURN_RATE * DT);
+    }
 }
 
 struct Group {
@@ -122,6 +142,115 @@ pub(in crate::action) struct ScavengerTarget {
     pub hp: u8,
     pub inventory: Inventory,
     pub last_flame: Option<u64>,
+}
+
+struct ScavengerMovement<'a> {
+    external: &'a [BodyObstacle],
+    fixtures: Option<FixtureColliders<'a>>,
+    humans: BTreeMap<GroupMemberId, BodyObstacle>,
+    nearby: Vec<BodyObstacle>,
+    props: Vec<Collider>,
+}
+
+impl ScavengerMovement<'_> {
+    fn collect_nearby(&mut self, moving: GroupMemberId, at: Vec2) {
+        let nearby = |body: &BodyObstacle| (body.foot.xy() - at).length_squared() < 9.0;
+        self.nearby.clear();
+        self.nearby
+            .extend(self.external.iter().copied().filter(nearby));
+        self.nearby.extend(
+            self.humans
+                .iter()
+                .filter_map(|(&id, &body)| (id != moving && nearby(&body)).then_some(body)),
+        );
+    }
+
+    fn set_position(&mut self, stage: &CountyStage, moving: GroupMemberId, pose: Pose) {
+        let (z, _, _) = resolve_actor_support(stage, pose.position, pose.floor);
+        self.humans.insert(
+            moving,
+            BodyObstacle {
+                foot: pose.position.extend(z),
+                shape: PLAYER_SHAPE,
+            },
+        );
+    }
+
+    fn step_local(
+        &mut self,
+        stage: &CountyStage,
+        moving: GroupMemberId,
+        pose: Pose,
+        delta: Vec2,
+    ) -> Vec2 {
+        self.collect_nearby(moving, pose.position);
+        let mut position = pose.position;
+        stage.move_body(
+            &mut position,
+            pose.floor,
+            delta,
+            PLAYER_SHAPE.radius,
+            false,
+            false,
+        );
+        let proposed = position - pose.position;
+        if proposed.length_squared() < 1e-12 {
+            return position;
+        }
+        let (z, _, _) = resolve_actor_support(stage, pose.position, pose.floor);
+        let foot = pose.position.extend(z);
+        let reach = proposed.length();
+        let bounds = PLAYER_SHAPE
+            .aabb_at(foot)
+            .expand_vec(Vec3::new(reach, reach, 0.0));
+        stage.colliders_in(bounds, &mut self.props);
+        if let Some(fixtures) = self.fixtures {
+            fixtures.append(stage, bounds, &mut self.props);
+        }
+        let mut allowed = slide_actor_step(foot, PLAYER_SHAPE, proposed, &self.nearby, &self.props);
+        if allowed.length_squared() < proposed.length_squared() * 0.06
+            && self
+                .nearby
+                .iter()
+                .any(|body| body.overlaps(foot + proposed.extend(0.0), PLAYER_SHAPE))
+        {
+            let lateral = Vec2::new(-proposed.y, proposed.x);
+            for direction in [lateral, -lateral] {
+                let mut sidestep_position = pose.position;
+                stage.move_body(
+                    &mut sidestep_position,
+                    pose.floor,
+                    direction,
+                    PLAYER_SHAPE.radius,
+                    false,
+                    false,
+                );
+                let sidestep = slide_actor_step(
+                    foot,
+                    PLAYER_SHAPE,
+                    sidestep_position - pose.position,
+                    &self.nearby,
+                    &self.props,
+                );
+                if sidestep.length_squared() > allowed.length_squared() {
+                    allowed = sidestep;
+                    break;
+                }
+            }
+        }
+        if (allowed - proposed).length_squared() > 1e-10 {
+            position = pose.position;
+            stage.move_body(
+                &mut position,
+                pose.floor,
+                allowed,
+                PLAYER_SHAPE.radius,
+                false,
+                false,
+            );
+        }
+        position
+    }
 }
 
 impl Population {
@@ -183,6 +312,7 @@ impl Population {
                 last_flame: None,
                 speed: 0.0,
                 last_tick: tick,
+                turn_start: None,
                 door_wait_until: 0,
                 door_to_close: None,
             }
@@ -284,12 +414,12 @@ impl Population {
         let group_seed = crate::action::mix64(
             world.seed() ^ ((region.x as u32 as u64) << 32 | region.y as u32 as u64),
         );
-        let roster_size = 3 + (group_seed % 4) as usize;
+        let roster_size = (3 + (group_seed % 4) as usize).min(home.shelter_slots.len());
         let roster = GroupRoster::new(id, roster_size, |id| {
             let slot = home.shelter_slots[if id.slot == 1 {
                 0
             } else {
-                id.slot as usize % home.shelter_slots.len()
+                home.shelter_slots.len() - 1 - usize::from(id.slot.saturating_sub(1))
             }];
             let mut inventory = Inventory::new();
             // Every member has a melee fallback; a small deterministic share carry
@@ -325,6 +455,7 @@ impl Population {
                 last_flame: None,
                 speed: 0.0,
                 last_tick: tick,
+                turn_start: None,
                 door_wait_until: 0,
                 door_to_close: None,
             }
@@ -382,13 +513,48 @@ impl Population {
         focus: Position,
         tick: u64,
         hazards: &BTreeSet<Tile3D>,
+        external: &[BodyObstacle],
+        fixtures: Option<FixtureColliders<'_>>,
     ) {
         self.now = tick;
         if self.auto_activate_regions {
             self.activate(world, focus, tick);
         }
         self.select_detailed(focus);
-        self.pathfinder.set_human_hazards(hazards);
+        let mut route_obstacles = hazards.clone();
+        if let Some(fixtures) = fixtures {
+            route_obstacles.extend(
+                fixtures
+                    .anchors
+                    .iter()
+                    .filter(|anchor| {
+                        !fixtures
+                            .hp
+                            .get(&anchor.anchor_uid)
+                            .is_some_and(|hp| *hp == 0)
+                            && !matches!(anchor.id.def().cover, crate::action::PropCover::None)
+                    })
+                    .flat_map(|anchor| anchor.span.covered_tiles(anchor.tile)),
+            );
+        }
+        self.pathfinder.set_human_hazards(&route_obstacles);
+        let mut movement = ScavengerMovement {
+            external,
+            fixtures,
+            humans: BTreeMap::new(),
+            nearby: Vec::new(),
+            props: Vec::new(),
+        };
+        for (id, human) in self.groups.values().flat_map(|group| group.roster.iter()) {
+            if human.hp > 0
+                && self.detailed.contains(&id)
+                && stage.contains_world_tile(
+                    Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+                )
+            {
+                movement.set_position(stage, id, human.pose);
+            }
+        }
         if !hazards.is_empty() {
             for (&region, group) in &self.groups {
                 if group.roster.iter().any(|(id, human)| {
@@ -446,18 +612,15 @@ impl Population {
                         });
                     if let Some(tile) = safe {
                         let delta = tile.center() - human.pose.position;
-                        let mut position = human.pose.position;
-                        stage.move_body(
-                            &mut position,
-                            human.pose.floor,
+                        let position = movement.step_local(
+                            stage,
+                            id,
+                            human.pose,
                             delta.clamp_length(MOVE_SPEED * DT),
-                            0.25,
-                            false,
-                            false,
                         );
                         human.speed = position.distance(human.pose.position) / DT;
                         human.pose.position = position;
-                        human.pose.facing = delta.normalized();
+                        human.turn_toward(delta, tick);
                     }
                 }
                 true
@@ -472,6 +635,7 @@ impl Population {
                     tick,
                     hazards,
                     &fleeing,
+                    &mut movement,
                 );
                 continue;
             }
@@ -546,8 +710,9 @@ impl Population {
                 group: GroupId::Scavengers(key),
                 slot,
             });
-            if let (Some(leader), Some(follower)) = (
+            if let (Some(leader), Some(follower_id), Some(follower)) = (
                 leader,
+                follower_id,
                 follower_id
                     .filter(|id| !fleeing.contains(id))
                     .and_then(|id| group.roster.get_mut(id)),
@@ -558,7 +723,7 @@ impl Population {
                 let destination = Tile3D::from_vec2(leader.position, leader.floor);
                 if follower.hp > 0
                     && follower.pose.position.distance(leader.position) > 1.5
-                    && follower_id.is_some_and(|id| self.detailed.contains(&id))
+                    && self.detailed.contains(&follower_id)
                     && stage.contains_world_tile(here.pos())
                     && stage.contains_world_tile(destination.pos())
                 {
@@ -582,7 +747,13 @@ impl Population {
                     }
                     if let Some(next) = follower.route.first().copied() {
                         if next.floor != follower.pose.floor {
-                            if local_stair_transition(stage, &mut follower.pose, next) {
+                            if local_stair_transition(
+                                stage,
+                                &mut follower.pose,
+                                next,
+                                follower_id,
+                                &mut movement,
+                            ) {
                                 follower.route.remove(0);
                             } else {
                                 follower.route.clear();
@@ -602,14 +773,8 @@ impl Population {
                                 }
                             } else if tick >= follower.door_wait_until {
                             let delta = next.center() - follower.pose.position;
-                            let mut position = follower.pose.position;
-                            stage.move_body(
-                                &mut position,
-                                follower.pose.floor,
-                                delta.clamp_length(MOVE_SPEED * DT),
-                                0.25,
-                                false,
-                                false,
+                            let mut position = movement.step_local(
+                                stage, follower_id, follower.pose, delta.clamp_length(MOVE_SPEED * DT),
                             );
                             if hazard_at_position(hazards, position, follower.pose.floor) {
                                 position = follower.pose.position;
@@ -619,7 +784,8 @@ impl Population {
                             } else {
                                 follower.speed = position.distance(follower.pose.position) / DT;
                                 follower.pose.position = position;
-                                follower.pose.facing = delta.normalized();
+                                movement.set_position(stage, follower_id, follower.pose);
+                                follower.turn_toward(delta, tick);
                             }
                             if follower.pose.position.distance(next.center()) < 0.08
                                 && !follower.route.is_empty()
@@ -707,20 +873,29 @@ impl Population {
                                     stage.scavenger_remote_doors.insert(next);
                                 }
                                 let delta = next.center() - follower.pose.position;
-                                let mut movement = delta.clamp_length(MOVE_SPEED * DT);
+                                let mut position = follower.pose.position + delta.clamp_length(MOVE_SPEED * DT);
+                                let local = self.detailed.contains(&follower_id)
+                                    && stage.contains_world_tile(here.pos())
+                                    && stage.contains_world_tile(next.pos());
+                                if local {
+                                    position = movement.step_local(stage, follower_id, follower.pose, position - follower.pose.position);
+                                }
                                 if hazard_at_position(
                                     hazards,
-                                    follower.pose.position + movement,
+                                    position,
                                     follower.pose.floor,
                                 ) {
                                     follower.route.clear();
                                     follower.retry_at = tick + 30;
-                                    movement = Vec2::ZERO;
+                                    position = follower.pose.position;
                                 }
-                                follower.pose.position += movement;
-                                follower.speed = movement.length() / DT;
-                                if movement.length_squared() > 0.0 {
-                                    follower.pose.facing = delta.normalized();
+                                follower.speed = position.distance(follower.pose.position) / DT;
+                                follower.pose.position = position;
+                                if local {
+                                    movement.set_position(stage, follower_id, follower.pose);
+                                }
+                                if follower.speed > 0.0 {
+                                    follower.turn_toward(delta, tick);
                                 }
                                 if !follower.route.is_empty()
                                     && follower.pose.position.distance(next.center()) < 0.08
@@ -768,7 +943,17 @@ impl Population {
                 human.search_at = None;
             }
             let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
-            if at == goal && human.pose.position.distance(goal.center()) < 0.2 {
+            let reached_cache = local
+                && !group.returning
+                && cache_id != 0
+                && can_reach_supply_crate(stage, human.pose, goal);
+            let reached_home = group.returning
+                && at.floor == goal.floor
+                && human.pose.position.distance(goal.center()) <= 0.8;
+            if reached_cache
+                || reached_home
+                || (at == goal && human.pose.position.distance(goal.center()) < 0.2)
+            {
                 if group.returning {
                     group.stock.deposit(&mut human.cargo);
                     group.completed_trips += 1;
@@ -943,7 +1128,8 @@ impl Population {
                         && !stage
                             .scavenger_changed_chunks
                             .contains(&(at.x.div_euclid(CHUNK_SIZE), at.y.div_euclid(CHUNK_SIZE)));
-                    if (local && local_stair_transition(stage, &mut human.pose, next))
+                    if (local
+                        && local_stair_transition(stage, &mut human.pose, next, id, &mut movement))
                         || remote_valid
                     {
                         if remote_valid {
@@ -974,17 +1160,15 @@ impl Population {
                     continue;
                 }
                 let delta = next.center() - human.pose.position;
-                let movement = delta.clamp_length(MOVE_SPEED * DT);
+                let step = delta.clamp_length(MOVE_SPEED * DT);
                 let mut position = human.pose.position;
                 if local && next_local {
-                    stage.move_body(
-                        &mut position,
-                        human.pose.floor,
-                        movement,
-                        0.25,
-                        false,
-                        false,
-                    );
+                    if stage.has_supply_crate(next) && next != goal {
+                        human.route.clear();
+                        human.retry_at = tick;
+                        continue;
+                    }
+                    position = movement.step_local(stage, id, human.pose, step);
                 } else {
                     let chunk = (next.x.div_euclid(CHUNK_SIZE), next.y.div_euclid(CHUNK_SIZE));
                     if stage.scavenger_changed_chunks.contains(&chunk) {
@@ -1000,7 +1184,7 @@ impl Population {
                         }
                         stage.scavenger_remote_doors.insert(next);
                     }
-                    position += movement;
+                    position += step;
                 }
                 if hazard_at_position(hazards, position, human.pose.floor) {
                     position = human.pose.position;
@@ -1011,7 +1195,7 @@ impl Population {
                 } else {
                     human.speed = position.distance(human.pose.position) / DT;
                     human.pose.position = position;
-                    human.pose.facing = delta.normalized();
+                    human.turn_toward(delta, tick);
                 }
                 if human.pose.position.distance(next.center()) < 0.08 {
                     human.route.remove(0);
@@ -1198,6 +1382,7 @@ fn step_defend_group(
     tick: u64,
     hazards: &BTreeSet<Tile3D>,
     fleeing: &BTreeSet<GroupMemberId>,
+    movement: &mut ScavengerMovement<'_>,
 ) {
     let GroupDuty::Defend(ref config) = group.duty else {
         return;
@@ -1326,9 +1511,7 @@ fn step_defend_group(
                 if let Some(cid) = human.resupply_cache
                     && let Some(cache_tile) = stage.cache_tile_by_id(cid)
                 {
-                    if at.floor == cache_tile.floor
-                        && human.pose.position.distance(cache_tile.center()) < 0.35
-                    {
+                    if can_reach_supply_crate(stage, human.pose, cache_tile) {
                         human.goal = Some(cache_tile);
                         human.route.clear();
                         if let Some(start) = human.search_at {
@@ -1419,7 +1602,7 @@ fn step_defend_group(
             human.route.clear();
             if goal == post_tile && human.firing_until <= tick && post_facing.length_squared() > 1e-4
             {
-                human.pose.facing = post_facing.normalized();
+                human.turn_toward(post_facing, tick);
             }
             return true;
         }
@@ -1433,22 +1616,17 @@ fn step_defend_group(
         if at == goal {
             // Settle onto the center of the goal tile without A* repathing.
             let delta = goal.center() - human.pose.position;
-            let mut position = human.pose.position;
-            stage.move_body(
-                &mut position,
-                human.pose.floor,
-                delta.clamp_length(MOVE_SPEED * DT),
-                0.25,
-                false,
-                false,
+            let position = movement.step_local(
+                stage, id, human.pose, delta.clamp_length(MOVE_SPEED * DT),
             );
             if !hazard_at_position(hazards, position, human.pose.floor)
                 && position.distance(human.pose.position) >= 0.001
             {
                 human.speed = position.distance(human.pose.position) / DT;
                 human.pose.position = position;
+                movement.set_position(stage, id, human.pose);
                 if human.firing_until <= tick {
-                    human.pose.facing = delta.normalized();
+                    human.turn_toward(delta, tick);
                 }
             }
             return true;
@@ -1481,7 +1659,7 @@ fn step_defend_group(
                 return true;
             }
             if next.floor != human.pose.floor {
-                if local_stair_transition(stage, &mut human.pose, next) {
+                if local_stair_transition(stage, &mut human.pose, next, id, movement) {
                     human.route.remove(0);
                 } else {
                     human.route.clear();
@@ -1513,17 +1691,10 @@ fn step_defend_group(
                 return true;
             }
             let delta = next.center() - human.pose.position;
-            let movement = delta.clamp_length(MOVE_SPEED * DT);
             let mut position = human.pose.position;
             if stage.contains_world_tile(at.pos()) && stage.contains_world_tile(next.pos()) {
-                stage.move_body(
-                    &mut position,
-                    human.pose.floor,
-                    movement,
-                    0.25,
-                    false,
-                    false,
-                );
+                position =
+                    movement.step_local(stage, id, human.pose, delta.clamp_length(MOVE_SPEED * DT));
             }
             if hazard_at_position(hazards, position, human.pose.floor) {
                 position = human.pose.position;
@@ -1534,8 +1705,9 @@ fn step_defend_group(
             } else {
                 human.speed = position.distance(human.pose.position) / DT;
                 human.pose.position = position;
+                movement.set_position(stage, id, human.pose);
                 if human.firing_until <= tick {
-                    human.pose.facing = delta.normalized();
+                    human.turn_toward(delta, tick);
                 }
             }
             if human.pose.position.distance(next.center()) < 0.08 && !human.route.is_empty() {
@@ -1613,8 +1785,24 @@ fn route_to_home(
     Some(inside)
 }
 
+fn can_reach_supply_crate(stage: &CountyStage, pose: Pose, crate_tile: Tile3D) -> bool {
+    if pose.floor != crate_tile.floor
+        || pose.position.distance(crate_tile.center()) > CACHE_SEARCH_REACH
+    {
+        return false;
+    }
+    let from = Tile3D::from_vec2(pose.position, pose.floor);
+    from == crate_tile || stage.obstruction(from) == TileObstruction::Open
+}
+
 /// Only change floors through a currently valid stair link and supported landing.
-fn local_stair_transition(stage: &CountyStage, pose: &mut Pose, next: Tile3D) -> bool {
+fn local_stair_transition(
+    stage: &CountyStage,
+    pose: &mut Pose,
+    next: Tile3D,
+    moving: GroupMemberId,
+    movement: &mut ScavengerMovement<'_>,
+) -> bool {
     let here = Tile3D::from_vec2(pose.position, pose.floor);
     let (links, count) = stage.stair_links(here);
     let Some((_, direction)) = links
@@ -1629,8 +1817,17 @@ fn local_stair_transition(stage: &CountyStage, pose: &mut Pose, next: Tile3D) ->
         return false;
     }
     let body = crate::action::ai::actor_stair_landing(stage, next, direction, pose.facing, false);
+    movement.collect_nearby(moving, body.position.xy());
+    if movement
+        .nearby
+        .iter()
+        .any(|obstacle| obstacle.overlaps(body.position, PLAYER_SHAPE))
+    {
+        return false;
+    }
     pose.position = body.position.xy();
     pose.floor = next.floor;
+    movement.set_position(stage, moving, *pose);
     true
 }
 
@@ -1751,16 +1948,29 @@ impl CountyStage {
     fn step_scavengers(&mut self, world: &World, focus: Position, tick: u64) {
         let _ = self.step_scavengers_avoiding(world, focus, tick, &BTreeSet::new());
     }
-    pub(in crate::action) fn step_scavengers_avoiding(
+    #[cfg(test)]
+    fn step_scavengers_avoiding(
         &mut self,
         world: &World,
         focus: Position,
         tick: u64,
         hazards: &BTreeSet<Tile3D>,
     ) -> (Vec<Tile3D>, Vec<Tile3D>) {
+        self.step_scavengers_with_bodies(world, focus, tick, hazards, &[], None)
+    }
+
+    pub(in crate::action) fn step_scavengers_with_bodies(
+        &mut self,
+        world: &World,
+        focus: Position,
+        tick: u64,
+        hazards: &BTreeSet<Tile3D>,
+        external: &[BodyObstacle],
+        fixtures: Option<FixtureColliders<'_>>,
+    ) -> (Vec<Tile3D>, Vec<Tile3D>) {
         self.materialize_scavenger_doors();
         if let Some(mut population) = self.scavengers.take() {
-            population.step(self, world, focus, tick, hazards);
+            population.step(self, world, focus, tick, hazards, external, fixtures);
             let events = std::mem::take(&mut population.door_events);
             let close = std::mem::take(&mut population.door_close_requests);
             self.scavengers = Some(population);
@@ -1861,12 +2071,28 @@ impl CountyStage {
         }
     }
 
-    pub(in crate::action) fn mark_scavenger_firing(
+    pub(in crate::action) fn turn_scavenger_to_aim(
         &mut self,
         id: GroupMemberId,
         tick: u64,
         facing: Vec2,
-    ) {
+    ) -> bool {
+        let GroupId::Scavengers(region) = id.group else {
+            return false;
+        };
+        let Some(human) = self
+            .scavengers
+            .as_mut()
+            .and_then(|p| p.groups.get_mut(&region))
+            .and_then(|g| g.roster.get_mut(id))
+        else {
+            return false;
+        };
+        human.turn_toward(facing, tick);
+        human.pose.facing.dot(facing) >= AIM_FACING_COS
+    }
+
+    pub(in crate::action) fn mark_scavenger_firing(&mut self, id: GroupMemberId, tick: u64) {
         let GroupId::Scavengers(region) = id.group else {
             return;
         };
@@ -1878,7 +2104,6 @@ impl CountyStage {
         {
             human.last_tick = tick;
             human.firing_until = tick + 6;
-            human.pose.facing = facing;
         }
     }
     pub(in crate::action) fn mark_scavenger_flame(&mut self, id: GroupMemberId, tick: u64) {
@@ -2091,7 +2316,18 @@ mod integration_tests {
             !stage.opened_cache_ids.is_empty(),
             "an expedition must complete a real cache transaction"
         );
-        assert!(group.completed_trips > 0, "the collector must return home");
+        assert!(
+            group.completed_trips > 0,
+            "the collector must return home: home={:?}, target={:?}, returning={}, roster={:?}",
+            home,
+            group.target,
+            group.returning,
+            group
+                .roster
+                .iter()
+                .map(|(id, human)| (id.slot, human.pose, human.route.first().copied()))
+                .collect::<Vec<_>>(),
+        );
     }
     #[test]
     fn player_wins_claim_and_group_marks_it_depleted() {
@@ -2208,24 +2444,26 @@ mod integration_tests {
             .copied()
             .next()
             .unwrap();
-        county.mark_scavenger_firing(id, 10, crate::Vec2::new(1.0, 0.0));
-        county.scavengers.as_mut().unwrap().now = 12;
-        let shot = county
-            .scavenger_views()
-            .into_iter()
-            .find(|view| view.id == id.view_id().unwrap())
-            .unwrap();
-        assert!(shot.firing);
-        assert_eq!(shot.pose.facing, crate::Vec2::new(1.0, 0.0));
-        county.scavengers.as_mut().unwrap().now = 16;
-        assert!(
-            !county
+        let firing_direction = crate::Vec2::new(1.0, 0.0);
+        let aim_tick = (1..=30)
+            .find(|&tick| county.turn_scavenger_to_aim(id, tick, firing_direction))
+            .expect("holder turns toward the target");
+        county.mark_scavenger_firing(id, aim_tick);
+        county.scavengers.as_mut().unwrap().now = aim_tick + 2;
+        let member = |stage: &super::CountyStage| {
+            stage
                 .scavenger_views()
                 .into_iter()
                 .find(|view| view.id == id.view_id().unwrap())
                 .unwrap()
-                .firing
-        );
+        };
+        let shot = member(county);
+        assert!(shot.firing);
+        assert!(shot.pose.facing.dot(firing_direction) >= super::AIM_FACING_COS);
+        county.scavengers.as_mut().unwrap().now = aim_tick + 6;
+        let recovered = member(county);
+        assert!(!recovered.firing);
+        assert_eq!(recovered.pose.facing, shot.pose.facing);
     }
 
     #[test]

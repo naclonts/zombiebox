@@ -532,6 +532,10 @@ impl ResidentialBlock {
         &self.caches
     }
 
+    pub(super) fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.caches.iter().any(|cache| cache.pos == tile)
+    }
+
     pub fn take_cache(&mut self, id: CacheId) -> Option<CacheLoot> {
         let cache = self.caches.iter_mut().find(|c| c.id == id)?;
         if cache.opened {
@@ -1828,6 +1832,10 @@ impl SpatialStageSource for ResidentialBlock {
         self.spatial_cell(tile)
     }
 
+    fn has_supply_crate(&self, tile: Tile3D) -> bool {
+        self.has_supply_crate(tile)
+    }
+
     fn building_by_id(&self, id: BuildingId) -> Option<&BuildingInfo> {
         self.building_by_id(id)
     }
@@ -2701,7 +2709,7 @@ mod tests {
                     }
                     let passable = block.is_walkable(next, false)
                         || matches!(block.obstruction(next), TileObstruction::DoorClosed);
-                    if passable && block.has_floor(next) {
+                    if passable && block.has_floor(next) && !block.has_supply_crate(next) {
                         visited.insert(next);
                         queue.push_back(next);
                     }
@@ -2728,8 +2736,12 @@ mod tests {
                     cache.pos
                 );
                 assert!(
-                    visited.contains(&cache.pos),
-                    "seed {seed}: cache {} at {:?} is unreachable from spawn",
+                    DIRS.iter().any(|&(dx, dy)| visited.contains(&Tile3D::new(
+                        cache.pos.x + dx,
+                        cache.pos.y + dy,
+                        cache.pos.floor
+                    ))),
+                    "seed {seed}: cache {} at {:?} has no reachable approach",
                     cache.id,
                     cache.pos
                 );

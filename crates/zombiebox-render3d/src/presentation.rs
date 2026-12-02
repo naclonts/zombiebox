@@ -797,6 +797,7 @@ impl Presentation {
             dt,
             self.actors.player_muzzle,
             &self.actors.scavenger_muzzles,
+            Some(game),
         );
         let batches = Self::batches(
             self.actor_prototypes,
@@ -885,6 +886,7 @@ impl Presentation {
             dt,
             self.actors.player_muzzle,
             &self.actors.scavenger_muzzles,
+            Some(game),
         );
         let batches = Self::batches(
             self.actor_prototypes,
