@@ -734,6 +734,17 @@ pub enum InteractPrompt {
     Read = 11,
     SprinklerOn = 12,
     SprinklerOff = 13,
+    Talk = 14,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FortDialogue {
+    #[default]
+    None = 0,
+    Offer = 1,
+    Thanks = 2,
+    Lost = 3,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -13,8 +13,8 @@ use std::{
 };
 use zombiebox_core::{
     ACTION_TICKS_PER_SECOND, ActionGame, ActionInput, ActionMode, ActionOutcome, Command,
-    Direction, Event, Game, Ground, LookInput, MotorcycleInput, Position, RideInput, RobotCommand,
-    Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
+    Direction, Event, FortDialogue, Game, Ground, LookInput, MotorcycleInput, Position, RideInput,
+    RobotCommand, Tile3D, Vec2, WORLD_SIZE, Weapon, county_survey_json,
 };
 use zombiebox_render3d::{CameraFrame, CameraMode, GpuContext, Presentation};
 
@@ -41,6 +41,8 @@ const ZB_INPUT_RELOAD: u32 = 1 << 3;
 const ZB_INPUT_HEAL: u32 = 1 << 4;
 const ZB_INPUT_LOOK_AHEAD: u32 = 1 << 5;
 const ZB_INPUT_JUMP: u32 = 1 << 6;
+const ZB_INPUT_FORT_YES: u32 = 1 << 7;
+const ZB_INPUT_FORT_NO: u32 = 1 << 8;
 
 const ZB_V2_WON: u16 = 1 << 0;
 const ZB_V2_DEAD: u16 = 1 << 1;
@@ -50,6 +52,7 @@ const ZB_V2_CAN_HEAL: u16 = 1 << 4;
 const ZB_V2_LOW_AMMO: u16 = 1 << 5;
 const ZB_V2_INDOORS: u16 = 1 << 6;
 const ZB_V2_DANGER_CLOSE: u16 = 1 << 7;
+const ZB_V9_FORT_DIALOGUE_SHIFT: u32 = 9;
 
 const INDEX: &str = include_str!("../../../apps/web/index.html");
 const ACTION_JS: &str = include_str!("../../../apps/web/action.js");
@@ -133,6 +136,23 @@ impl ActionSession {
         self.pending_jump = false;
         self.pending_look_delta = Vec2::ZERO;
         self.look_stick = None;
+    }
+
+    fn apply_fort_dialogue(&mut self, action_flags: u32) -> bool {
+        if self.frame_version < 9 {
+            return false;
+        }
+        let response = action_flags & (ZB_INPUT_FORT_YES | ZB_INPUT_FORT_NO);
+        if self.game.fort_dialogue() == FortDialogue::None {
+            return false;
+        }
+        match response {
+            ZB_INPUT_FORT_YES => self.game.respond_to_fort_dialogue(true),
+            ZB_INPUT_FORT_NO => self.game.respond_to_fort_dialogue(false),
+            _ => false,
+        };
+        self.reset_clock_and_latches();
+        true
     }
 
     fn ensure_renderer(&mut self, ctx: &GpuContext, width: u32, height: u32) {
@@ -237,7 +257,9 @@ impl ActionSession {
             if let Some(renderer) = &mut self.renderer {
                 renderer.observe_tick(&self.game);
             }
-            if self.game.hud().read_open {
+            if self.game.hud().read_open
+                || (self.frame_version >= 9 && self.game.fort_dialogue() != FortDialogue::None)
+            {
                 break;
             }
         }
@@ -1165,7 +1187,8 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
         .get_mut(&id)
         .expect("run checked above");
     session.frame_version = frame_version;
-    if advance == 1 && frame_version >= 4 {
+    let dialogue_frame = session.apply_fort_dialogue(flags);
+    if advance == 1 && !dialogue_frame && frame_version >= 4 {
         if let Some(command) = robot_command {
             match command {
                 0 => session.game.command_robot(RobotCommand::Defensive),
@@ -1205,7 +1228,7 @@ fn handle_action_frame(id: u64, body: &[u8], state: &mut HostState, keep_alive: 
         }
     }
 
-    let audio_events = if advance == 1 {
+    let audio_events = if advance == 1 && !dialogue_frame {
         let mounted = session.game.control_mode() == zombiebox_core::ControlMode::Motorcycle;
         let camera = session
             .renderer
@@ -1510,8 +1533,8 @@ fn encode_zbf8_frame(
     out
 }
 
-// Keep the v8 header (0..88), append the 6-byte siege status (88..94),
-// then RGBA pixels and trailing spatial audio cue words.
+// Keep the v8 header (0..88), add fort dialogue in status bits 9–10, append
+// the siege status (88..94), then RGBA pixels and spatial audio cue words.
 fn encode_zbf9_frame(
     game: &ActionGame,
     w: u16,
@@ -1521,6 +1544,9 @@ fn encode_zbf9_frame(
 ) -> Vec<u8> {
     let mut out = encode_zbf7_frame(game, w, h, audio.centered, &[]);
     out[0..4].copy_from_slice(b"ZBF9");
+    let status_flags = u16::from_le_bytes([out[44], out[45]])
+        | (u16::from(game.fort_dialogue() as u8) << ZB_V9_FORT_DIALOGUE_SHIFT);
+    out[44..46].copy_from_slice(&status_flags.to_le_bytes());
     out.reserve(6 + pixels.len() + 4 * audio.spatial.len());
     out.extend_from_slice(&game.siege_status());
     out.extend_from_slice(pixels);

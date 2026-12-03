@@ -92,7 +92,8 @@ enum ZbInteractKind {
     ZB_INTERACT_STAIRS_DOWN = 7,
     ZB_INTERACT_MOUNT = 8,
     ZB_INTERACT_DISMOUNT = 9,
-    ZB_INTERACT_RIGHT_BIKE = 10
+    ZB_INTERACT_RIGHT_BIKE = 10,
+    ZB_INTERACT_TALK = 14
 };
 
 enum ZbObjectiveKind {
@@ -142,6 +143,16 @@ enum ZbActionV2Status {
     ZB_V2_INDOORS = 1u << 6,
     ZB_V2_DANGER_CLOSE = 1u << 7,
     ZB_V2_READ_OPEN = 1u << 8
+};
+
+/* v3 status_flags bits 9–10 carry the current fort dialogue. */
+#define ZB_V3_FORT_DIALOGUE_SHIFT 9u
+#define ZB_V3_FORT_DIALOGUE_MASK (3u << ZB_V3_FORT_DIALOGUE_SHIFT)
+enum ZbFortDialogue {
+    ZB_FORT_DIALOGUE_NONE = 0,
+    ZB_FORT_DIALOGUE_OFFER = 1,
+    ZB_FORT_DIALOGUE_THANKS = 2,
+    ZB_FORT_DIALOGUE_LOST = 3
 };
 
 #define ZB_SFX_AXE_SWING         (UINT64_C(1) << 0)
@@ -315,6 +326,8 @@ bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
 /* Siege status bytes: wave, total_waves, breather_secs, defenders_alive,
  * defenders_total, flags (bit 0: active wave, bit 1: siege active, bit 2: victory). */
 bool zb_action_siege_status(const ZbAction *run, uint8_t out[6]);
+/* Accept or decline a fort offer. Either response dismisses a fort result. */
+bool zb_action_respond_to_fort_dialogue(ZbAction *run, bool accept);
 
 #ifdef __cplusplus
 }

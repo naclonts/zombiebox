@@ -12,8 +12,8 @@ use winit::{
     window::{Window, WindowId},
 };
 use zombiebox_core::{
-    ActionGame, ActionInput, ActionOutcome, CountyFixture, InteractPrompt, MotorcycleInput,
-    RideInput, Tile3D, Vec2, Weapon, World, readable_text,
+    ActionGame, ActionInput, ActionOutcome, CountyFixture, FortDialogue, InteractPrompt,
+    MotorcycleInput, RideInput, Tile3D, Vec2, Weapon, World, readable_text,
 };
 use zombiebox_render3d::{CameraMode, GpuContext, Presentation, SurfaceFrameOutcome};
 
@@ -212,6 +212,25 @@ impl App {
             ..Default::default()
         };
         self.game.step(input);
+        let fort_message = match self.game.fort_dialogue() {
+            FortDialogue::Offer => {
+                Some("Scavenger: The infected are coming. Help us hold the fort? [Y/N]")
+            }
+            FortDialogue::Thanks => {
+                Some("Scavenger: We held the fort. Thanks for fighting alongside us. [Enter]")
+            }
+            FortDialogue::Lost => Some("Fort overrun. The compound is gone. [Enter]"),
+            FortDialogue::None => None,
+        };
+        if let Some(message) = fort_message {
+            println!("{message}");
+            if let Some(v) = &self.view {
+                v.window.set_title(message);
+            }
+            self.keys.clear();
+            self.mouse_down = false;
+            self.mouse_look_delta = Vec2::ZERO;
+        }
         if input.interact
             && let Some((_, title, body)) = readable_text(self.game.hud().read_id)
         {
@@ -228,9 +247,9 @@ impl App {
             .duration_since(self.last)
             .min(Duration::from_millis(250));
         self.last = now;
-        if !self.paused {
+        if !self.paused && self.game.fort_dialogue() == FortDialogue::None {
             self.accumulator = (self.accumulator + elapsed).min(TICK * 8);
-            while self.accumulator >= TICK {
+            while self.accumulator >= TICK && self.game.fort_dialogue() == FortDialogue::None {
                 self.tick();
                 self.accumulator -= TICK;
             }
@@ -261,7 +280,9 @@ impl App {
             }
         }
         self.frames += 1;
-        if now.duration_since(self.title_at) >= Duration::from_secs(1) {
+        if self.game.fort_dialogue() == FortDialogue::None
+            && now.duration_since(self.title_at) >= Duration::from_secs(1)
+        {
             let h = self.game.hud();
             let s = v.presentation.last_frame_stats();
             let fps = self.frames as f64 / now.duration_since(self.title_at).as_secs_f64();
@@ -391,7 +412,20 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     if event.state == ElementState::Released {
                         self.keys.remove(&k);
-                    } else if self.keys.insert(k) {
+                    } else if !event.repeat && self.game.fort_dialogue() != FortDialogue::None {
+                        let response = match (self.game.fort_dialogue(), k) {
+                            (FortDialogue::Offer, KeyCode::KeyY) => Some(true),
+                            (_, KeyCode::KeyN | KeyCode::Escape) => Some(false),
+                            (FortDialogue::Thanks | FortDialogue::Lost, KeyCode::Enter) => {
+                                Some(true)
+                            }
+                            _ => None,
+                        };
+                        if let Some(accept) = response {
+                            self.game.respond_to_fort_dialogue(accept);
+                            self.accumulator = Duration::ZERO;
+                        }
+                    } else if !event.repeat && self.keys.insert(k) {
                         self.once.insert(k);
                         match k {
                             KeyCode::Escape => event_loop.exit(),
@@ -433,7 +467,8 @@ impl ApplicationHandler for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                self.mouse_down = state == ElementState::Pressed;
+                self.mouse_down = state == ElementState::Pressed
+                    && self.game.fort_dialogue() == FortDialogue::None;
                 self.cursor = None;
             }
             WindowEvent::CursorMoved { position, .. } => {

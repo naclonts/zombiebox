@@ -748,7 +748,7 @@ impl CountyStage {
         for b in &self.all_buildings {
             let bx1 = b.x + b.width - 1;
             let by1 = b.y + b.height - 1;
-            if b.x <= wx1 && bx1 >= wx0 && b.y <= wy1 && by1 >= wy0 {
+            if b.width > 0 && b.height > 0 && b.x <= wx1 && bx1 >= wx0 && b.y <= wy1 && by1 >= wy0 {
                 self.window_buildings.push(*b);
             }
         }
@@ -2888,6 +2888,56 @@ impl CountyStage {
         self.blueprint_readables
             .retain(|(_, anchor)| !in_rect(anchor.tile));
 
+        self.terrain_version += 1;
+        self.visibility_key = None;
+    }
+
+    pub(super) fn fort_keep_collapsed(&self, layout: &super::FortLayout) -> bool {
+        let collapsed = (super::KEEP_OFFSET..super::KEEP_OFFSET + super::KEEP_SIZE)
+            .flat_map(|y| (super::KEEP_OFFSET..super::KEEP_OFFSET + super::KEEP_SIZE).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                self.cell_at_world(Tile3D::new(layout.origin.x + x, layout.origin.y + y, 1))
+                    .is_some_and(|cell| cell.collapsed)
+            })
+            .count();
+        collapsed > (super::KEEP_SIZE * super::KEEP_SIZE / 2) as usize
+    }
+
+    pub(super) fn remove_county_fort(&mut self, layout: &super::FortLayout) {
+        let (min, max) = layout.bounds;
+        for y in min.y..=max.y {
+            for x in min.x..=max.x {
+                for floor in 0..=1 {
+                    let tile = Tile3D::new(x, y, floor);
+                    let Some(cell) = self.cell_mut_world(tile) else { continue };
+                    *cell = Cell::air();
+                    if floor == 0 {
+                        cell.surface = Surface::Gravel;
+                    }
+                    self.blueprint_stair_landings.remove(&tile);
+                }
+            }
+        }
+        // Building IDs are dense indices. Retire the slots while preserving
+        // IDs already assigned to other buildings and streamed chunks.
+        for id in [layout.perimeter_id, layout.keep_id] {
+            if let Some(building) = id.checked_sub(1).and_then(|index| self.all_buildings.get_mut(usize::from(index))) {
+                building.width = 0;
+                building.height = 0;
+            }
+        }
+        let ids: HashSet<_> = layout.caches.iter().map(|cache| cache.id).collect();
+        self.caches.retain(|cache| !ids.contains(&cache.id));
+        self.ammo_drops.retain(|drop| !layout.contains(drop.pos.pos()));
+        self.protected_cache_ids.retain(|id| !ids.contains(id));
+        self.opened_cache_ids.retain(|id| !ids.contains(id));
+        self.cache_index_by_id.clear();
+        self.cache_ids_by_tile.clear();
+        for (index, cache) in self.caches.iter().enumerate() {
+            self.cache_index_by_id.insert(cache.id, index);
+            self.cache_ids_by_tile.entry(cache.pos).or_default().push(cache.id);
+        }
+        self.rebuild_window_buildings();
         self.terrain_version += 1;
         self.visibility_key = None;
     }

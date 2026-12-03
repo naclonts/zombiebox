@@ -11,6 +11,8 @@
   const FLAG_HEAL = 1 << 4;
   const FLAG_LOOK_AHEAD = 1 << 5;
   const FLAG_JUMP = 1 << 6;
+  const FLAG_FORT_YES = 1 << 7;
+  const FLAG_FORT_NO = 1 << 8;
 
   // Camera modes that integrate the right stick/mouse as a look control.
   const CAMERA_CHASE = 3;
@@ -33,6 +35,9 @@
   // Set only after a Read interaction succeeds (the prompt itself must not
   // steal focus or pause play).
   const STATUS_READ_OPEN = 1 << 8;
+  const STATUS_FORT_DIALOGUE_SHIFT = 9;
+  const FORT_OFFER = 1;
+  const FORT_THANKS = 2;
 
   const DISTRICTS = [
     "BIRCH STREET",
@@ -96,6 +101,7 @@
   const btnRandomSeed = $("btn-random-seed");
   const seedError = $("seed-error");
   const btnPrimary = $("btn-primary");
+  const btnFortDecline = $("btn-fort-decline");
   const btnNewRun = $("btn-new-run");
   const btnModalAtlas = $("btn-modal-atlas");
 
@@ -109,7 +115,7 @@
     runSeed: "42",
     runMode: "county",
     started: false,
-    modalKind: "start", // start | paused | won | dead | error
+    modalKind: "start", // start | paused | won | dead | read | fort | error
     setupMode: "county",
     setupSeed: "42",
     playing: false,
@@ -630,6 +636,8 @@
         return "[E] START SPRINKLER";
       case 13:
         return "[E] STOP SPRINKLER";
+      case 14:
+        return "[E] TALK";
       default:
         return "";
     }
@@ -663,6 +671,9 @@
       case 8: {
         const wave = hud.siegeWave || 1;
         const total = hud.siegeTotalWaves || 5;
+        if (wave === 1 && state.runMode === "county") {
+          return `Scavengers are falling back · Wave 1/${total} in ${hud.siegeBreatherSecs}s`;
+        }
         return `Breather — Wave ${wave}/${total} in ${hud.siegeBreatherSecs}s · Resupply`;
       }
       case 0:
@@ -694,7 +705,7 @@
       if (weatherLine.textContent !== line) weatherLine.textContent = line;
     }
     const isSiege = state.runMode === "fort-defense" || (hud.siegeFlags & 2) !== 0;
-    const robotDisabled = isSiege;
+    const robotDisabled = state.runMode === "fort-defense";
     if (robotPanel) {
       robotPanel.hidden = robotDisabled;
       if (robotDisabled) {
@@ -881,12 +892,14 @@
     syncEngineLoop({ controlKind: 0 });
     clearHeldInput();
     overlayEl.hidden = false;
-    overlayEl.classList.toggle("is-reading", kind === "read");
+    overlayEl.classList.toggle("is-conversation", kind === "read" || kind === "fort");
 
     const showSetupHeading = kind !== "start";
     setupHeading.hidden = !showSetupHeading;
     btnNewRun.hidden = kind !== "paused";
     btnModalAtlas.hidden = !scenarioSupportsAtlas(state.setupMode);
+    const fortOffer = kind === "fort" && state.hud.fortDialogue === FORT_OFFER;
+    btnFortDecline.hidden = !fortOffer;
 
     if (kind === "start") {
       modalTitle.textContent = "Zombiebox";
@@ -915,6 +928,16 @@
       modalTitle.textContent = customCopy?.title || "Readable note";
       modalCopy.textContent = customCopy?.body || "";
       btnPrimary.textContent = "Close";
+    } else if (kind === "fort") {
+      const thanks = state.hud.fortDialogue === FORT_THANKS;
+      modalEyebrow.textContent = fortOffer || thanks ? "SCAVENGER" : "FORT DEFENSE";
+      modalTitle.textContent = fortOffer ? "Will you help us?" : thanks ? "Fort Held" : "Fort Overrun";
+      modalCopy.textContent = fortOffer
+        ? "A horde of infected is headed this way. We could use your help holding the fort."
+        : thanks
+          ? "We held the fort. Thanks for fighting alongside us."
+          : "The infected overran the fort. The compound is gone.";
+      btnPrimary.textContent = fortOffer ? "Help defend [Y]" : "Continue";
     } else if (kind === "dead") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);
       if (state.runMode === "fort-defense") {
@@ -952,6 +975,20 @@
     state.playing = true;
     resetFpsWindow();
     state.lastTNs = Math.max(state.lastTNs, Math.round(performance.now() * 1e6));
+  }
+
+  async function answerFortDialogue(accept) {
+    if (state.playing || state.modalKind !== "fort" || state.inFlight) return;
+    btnPrimary.disabled = true;
+    btnFortDecline.disabled = true;
+    try {
+      await requestFrame(false, accept ? FLAG_FORT_YES : FLAG_FORT_NO);
+      if (state.modalKind === "fort" && !state.hud?.fortDialogue) closeModalAndPlay();
+    } finally {
+      btnPrimary.disabled = false;
+      btnFortDecline.disabled = false;
+      if (!state.playing && state.modalKind === "fort") btnPrimary.focus();
+    }
   }
 
   // --- Backend API ---
@@ -1094,6 +1131,7 @@
     }
 
     const audioLo = view.getUint32(8, true);
+    const statusFlags = view.getUint16(44, true);
     const hud = {
       audioLo,
       audioHi: view.getUint32(12, true),
@@ -1115,7 +1153,8 @@
       rocketReserve: view.getUint16(38, true),
       zombies: view.getUint16(40, true),
       zombiesTotal: view.getUint16(42, true),
-      statusFlags: view.getUint16(44, true),
+      statusFlags,
+      fortDialogue: isV9 ? (statusFlags >> STATUS_FORT_DIALOGUE_SHIFT) & 3 : 0,
       health: view.getUint8(46),
       maxHealth: view.getUint8(47),
       floor: view.getUint8(48),
@@ -1157,7 +1196,7 @@
     return hud;
   }
 
-  async function requestFrame(advance) {
+  async function requestFrame(advance, commandFlag = 0) {
     if (!state.runId || state.inFlight) return;
     state.inFlight = true;
     const requestedCameraMode = state.cameraMode;
@@ -1171,7 +1210,7 @@
     let ay = 0;
     let lookYaw = 0;
     let lookPitch = 0;
-    let flags = state.lookAhead ? FLAG_LOOK_AHEAD : 0;
+    let flags = commandFlag | (state.lookAhead ? FLAG_LOOK_AHEAD : 0);
     let selectWeapon = -1;
 
     if (advance) {
@@ -1282,6 +1321,8 @@
             openModal("dead");
           } else if (newlyWon) {
             openModal("won");
+          } else if (hud.fortDialogue && state.playing) {
+            openModal("fort");
           } else if ((hud.statusFlags & STATUS_READ_OPEN) !== 0 && hud.readId && hud.readId !== state.readId) {
             state.readId = hud.readId;
             void openReadable(hud.readId);
@@ -1751,6 +1792,17 @@
     }
 
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (!state.playing && state.modalKind === "fort") {
+      if (k === "Tab") {
+        e.preventDefault();
+        const target = active === btnPrimary && !btnFortDecline.hidden ? btnFortDecline : btnPrimary;
+        target.focus();
+      } else if (["y", "n", "Escape"].includes(k)) {
+        e.preventDefault();
+        if (!e.repeat) void answerFortDialogue(k === "y");
+      }
+      return;
+    }
     if (k === "Shift") {
       input.shiftHeld = true;
     }
@@ -1996,6 +2048,10 @@
 
   btnPrimary.addEventListener("click", async () => {
     ensureAudio();
+    if (state.modalKind === "fort") {
+      await answerFortDialogue(true);
+      return;
+    }
     if (state.modalKind === "read") {
       closeModalAndPlay();
       requestFrame(false);
@@ -2027,6 +2083,11 @@
       return;
     }
     await startNewRun(state.setupMode, seedInput.value);
+  });
+
+  btnFortDecline.addEventListener("click", () => {
+    ensureAudio();
+    void answerFortDialogue(false);
   });
 
   btnNewRun.addEventListener("click", async () => {

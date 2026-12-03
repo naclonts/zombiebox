@@ -6,6 +6,7 @@ pub mod ai;
 pub mod audio;
 pub mod block;
 pub mod county;
+mod county_forts;
 mod elements;
 pub mod fort;
 pub mod groups;
@@ -121,6 +122,7 @@ enum InteractAction {
     Dismount(VehicleId, Tile3D),
     RightBike(VehicleId, Tile3D),
     ToggleSprinkler(Tile3D, bool),
+    Talk(RegionKey, groups::GroupMemberId, Tile3D),
 }
 
 impl InteractAction {
@@ -139,6 +141,7 @@ impl InteractAction {
             Self::RightBike(..) => InteractPrompt::RightBike,
             Self::ToggleSprinkler(_, true) => InteractPrompt::SprinklerOff,
             Self::ToggleSprinkler(_, false) => InteractPrompt::SprinklerOn,
+            Self::Talk(..) => InteractPrompt::Talk,
         }
     }
 
@@ -154,7 +157,7 @@ impl InteractAction {
             | Self::Mount(_, t)
             | Self::Dismount(_, t)
             | Self::RightBike(_, t) => t,
-            Self::ToggleSprinkler(t, _) => t,
+            Self::ToggleSprinkler(t, _) | Self::Talk(_, _, t) => t,
         }
     }
 }
@@ -796,6 +799,7 @@ pub struct ActionGame {
     objective: Option<Objective>,
     fort_layout: Option<FortLayout>,
     siege: Option<SiegeController>,
+    county_forts: county_forts::CountyForts,
     rain_trial: bool,
     sprinkler_active: bool,
     sprinkler_route: Vec<Tile3D>,
@@ -1011,10 +1015,12 @@ impl ActionGame {
             objective: None,
             fort_layout: None,
             siege: None,
+            county_forts: Default::default(),
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route: Vec::new(),
         };
+        game.sync_county_forts(spawn.pos());
         game.sync_county_blueprint_props();
         game.sync_county_blueprint_readables();
         game
@@ -1065,6 +1071,7 @@ impl ActionGame {
                 .collect(),
             resupply_caches: layout.shared_resupply_cache_ids(),
             breather_active: true,
+            rallying: false,
             active_threats: Vec::new(),
         };
         county.install_fort_defenders(
@@ -1152,6 +1159,7 @@ impl ActionGame {
             objective: None,
             fort_layout: Some(layout),
             siege: Some(siege),
+            county_forts: Default::default(),
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route: Vec::new(),
@@ -1326,6 +1334,7 @@ impl ActionGame {
             objective: Some(objective),
             fort_layout: None,
             siege: None,
+            county_forts: Default::default(),
             rain_trial: false,
             sprinkler_active: false,
             sprinkler_route,
@@ -1467,11 +1476,14 @@ impl ActionGame {
     }
 
     pub fn siege(&self) -> Option<&SiegeController> {
-        self.siege.as_ref()
+        self.siege.as_ref().or_else(|| self.county_siege())
     }
 
     /// Living and total fort defender counts (`(alive, total)`).
     pub fn fort_defender_counts(&self) -> (u8, u8) {
+        if let Some(counts) = self.county_defender_counts() {
+            return counts;
+        }
         match &self.stage {
             Stage::County(county) => county.fort_defender_counts(),
             Stage::Residential(_) => (0, 0),
@@ -1480,7 +1492,7 @@ impl ActionGame {
 
     /// Current siege / wave-defense HUD snapshot (`None` outside siege scenarios).
     pub fn siege_hud(&self) -> Option<SiegeHud> {
-        let siege = self.siege.as_ref()?;
+        let siege = self.siege()?;
         let (defenders_alive, defenders_total) = self.fort_defender_counts();
         Some(siege.hud(defenders_alive, defenders_total))
     }
@@ -1623,6 +1635,9 @@ impl ActionGame {
         {
             return None;
         }
+        if self.world.contains_tile(target.pos()) {
+            self.sync_county_forts(target.pos());
+        }
         let Stage::County(county) = &mut self.stage else {
             return None;
         };
@@ -1634,7 +1649,6 @@ impl ActionGame {
         };
 
         county.sync_active_window(&self.world, dest.pos(), &mut self.monsters);
-        county.activate_scavengers(&self.world, dest.pos(), self.tick);
         let (dz, dsup, _) = resolve_tile_support(county.as_ref(), dest);
         self.player.position = dest.center();
         self.player.floor = dest.floor;
@@ -1649,6 +1663,9 @@ impl ActionGame {
         self.sync_county_blueprint_props();
         self.sync_county_blueprint_readables();
         self.sync_robot_region();
+        self.finish_fort_dialogue();
+        self.sync_county_forts(dest.pos());
+        self.sync_county_siege_presence();
         Some(dest)
     }
 
@@ -1767,6 +1784,8 @@ impl ActionGame {
             }
         }
 
+        self.sync_county_forts(focus);
+        self.sync_county_siege_presence();
         self.sync_robot_region();
 
         // 4. On-foot aim / facing update (right-stick retains facing on release).
@@ -1795,9 +1814,11 @@ impl ActionGame {
 
         // 5. Contextual interaction. Mounted ticks accept only dismount; on-foot
         // ticks keep the existing cache/door/window/stair priority and then bikes.
+        self.clear_stale_fort_offer();
         if input.interact {
             self.resolve_interact(vehicle_interactions);
         }
+        self.hail_from_county_fort();
 
         if let Stage::County(county) = &mut self.stage {
             let scavenger_hazards = self.elements.heated_tiles(140).into_iter().map(|(tile, _)| tile).collect();
@@ -2073,13 +2094,14 @@ impl ActionGame {
         }
 
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
+        let county_siege = self.county_forts.siege_for_drops();
         if let Stage::County(county) = &mut self.stage {
             county.record_road_pack_losses(&self.monsters);
-            if self.fort_layout.is_some() {
-                for monster in self
-                    .monsters
-                    .iter()
-                    .filter(|m| !m.is_alive() && !m.is_swelling())
+            if self.fort_layout.is_some() || county_siege.is_some() {
+                for monster in self.monsters.iter().filter(|monster| {
+                    !monster.is_alive() && !monster.is_swelling()
+                        && county_siege.is_none_or(|siege| siege.contains_member(monster.id))
+                })
                 {
                     county.drop_fort_ammo(self.seed, monster, |tile| {
                         self.prop_tile_index
@@ -2093,6 +2115,7 @@ impl ActionGame {
 
         if self.health > 0 {
             self.step_siege();
+            self.step_county_siege();
         }
 
         let objective_complete = self.objective.as_mut().is_some_and(|objective| {
@@ -3471,6 +3494,10 @@ impl ActionGame {
             return Some(action);
         }
 
+        if let Some((region, speaker, tile)) = self.county_talk_candidate(2.0, false) {
+            return Some(InteractAction::Talk(region, speaker, tile));
+        }
+
         // Vehicles are considered only after the on-foot prompts have no candidate.
         if vehicle_interactions && let Some(id) = self.right_bike_candidate() {
             let tile = self
@@ -3529,6 +3556,7 @@ impl ActionGame {
             return;
         };
         match action {
+            InteractAction::Talk(region, speaker, _) => self.open_fort_dialogue(region, speaker),
             InteractAction::Search(id, at) => {
                 if let Some(loot) = self.stage.take_cache(id) {
                     let (lz, _, _) = resolve_tile_support(&self.stage, at);
@@ -4449,7 +4477,7 @@ impl ActionGame {
             ActionOutcome::Dead => ObjectiveKind::Dead,
             ActionOutcome::Playing => match &self.objective {
                 Some(objective) => objective.hud(),
-                None => match &self.siege {
+                None => match self.siege() {
                     Some(controller) => controller.objective_kind(),
                     None if self.is_fort_defense() => ObjectiveKind::FortBreather,
                     None if self.inventory.owned_mask == 0 => ObjectiveKind::Scavenge,
@@ -4462,8 +4490,10 @@ impl ActionGame {
             .iter()
             .filter(|m| m.is_alive() || m.is_swelling())
             .count();
-        let zombie_count = match &self.siege {
-            Some(controller) => controller.remaining_wave_threats(alive_monsters),
+        let zombie_count = match self.siege() {
+            Some(controller) => controller.remaining_wave_threats(
+                if self.is_fort_defense() { alive_monsters } else { controller.live_members(&self.monsters) },
+            ),
             None => self.monsters.iter().filter(|m| m.is_alive()).count(),
         };
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);

@@ -331,3 +331,10 @@ JNIEXPORT jlong JNICALL Java_game_zombiebox_mobile_NativeGame_siegeStatus(
     for (int i = 0; i < 6; ++i) value |= (uint64_t)b[i] << (8 * i);
     return (jlong)value;
 }
+
+JNIEXPORT jboolean JNICALL Java_game_zombiebox_mobile_NativeGame_respondToFortDialogue(
+    JNIEnv *env, jclass type, jlong handle, jboolean accept) {
+    (void)env; (void)type;
+    return zb_action_respond_to_fort_dialogue((ZbAction *)(intptr_t)handle, accept == JNI_TRUE)
+        ? JNI_TRUE : JNI_FALSE;
+}

@@ -160,6 +160,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
     private var generation = 0
     private var runGeneration = 0
     private var framePending = false
+    private var fortDialogueRefreshPending = false
     private val controlPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(reactContext).scaledTouchSlop.toFloat()
@@ -355,6 +356,24 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
 
     fun requestInteract() {
         if (canPlay() && !recovering) interactQueued = true
+    }
+
+    fun respondToFortDialogue(accept: Boolean) {
+        if (!runReady) return
+        clearInput()
+        val token = runGeneration
+        Runs.post {
+            val handle = Runs.handle(this)
+            if (token == runGeneration && handle != 0L) {
+                NativeGame.respondToFortDialogue(handle, accept)
+                Runs.main.post {
+                    if (token == runGeneration) {
+                        if (framePending) fortDialogueRefreshPending = true
+                        else render(System.nanoTime(), false)
+                    }
+                }
+            }
+        }
     }
 
     fun selectWeapon(slot: Int) {
@@ -624,6 +643,10 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
                     emitHudIfChanged()
                 }
                 invalidate()
+                if (fortDialogueRefreshPending) {
+                    fortDialogueRefreshPending = false
+                    render(System.nanoTime(), false)
+                }
             }
         }
     }
@@ -1424,6 +1447,7 @@ internal class HudChangedEvent(surfaceId: Int, viewId: Int, private val words: I
         putInt("fps", fps)
         val readId = (words[10] ushr 24) and 0xff
         putBoolean("readOpen", (flags and (1 shl 8)) != 0 && readId != 0)
+        putInt("fortDialogue", (flags ushr 9) and 3)
         putInt("readId", readId)
         putString("readTitle", if (readId != 0) NativeGame.readableTitle(readId) else "")
         putString("readBody", if (readId != 0) NativeGame.readableBody(readId) else "")

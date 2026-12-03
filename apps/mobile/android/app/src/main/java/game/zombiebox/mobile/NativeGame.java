@@ -13,6 +13,7 @@ final class NativeGame {
     static native int robotStatus(long handle);
     static native long environment(long handle);
     static native long siegeStatus(long handle);
+    static native boolean respondToFortDialogue(long handle, boolean accept);
     static native byte[] countySurvey(long seed);
     static native byte[] countySurveyPage(long seed, int originX, int originY, int width, int height);
 

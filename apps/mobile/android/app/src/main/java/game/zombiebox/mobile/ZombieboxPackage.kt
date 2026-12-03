@@ -103,6 +103,9 @@ internal class ZombieboxSurfaceManager : SimpleViewManager<ZombieboxSurfaceView>
 
     override fun requestInteract(view: ZombieboxSurfaceView) = view.requestInteract()
 
+    override fun respondToFortDialogue(view: ZombieboxSurfaceView, accept: Boolean) =
+        view.respondToFortDialogue(accept)
+
     override fun selectWeapon(view: ZombieboxSurfaceView, slot: Int) = view.selectWeapon(slot)
 
     override fun requestReload(view: ZombieboxSurfaceView) = view.requestReload()

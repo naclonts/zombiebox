@@ -25,6 +25,8 @@ const DEFAULT_MAX_HEALTH = 6;
 const DEFAULT_ZOMBIES_TOTAL = 12;
 const DEFAULT_SEED = '42';
 const MAX_U64 = BigInt('18446744073709551615');
+const FORT_OFFER = 1;
+const FORT_THANKS = 2;
 
 type Hud = Parameters<NonNullable<NativeProps['onHudChanged']>>[0]['nativeEvent'];
 type Menu = 'start' | 'paused' | 'won' | 'dead' | 'read';
@@ -94,6 +96,8 @@ function getInteractLabel(interactKind: number, floor: number): string | null {
       return 'START SPRINKLER';
     case 13:
       return 'STOP SPRINKLER';
+    case 14:
+      return 'TALK';
     default:
       return null;
   }
@@ -261,7 +265,10 @@ function Game() {
   const readOpen = !!readHud?.readOpen;
   const activeMenu: Menu | null =
     menu ?? (readOpen ? 'read' : hud?.won ? 'won' : hud?.dead ? 'dead' : null);
-  const simPaused = activeMenu !== null || settingsOpen;
+  const fortDialogue = activeMenu === null ? hud?.fortDialogue ?? 0 : 0;
+  const fortOffer = fortDialogue === FORT_OFFER;
+  const fortThanks = fortDialogue === FORT_THANKS;
+  const simPaused = activeMenu !== null || fortDialogue !== 0 || settingsOpen;
   const usableHeight = height - insets.top - insets.bottom;
   const usableWidth = width - insets.left - insets.right;
   const compact = usableHeight < 340;
@@ -279,6 +286,11 @@ function Game() {
     setMenu(null);
   };
 
+  const answerFortDialogue = (accept: boolean) => {
+    playClick();
+    if (surface.current) Commands.respondToFortDialogue(surface.current, accept);
+  };
+
   useEffect(() => {
     if (pendingAtlas.current && surface.current) {
       pendingAtlas.current = false;
@@ -291,6 +303,10 @@ function Game() {
       if (settingsOpen) {
         playClick();
         setSettingsOpen(false);
+        return true;
+      }
+      if (fortDialogue !== 0) {
+        answerFortDialogue(false);
         return true;
       }
       if (activeMenu === 'read') {
@@ -306,7 +322,7 @@ function Game() {
       return false;
     });
     return () => back.remove();
-  }, [activeMenu, settingsOpen]);
+  }, [activeMenu, fortDialogue, settingsOpen]);
 
   const applySeedInput = (): string => {
     const clean = sanitizeSeed(seedInput);
@@ -466,7 +482,7 @@ function Game() {
   const siegeFlags = hud?.siegeFlags ?? 0;
   const isSiege = scenarioKind === 'fort_defense' || (siegeFlags & 2) !== 0;
   const siegeActiveWave = (siegeFlags & 1) !== 0;
-  const robotDisabled = isSiege;
+  const robotDisabled = scenarioKind === 'fort_defense';
 
   const activeWeaponTitle =
     equippedWeapon >= 0 && equippedWeapon < WEAPON_SLOTS.length
@@ -503,7 +519,9 @@ function Game() {
           ? hud?.objectiveKind === 2
             ? `Fort held — all ${siegeTotalWaves} waves cleared`
             : hud?.objectiveKind === 8
-              ? `Breather — Wave ${siegeWave}/${siegeTotalWaves} in ${siegeBreatherSecs}s`
+              ? scenarioKind === 'county' && siegeWave === 1
+                ? `Scavengers are falling back · Wave 1/${siegeTotalWaves} in ${siegeBreatherSecs}s`
+                : `Breather — Wave ${siegeWave}/${siegeTotalWaves} in ${siegeBreatherSecs}s`
               : `Hold the fort — Wave ${siegeWave}/${siegeTotalWaves} (${zombies} left)`
           : scenarioKind === 'county'
             ? hud?.objectiveKind === 0
@@ -1069,7 +1087,7 @@ function Game() {
         </View>
       )}
 
-      {activeMenu === 'read' && !settingsOpen && (
+      {(activeMenu === 'read' || fortDialogue !== 0) && !settingsOpen && (
         <View
           accessibilityViewIsModal
           style={[
@@ -1082,21 +1100,47 @@ function Game() {
             },
           ]}>
           <View style={[styles.menu, {width: menuWidth}, compact && styles.menuCompact]}>
-            <Text style={styles.location}>READ</Text>
+            <Text style={styles.location}>
+              {fortOffer || fortThanks ? 'SCAVENGER' : fortDialogue ? 'FORT DEFENSE' : 'READ'}
+            </Text>
             <Text accessibilityRole="header" style={[styles.title, compact && styles.titleCompact]}>
-              {readHud?.readTitle || 'Unreadable note'}
+              {fortOffer
+                ? 'Will you help us?'
+                : fortThanks
+                  ? 'Fort Held'
+                  : fortDialogue
+                    ? 'Fort Overrun'
+                    : readHud?.readTitle || 'Unreadable note'}
             </Text>
             <ScrollView style={styles.readBody}>
-              <Text style={styles.description}>{readHud?.readBody || ''}</Text>
+              <Text style={styles.description}>
+                {fortOffer
+                  ? 'A horde of infected is headed this way. We could use your help holding the fort.'
+                  : fortThanks
+                    ? 'We held the fort. Thanks for fighting alongside us.'
+                    : fortDialogue
+                      ? 'The infected overran the fort. The compound is gone.'
+                      : readHud?.readBody || ''}
+              </Text>
             </ScrollView>
             <View style={styles.menuActions}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Dismiss reading"
-                onPress={dismissRead}
+                accessibilityLabel={fortDialogue ? undefined : 'Dismiss reading'}
+                onPress={fortDialogue ? () => answerFortDialogue(true) : dismissRead}
                 style={({pressed}) => [styles.primary, pressed && styles.controlPressed]}>
-                <Text style={styles.primaryText}>CLOSE</Text>
+                <Text style={styles.primaryText}>
+                  {fortOffer ? 'HELP DEFEND' : fortDialogue ? 'CONTINUE' : 'CLOSE'}
+                </Text>
               </Pressable>
+              {fortOffer && (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => answerFortDialogue(false)}
+                  style={({pressed}) => [styles.secondary, pressed && styles.controlPressed]}>
+                  <Text style={styles.secondaryText}>DECLINE</Text>
+                </Pressable>
+              )}
             </View>
           </View>
         </View>

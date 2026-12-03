@@ -10,6 +10,7 @@ use crate::{CHUNK_SIZE, Feature, Ground, Position, WORLD_SIZE, World};
 
 use super::PropId;
 use super::county::CountyStage;
+use super::groups::{REGION_SIDE_CHUNKS, RegionKey};
 use super::props::{PropAnchor, PropFacing};
 use super::types::{
     BuildingId, BuildingInfo, BuildingStyle, BuildingUid, CacheId, CacheKind, CacheLoot,
@@ -144,6 +145,37 @@ impl FortBlueprint {
         foundation_z: f32,
         viewer_pos: Vec2,
         viewer_floor: Floor,
+    ) -> FortLayout {
+        self.stamp_with_cache_base(stage, world, origin, foundation_z, viewer_pos, viewer_floor, FORT_CACHE_ID_BASE)
+    }
+
+    pub(super) fn stamp_county(
+        &self,
+        stage: &mut CountyStage,
+        world: &World,
+        site: CountyFortSite,
+        viewer: super::Pose,
+    ) -> FortLayout {
+        // The low five bits hold the local cache slot. Separate this domain
+        // from preset caches, combat drops, and the generated chunk cache IDs.
+        let base = (1 << 63) | super::pack_chunk_slot_id(
+            site.origin.x.div_euclid(CHUNK_SIZE),
+            site.origin.y.div_euclid(CHUNK_SIZE),
+            0x7fe0,
+        );
+        self.stamp_with_cache_base(stage, world, site.origin, site.foundation_z, viewer.position, viewer.floor, base)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_with_cache_base(
+        &self,
+        stage: &mut CountyStage,
+        world: &World,
+        origin: Position,
+        foundation_z: f32,
+        viewer_pos: Vec2,
+        viewer_floor: Floor,
+        cache_base: u64,
     ) -> FortLayout {
         debug_assert_eq!(self.size, FORT_SIZE);
         debug_assert_eq!(self.keep_offset, KEEP_OFFSET);
@@ -477,7 +509,7 @@ impl FortBlueprint {
         let mut caches = vec![
             // 4 protected player specialty weapon caches
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 1,
+                id: cache_base | 1,
                 tile: Tile3D::new(ox + 10, oy + 10, 0),
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
@@ -489,7 +521,7 @@ impl FortBlueprint {
                 protected: true,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 2,
+                id: cache_base | 2,
                 tile: Tile3D::new(ox + 10, oy + 8, 0),
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
@@ -500,7 +532,7 @@ impl FortBlueprint {
                 protected: true,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 3,
+                id: cache_base | 3,
                 tile: Tile3D::new(ox + 11, oy + 7, 1),
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
@@ -512,7 +544,7 @@ impl FortBlueprint {
                 protected: true,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 4,
+                id: cache_base | 4,
                 tile: Tile3D::new(ox + 7, oy + 11, 1),
                 kind: CacheKind::Weapon,
                 loot: CacheLoot {
@@ -524,7 +556,7 @@ impl FortBlueprint {
             },
             // 4 unprotected shared fort resupply caches (claimable by player and allied scavengers)
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 5,
+                id: cache_base | 5,
                 tile: Tile3D::new(ox + 7, oy + 11, 0),
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -537,7 +569,7 @@ impl FortBlueprint {
                 protected: false,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 6,
+                id: cache_base | 6,
                 tile: Tile3D::new(ox + 9, oy + 3, 0),
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -550,7 +582,7 @@ impl FortBlueprint {
                 protected: false,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 7,
+                id: cache_base | 7,
                 tile: Tile3D::new(ox + 9, oy + 15, 0),
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -563,7 +595,7 @@ impl FortBlueprint {
                 protected: false,
             },
             FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | 8,
+                id: cache_base | 8,
                 tile: Tile3D::new(ox + 11, oy + 11, 1),
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -583,7 +615,7 @@ impl FortBlueprint {
             .enumerate()
         {
             caches.push(FortCacheSpec {
-                id: FORT_CACHE_ID_BASE | (9 + index as u64),
+                id: cache_base | (9 + index as u64),
                 tile: Tile3D::new(ox + x, oy + y, 0),
                 kind: CacheKind::Mixed,
                 loot: CacheLoot {
@@ -657,6 +689,12 @@ impl FortLayout {
             && pos.y <= self.bounds.1.y
     }
 
+    pub(super) fn near(&self, pos: Position) -> bool {
+        let (min, max) = self.bounds;
+        let nearest = Position::new(pos.x.clamp(min.x, max.x), pos.y.clamp(min.y, max.y));
+        pos.distance(nearest) <= 8
+    }
+
     #[inline]
     pub fn gate(&self, side: CardinalSide) -> &FortGate {
         &self.gates[side.index()]
@@ -712,6 +750,73 @@ pub fn stamp_fort(
     FortBlueprint::standard().stamp(stage, world, origin, foundation_z, viewer_pos, viewer_floor)
 }
 
+/// Generation-only site coordinates, calculated with the resident population.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CountyFortSite {
+    pub origin: Position,
+    pub foundation_z: f32,
+}
+
+impl CountyFortSite {
+    pub fn center(self) -> Position {
+        Position::new(self.origin.x + FORT_SIZE / 2, self.origin.y + FORT_SIZE / 2)
+    }
+
+    pub fn resident_tile(self, ordinal: usize) -> Tile3D {
+        let half = FORT_SIZE / 2;
+        let (dx, dy) = [
+            (half - 2, -2),
+            (FORT_SIZE + 1, half - 2),
+            (half + 2, FORT_SIZE + 1),
+            (-2, half + 2),
+        ][ordinal % 4];
+        Tile3D::new(self.origin.x + dx, self.origin.y + dy, 0)
+    }
+}
+
+/// Select one compound near a scavenger home in a subset of county regions.
+pub(super) fn plan_county_fort(
+    world: &World,
+    region: RegionKey,
+    home: Tile3D,
+    region_seed: u64,
+) -> Option<CountyFortSite> {
+    let wake = world.wake_position();
+    let starter = RegionKey::from_chunk(wake.x.div_euclid(CHUNK_SIZE), wake.y.div_euclid(CHUNK_SIZE));
+    if region != starter && !super::mix64(region_seed ^ 0x666f_7274_7369_7465).is_multiple_of(3) {
+        return None;
+    }
+    let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
+    let region_x = region.x * side;
+    let region_y = region.y * side;
+    let half = FORT_SIZE / 2;
+    let padding = half + 3;
+    let mut candidates = Vec::new();
+    for y in (region_y + padding..region_y + side - padding).step_by(3) {
+        for x in (region_x + padding..region_x + side - padding).step_by(3) {
+            let d = (x - home.x).abs() + (y - home.y).abs();
+            if (24..=76).contains(&d) && Position::new(x, y).distance(wake) > 30 {
+                candidates.push((d, y, x));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, y, x) in candidates {
+        let origin = Position::new(x - half, y - half);
+        let Some((foundation_z, _, _)) =
+            evaluate_fort_site(world, None, origin, FALLBACK_SITE_SLOPE_SPAN)
+        else {
+            continue;
+        };
+        let site = CountyFortSite { origin, foundation_z };
+        let apron = Tile3D::new(x, origin.y - 3, 0);
+        if crate::world::scavengers::search_route(world, region, home, apron).is_some() {
+            return Some(site);
+        }
+    }
+    None
+}
+
 /// Find a flat, dry, building-free 19×19 fort site (with 2-tile outer apron clearance and
 /// walkable approach bands on all four cardinal sides) near `near_spawn`, falling back to a
 /// deterministic county-wide scan for unusually hilly seeds.
@@ -729,7 +834,7 @@ pub fn find_fort_site(
         if r == 0 {
             let origin = Position::new(base_ox, base_oy);
             if let Some((foundation_z, _span, min_spawns)) =
-                evaluate_fort_site(world, stage, origin, MAX_SITE_SLOPE_SPAN)
+                evaluate_fort_site(world, Some(stage), origin, MAX_SITE_SLOPE_SPAN)
                 && min_spawns >= 6
             {
                 return Ok((origin, foundation_z));
@@ -741,7 +846,7 @@ pub fn find_fort_site(
             for dy in [-r, r] {
                 let origin = Position::new(base_ox + dx, base_oy + dy);
                 if let Some((foundation_z, _span, min_spawns)) =
-                    evaluate_fort_site(world, stage, origin, MAX_SITE_SLOPE_SPAN)
+                    evaluate_fort_site(world, Some(stage), origin, MAX_SITE_SLOPE_SPAN)
                     && min_spawns >= 6
                 {
                     return Ok((origin, foundation_z));
@@ -753,7 +858,7 @@ pub fn find_fort_site(
             for dx in [-r, r] {
                 let origin = Position::new(base_ox + dx, base_oy + dy);
                 if let Some((foundation_z, _span, min_spawns)) =
-                    evaluate_fort_site(world, stage, origin, MAX_SITE_SLOPE_SPAN)
+                    evaluate_fort_site(world, Some(stage), origin, MAX_SITE_SLOPE_SPAN)
                     && min_spawns >= 6
                 {
                     return Ok((origin, foundation_z));
@@ -771,7 +876,7 @@ pub fn find_fort_site(
         for ox in (scan_min..=scan_max).step_by(6) {
             let origin = Position::new(ox, oy);
             let Some((foundation_z, span, min_spawns)) =
-                evaluate_fort_site(world, stage, origin, f32::INFINITY)
+                evaluate_fort_site(world, Some(stage), origin, f32::INFINITY)
             else {
                 continue;
             };
@@ -797,7 +902,7 @@ pub fn find_fort_site(
 /// Validate a candidate fort origin and return `(foundation_z, elevation_span, min_cardinal_spawns)`.
 fn evaluate_fort_site(
     world: &World,
-    stage: &CountyStage,
+    preset: Option<&CountyStage>,
     origin: Position,
     max_span: f32,
 ) -> Option<(f32, f32, usize)> {
@@ -809,10 +914,8 @@ fn evaluate_fort_site(
     let pad_max_y = oy + FORT_SIZE + 1;
 
     // 1. Keep footprint + 2-tile outer apron well inside the 512×512 starter valley.
-    if pad_min_x < 32
-        || pad_min_y < 32
-        || pad_max_x >= WORLD_SIZE - 32
-        || pad_max_y >= WORLD_SIZE - 32
+    if preset.is_some()
+        && (pad_min_x < 32 || pad_min_y < 32 || pad_max_x >= WORLD_SIZE - 32 || pad_max_y >= WORLD_SIZE - 32)
     {
         return None;
     }
@@ -821,7 +924,9 @@ fn evaluate_fort_site(
     for wy in pad_min_y..=pad_max_y {
         for wx in pad_min_x..=pad_max_x {
             let tile = world.tile_at(Position::new(wx, wy))?;
-            if !is_dry_buildable_ground(tile.ground, tile.water) {
+            if !is_dry_buildable_ground(tile.ground, tile.water)
+                || preset.is_none() && (tile.ground.is_road() || tile.cache || tile.feature == Feature::Path)
+            {
                 return None;
             }
             if is_building_feature(tile.feature) {
@@ -866,21 +971,21 @@ fn evaluate_fort_site(
     }
 
     // 4. Reject if any existing building, blueprint structure, or cache overlaps the site.
-    if rect_has_building(world, stage, pad_min_x, pad_min_y, pad_max_x, pad_max_y) {
+    if rect_has_placed_site(world, preset, pad_min_x, pad_min_y, pad_max_x, pad_max_y) {
         return None;
     }
-    if stage.caches().iter().any(|c| {
+    if preset.is_some_and(|stage| stage.caches().iter().any(|c| {
         c.pos.x >= ox - 1
             && c.pos.x <= ox + FORT_SIZE
             && c.pos.y >= oy - 1
             && c.pos.y <= oy + FORT_SIZE
-    }) {
+    })) {
         return None;
     }
 
     // 5. Verify walkable outdoor spawn tiles exist in all 4 cardinal approach bands.
-    let min_spawns = count_min_cardinal_spawns(world, stage, origin);
-    if min_spawns == 0 {
+    let min_spawns = count_min_cardinal_spawns(world, preset, origin);
+    if min_spawns < if preset.is_some() { 1 } else { 6 } {
         return None;
     }
 
@@ -910,19 +1015,19 @@ fn is_building_feature(feature: Feature) -> bool {
     )
 }
 
-fn rect_has_building(
+fn rect_has_placed_site(
     world: &World,
-    stage: &CountyStage,
+    stage: Option<&CountyStage>,
     min_x: i32,
     min_y: i32,
     max_x: i32,
     max_y: i32,
 ) -> bool {
-    if stage.all_buildings().iter().any(|b| {
+    if stage.is_some_and(|stage| stage.all_buildings().iter().any(|b| {
         let bx1 = b.x + b.width - 1;
         let by1 = b.y + b.height - 1;
         b.x <= max_x && bx1 >= min_x && b.y <= max_y && by1 >= min_y
-    }) {
+    })) {
         return true;
     }
     let min_cx = min_x.div_euclid(CHUNK_SIZE);
@@ -934,7 +1039,20 @@ fn rect_has_building(
             let Some(sites) = world.chunk_sites(cx, cy) else {
                 continue;
             };
-            if sites.buildings.iter().any(|b| {
+            let expansion = world.expansion_sites(cx, cy);
+            if stage.is_none() {
+                let in_rect = |pos: Position| {
+                    (min_x..=max_x).contains(&pos.x) && (min_y..=max_y).contains(&pos.y)
+                };
+                if sites.loot.iter().copied().chain(expansion.loot.iter())
+                    .any(|loot| in_rect(loot.position))
+                    || world.road_layout().and_then(|roads| roads.chunk(cx, cy))
+                        .is_some_and(|roads| roads.signs.iter().any(|sign| in_rect(sign.tile)))
+                {
+                    return true;
+                }
+            }
+            if sites.buildings.iter().copied().chain(expansion.buildings.iter()).any(|b| {
                 b.min.x <= max_x && b.max.x >= min_x && b.min.y <= max_y && b.max.y >= min_y
             }) {
                 return true;
@@ -981,7 +1099,7 @@ fn outdoor_support_sample(world: &World, center: Vec2, is_bridge: bool) -> Optio
     Some((sample.z, grade))
 }
 
-fn count_min_cardinal_spawns(world: &World, stage: &CountyStage, origin: Position) -> usize {
+fn count_min_cardinal_spawns(world: &World, stage: Option<&CountyStage>, origin: Position) -> usize {
     const BFS_PAD: i32 = 24;
     const MAX_WALKABLE_SLOPE: f32 = 0.80;
     const MAX_APPROACH_STEP_DZ: f32 = 0.65;
@@ -1023,8 +1141,10 @@ fn count_min_cardinal_spawns(world: &World, stage: &CountyStage, origin: Positio
             }
         }
     };
-    for b in stage.all_buildings() {
-        mark_rect(b.x, b.y, b.x + b.width - 1, b.y + b.height - 1);
+    if let Some(stage) = stage {
+        for b in stage.all_buildings() {
+            mark_rect(b.x, b.y, b.x + b.width - 1, b.y + b.height - 1);
+        }
     }
     let min_cx = min_x.div_euclid(CHUNK_SIZE);
     let max_cx = max_x.div_euclid(CHUNK_SIZE);
@@ -1035,7 +1155,8 @@ fn count_min_cardinal_spawns(world: &World, stage: &CountyStage, origin: Positio
             let Some(sites) = world.chunk_sites(cx, cy) else {
                 continue;
             };
-            for b in sites.buildings {
+            let expansion = world.expansion_sites(cx, cy);
+            for b in sites.buildings.iter().copied().chain(expansion.buildings.iter()) {
                 mark_rect(b.min.x, b.min.y, b.max.x, b.max.y);
             }
             for s in sites.structures {

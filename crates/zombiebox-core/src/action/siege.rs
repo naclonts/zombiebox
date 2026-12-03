@@ -227,6 +227,16 @@ impl SiegeController {
         )
     }
 
+    pub(super) fn contains_member(&self, id: MonsterId) -> bool {
+        self.wave_members.contains_key(&id)
+    }
+
+    pub(super) fn live_members(&self, monsters: &[Monster]) -> usize {
+        monsters.iter().filter(|monster| {
+            (monster.is_alive() || monster.is_swelling()) && self.contains_member(monster.id)
+        }).count()
+    }
+
     #[inline]
     pub fn phase(&self) -> &SiegePhase {
         &self.phase
@@ -367,7 +377,11 @@ impl SiegeController {
         });
 
         // 2. Gather living defender positions for spawn separation and interior rally targeting.
-        let defender_poses = county.local_scavenger_poses();
+        let defender_poses = if let Some(region) = county.active_county_defense_region() {
+            county.county_defender_poses(region).collect()
+        } else {
+            county.local_scavenger_poses()
+        };
         let mut defender_f0_positions = Vec::with_capacity(defender_poses.len());
         let mut rally_targets = Vec::with_capacity(defender_poses.len() + 1);
         rally_targets.push(Tile3D::from_vec2(player.position, player.floor));
@@ -437,7 +451,7 @@ impl SiegeController {
             } else if !pending.is_empty() {
                 if *spawn_cooldown > 0 {
                     *spawn_cooldown -= 1;
-                } else if monsters.len() < self.max_concurrent {
+                } else if self.wave_members.len() < self.max_concurrent {
                     let (kind, side) = *pending.front().expect("checked non-empty");
                     let chosen = pick_spawn_tile(
                         &mut self.rng,

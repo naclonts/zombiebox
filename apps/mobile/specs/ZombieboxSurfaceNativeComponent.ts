@@ -39,6 +39,7 @@ type Hud = Readonly<{
   cachesTotal: CodegenTypes.Int32;
   interactKind: CodegenTypes.Int32;
   objectiveKind: CodegenTypes.Int32;
+  fortDialogue: CodegenTypes.Int32;
   won: boolean;
   dead: boolean;
   reloading: boolean;
@@ -96,6 +97,10 @@ interface NativeCommands {
   requestInteract: (
     viewRef: React.ComponentRef<HostComponent<NativeProps>>,
   ) => void;
+  respondToFortDialogue: (
+    viewRef: React.ComponentRef<HostComponent<NativeProps>>,
+    accept: boolean,
+  ) => void;
   selectWeapon: (
     viewRef: React.ComponentRef<HostComponent<NativeProps>>,
     slot: CodegenTypes.Int32,
@@ -116,6 +121,7 @@ export const Commands: NativeCommands = codegenNativeCommands<NativeCommands>({
     'robotCommand',
     'openCounty',
     'requestInteract',
+    'respondToFortDialogue',
     'selectWeapon',
     'requestReload',
     'requestHeal',

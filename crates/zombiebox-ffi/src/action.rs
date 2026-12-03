@@ -4,8 +4,9 @@ use std::mem;
 use zombiebox_core::{ActionEvent, FloorTransition, Material, ProjectileKind};
 
 use zombiebox_core::{
-    ACTION_TICKS_PER_SECOND, ActionGame, ActionInput, ActionOutcome, ControlMode, FrameAudio,
-    InteractPrompt, LookInput, MotorcycleInput, RideInput, RobotCommand, Tile3D, Vec2, Weapon,
+    ACTION_TICKS_PER_SECOND, ActionGame, ActionInput, ActionOutcome, ControlMode, FortDialogue,
+    FrameAudio, InteractPrompt, LookInput, MotorcycleInput, RideInput, RobotCommand, Tile3D, Vec2,
+    Weapon,
 };
 
 const TICK_UNIT: u64 = 1_000_000_000;
@@ -32,6 +33,7 @@ const ZB_V2_LOW_AMMO: u16 = 1 << 5;
 const ZB_V2_INDOORS: u16 = 1 << 6;
 const ZB_V2_DANGER_CLOSE: u16 = 1 << 7;
 const ZB_V2_READ_OPEN: u16 = 1 << 8;
+const ZB_V3_FORT_DIALOGUE_SHIFT: u32 = 9;
 
 #[cfg(test)]
 const ZB_SFX_AXE_SWING: u64 = 1 << 0;
@@ -257,6 +259,10 @@ impl ZbAction {
         ride: Option<RideInput>,
         vehicles_enabled: bool,
     ) -> u64 {
+        if vehicles_enabled && self.game.fort_dialogue() != FortDialogue::None {
+            self.reset_clock_and_latches();
+            return 0;
+        }
         self.advance_clock(frame_time_ns);
 
         let source_mode = if ride.is_some() {
@@ -330,6 +336,9 @@ impl ZbAction {
             #[cfg(target_os = "android")]
             if let Some(gpu) = &mut self.gpu {
                 gpu.presentation.observe_tick(&self.game);
+            }
+            if vehicles_enabled && self.game.fort_dialogue() != FortDialogue::None {
+                break;
             }
         }
         self.audio.legacy_mask()
@@ -428,8 +437,11 @@ impl ZbAction {
 
     fn output_v3(&self, audio_events: u64) -> ZbActionFrameOutputV3 {
         let mounted = self.game.hud().mounted;
+        let mut base = self.output_base(audio_events);
+        base.status_flags |=
+            u16::from(self.game.fort_dialogue() as u8) << ZB_V3_FORT_DIALOGUE_SHIFT;
         ZbActionFrameOutputV3 {
-            base: self.output_base(audio_events),
+            base,
             control_kind: mounted.map_or(ZB_CONTROL_ON_FOOT, |_| ZB_CONTROL_MOTORCYCLE),
             grip_use: mounted.map_or(0, |hud| hud.grip_use),
             speed_mph_x10: mounted.map_or(0, |hud| hud.speed_mph_x10),
@@ -641,6 +653,25 @@ pub unsafe extern "C" fn zb_action_siege_status(run: *const ZbAction, out: *mut 
     unsafe {
         std::ptr::copy_nonoverlapping(status.as_ptr(), out, 6);
     }
+    true
+}
+
+/// Accept or decline the active fort offer, or dismiss a fort result.
+///
+/// # Safety
+/// A non-null run must be live and exclusively accessible for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zb_action_respond_to_fort_dialogue(
+    run: *mut ZbAction,
+    accept: bool,
+) -> bool {
+    let Some(run) = (unsafe { run.as_mut() }) else {
+        return false;
+    };
+    if !run.game.respond_to_fort_dialogue(accept) {
+        return false;
+    }
+    run.reset_clock_and_latches();
     true
 }
 
@@ -958,6 +989,54 @@ mod tests {
         assert!(unsafe { zb_action_siege_status(birch, status.as_mut_ptr()) });
         assert_eq!(status, [0; 6]);
         unsafe { zb_action_v2_destroy(birch) };
+    }
+
+    #[test]
+    fn fort_dialogue_pauses_v3_and_can_be_declined_and_accepted() {
+        let mut run = ZbAction::new_county(42);
+        // A dry tile next to the scavenger outside the signed-region fort.
+        assert!(run.game.deploy(Tile3D::new(-19, -83, 0)).is_some());
+        run.game.step(ActionInput::default());
+
+        run.last_frame = Some(0);
+        let tick = run.game.hud().tick;
+        let audio = run.advance(
+            MAX_FRAME_NS,
+            Vec2::new(1.0, 0.0),
+            None,
+            None,
+            ZB_INPUT_FIRE_PULSE | ZB_INPUT_INTERACT,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(audio, 0);
+        assert_eq!(run.game.hud().tick, tick);
+        assert_eq!(
+            run.output_v3(audio).base.status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
+            1
+        );
+        assert_eq!(
+            run.output_v2(audio).status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
+            0
+        );
+
+        assert!(unsafe { zb_action_respond_to_fort_dialogue(&mut run, false) });
+        assert_eq!(
+            run.output_v3(0).base.interact_kind,
+            InteractPrompt::Talk as u8
+        );
+        assert_eq!(run.game.siege_status(), [0; 6]);
+        run.game.step(ActionInput {
+            interact: true,
+            ..Default::default()
+        });
+        assert!(unsafe { zb_action_respond_to_fort_dialogue(&mut run, true) });
+        assert_eq!(
+            run.output_v3(0).base.status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
+            0
+        );
+        assert_eq!(&run.game.siege_status()[0..3], &[1, 3, 8]);
     }
 }
 

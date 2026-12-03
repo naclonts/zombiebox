@@ -19,7 +19,7 @@ pub use action::{
     CountyDate, CustomCellSpec, DT, DamageKind, DoorAxis, DynamicFlashView,
     ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, EnvironmentLighting,
     EnvironmentView, FLAME_HEAT_PULSE, FORT_CACHE_ID_BASE, FORT_DEFENSE_WAVES, FORT_SIZE, Floor,
-    FloorTransition, FortBlueprint, FortCacheSpec, FortGate, FortLayout, FortPostRole,
+    FloorTransition, FortBlueprint, FortCacheSpec, FortDialogue, FortGate, FortLayout, FortPostRole,
     FortPostSpec, InteractPrompt, Inventory, KEEP_OFFSET, KEEP_SIZE, LightKind, LightSourceView,
     LookInput, MAX_BUILDING_WINGS, MAX_CONCURRENT_SIEGE_MONSTERS, MAX_COUNTY_FLOORS, Material,
     MaterialCategory, MonsterId, MonsterKind, MonsterSpec, MonsterView, MotorcycleCrashKind,
