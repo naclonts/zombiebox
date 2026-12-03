@@ -80,10 +80,6 @@ function getInteractLabel(interactKind: number, floor: number): string | null {
       return 'CLIMB';
     case 5:
       return `DROP ${Math.max(1, floor)}F`;
-    case 6:
-      return `STAIRS ${floor + 2}F`;
-    case 7:
-      return `STAIRS ${Math.max(1, floor)}F`;
     case 8:
       return 'MOUNT';
     case 9:
@@ -1028,7 +1024,7 @@ function Game() {
                   {activeSchemeInfo.hint}
                 </Text>
                 <Text style={styles.instructionText}>
-                  Tap prompts to search caches, open doors, vault windows, or use stairs.
+                  Tap prompts to search caches, open doors, or vault windows.
                 </Text>
               </View>
             )}

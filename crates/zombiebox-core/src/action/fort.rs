@@ -14,7 +14,8 @@ use super::groups::{REGION_SIDE_CHUNKS, RegionKey};
 use super::props::{PropAnchor, PropFacing};
 use super::types::{
     BuildingId, BuildingInfo, BuildingStyle, BuildingUid, CacheId, CacheKind, CacheLoot,
-    CustomCellSpec, DoorAxis, Floor, Material, Surface, Tile3D, TileKind, Vec3, Weapon,
+    CustomCellSpec, DoorAxis, Floor, Material, StairSegment, Surface, Tile3D, TileKind, Vec3,
+    Weapon,
 };
 
 /// Outer footprint width/height of the standard fortified compound (19×19 tiles).
@@ -278,6 +279,7 @@ impl FortBlueprint {
                     load_bearing,
                     door_axis,
                     stair_dir: (0, 0),
+                    stair_segment: StairSegment::Single,
                 });
             }
         }
@@ -313,7 +315,7 @@ impl FortBlueprint {
             for dx in keep_min..=keep_max {
                 let on_keep_perim =
                     dx == keep_min || dx == keep_max || dy == keep_min || dy == keep_max;
-                let (kind, material, load_bearing, door_axis, stair_dir) = if on_keep_perim {
+                let (kind, material, load_bearing, door_axis, stair_dir, stair_segment) = if on_keep_perim {
                     match (dx, dy) {
                         (9, 6) | (9, 12) => (
                             TileKind::Door {
@@ -324,6 +326,7 @@ impl FortBlueprint {
                             false,
                             Some(DoorAxis::AlongX),
                             (0, 0),
+                            StairSegment::Single,
                         ),
                         (6, 9) | (12, 9) => (
                             TileKind::Door {
@@ -334,6 +337,7 @@ impl FortBlueprint {
                             false,
                             Some(DoorAxis::AlongY),
                             (0, 0),
+                            StairSegment::Single,
                         ),
                         _ => (
                             TileKind::ExteriorWall,
@@ -341,13 +345,38 @@ impl FortBlueprint {
                             true,
                             None,
                             (0, 0),
+                            StairSegment::Single,
                         ),
                     }
                 } else if dx == 8 && dy == 8 {
-                    // Bottom approach from West (7, 8, 0); climbs East to (9, 8, 1)
-                    (TileKind::StairsUp, Material::None, false, None, (-1, 0))
+                    // 2-tile ~41° straight flight: Lower at (8, 8) entered from West (7, 8, 0)
+                    (
+                        TileKind::StairsUp,
+                        Material::None,
+                        false,
+                        None,
+                        (-1, 0),
+                        StairSegment::Lower,
+                    )
+                } else if dx == 9 && dy == 8 {
+                    // Upper at (9, 8) climbing East to (10, 8, 1)
+                    (
+                        TileKind::StairsUp,
+                        Material::None,
+                        false,
+                        None,
+                        (1, 0),
+                        StairSegment::Upper,
+                    )
                 } else {
-                    (TileKind::Empty, Material::None, false, None, (0, 0))
+                    (
+                        TileKind::Empty,
+                        Material::None,
+                        false,
+                        None,
+                        (0, 0),
+                        StairSegment::Single,
+                    )
                 };
                 keep_cells.push(CustomCellSpec {
                     pos: Position::new(ox + dx, oy + dy),
@@ -359,6 +388,7 @@ impl FortBlueprint {
                     load_bearing,
                     door_axis,
                     stair_dir,
+                    stair_segment,
                 });
             }
         }
@@ -367,7 +397,7 @@ impl FortBlueprint {
             for dx in keep_min..=keep_max {
                 let on_keep_perim =
                     dx == keep_min || dx == keep_max || dy == keep_min || dy == keep_max;
-                let (kind, material, stair_dir) = if on_keep_perim {
+                let (kind, material, stair_dir, stair_segment) = if on_keep_perim {
                     let is_embrasure = matches!(
                         (dx, dy),
                         (7, 6)
@@ -384,15 +414,27 @@ impl FortBlueprint {
                             | (12, 11)
                     );
                     if is_embrasure {
-                        (TileKind::BrokenWindow, Material::BrickMasonry, (0, 0))
+                        (
+                            TileKind::BrokenWindow,
+                            Material::BrickMasonry,
+                            (0, 0),
+                            StairSegment::Single,
+                        )
                     } else {
-                        (TileKind::ExteriorWall, Material::BrickMasonry, (0, 0))
+                        (
+                            TileKind::ExteriorWall,
+                            Material::BrickMasonry,
+                            (0, 0),
+                            StairSegment::Single,
+                        )
                     }
                 } else if dx == 8 && dy == 8 {
-                    // Top landing East at (9, 8, 1)
-                    (TileKind::StairsDown, Material::None, (1, 0))
+                    (TileKind::StairsDown, Material::None, (-1, 0), StairSegment::Lower)
+                } else if dx == 9 && dy == 8 {
+                    // Top landing East at (10, 8, 1)
+                    (TileKind::StairsDown, Material::None, (1, 0), StairSegment::Upper)
                 } else {
-                    (TileKind::Empty, Material::None, (0, 0))
+                    (TileKind::Empty, Material::None, (0, 0), StairSegment::Single)
                 };
                 keep_cells.push(CustomCellSpec {
                     pos: Position::new(ox + dx, oy + dy),
@@ -404,6 +446,7 @@ impl FortBlueprint {
                     load_bearing: false,
                     door_axis: None,
                     stair_dir,
+                    stair_segment,
                 });
             }
         }
@@ -468,7 +511,7 @@ impl FortBlueprint {
         ];
 
         let stairs_bottom = Tile3D::new(ox + 8, oy + 8, 0);
-        let stairs_top = Tile3D::new(ox + 8, oy + 8, 1);
+        let stairs_top = Tile3D::new(ox + 9, oy + 8, 1);
         let player_spawn = Tile3D::new(ox + 9, oy + 10, 0);
 
         let defender_posts = vec![
@@ -1397,7 +1440,7 @@ mod tests {
                 TileKind::StairsDown
             );
             let bottom_approach = Tile3D::new(ox + 7, oy + 8, 0);
-            let top_landing = Tile3D::new(ox + 9, oy + 8, 1);
+            let top_landing = Tile3D::new(ox + 10, oy + 8, 1);
             assert_eq!(
                 game.spatial_cell(bottom_approach).unwrap().kind,
                 TileKind::Empty

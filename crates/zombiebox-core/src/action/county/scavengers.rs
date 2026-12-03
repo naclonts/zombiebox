@@ -1246,7 +1246,7 @@ impl Population {
                 human.retry_at = tick + 30;
             }
             if let Some(next) = human.route.first().copied() {
-                if at.manhattan_2d(next) > 1 {
+                if next.floor == human.pose.floor && at.manhattan_2d(next) > 1 {
                     human.route.clear();
                     human.retry_at = tick;
                     continue;
@@ -2137,7 +2137,7 @@ fn step_defend_group(
         }
 
         if let Some(next) = human.route.first().copied() {
-            if at.manhattan_2d(next) > 1 {
+            if next.floor == human.pose.floor && at.manhattan_2d(next) > 1 {
                 human.route.clear();
                 human.retry_at = tick;
                 return true;

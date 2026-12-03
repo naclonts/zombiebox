@@ -6,9 +6,10 @@ use crate::materials::MaterialRegistry;
 use crate::scene::{ChunkSnapshot, FloorCellSnapshot};
 use glam::Vec3;
 use zombiebox_core::{
-    CHUNK_SIZE, DOOR_OPENING_HEIGHT, FLOOR_H, Position, SLAB_THICKNESS, StairGeometry, Surface,
-    Tile3D, TileKind, WALL_HALF_THICKNESS, WALL_HEIGHT, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT,
-    WallOrientation,
+    CHUNK_SIZE, DOOR_OPENING_HEIGHT, FLOOR_H, Position, SLAB_THICKNESS, StairCellInfo,
+    StairGeometry, StairSegment, StairWallBox, Surface, Tile3D, TileKind, WALL_HALF_THICKNESS,
+    WALL_HEIGHT, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, WallOrientation, resolve_stair_geometry_with,
+    should_trim_stair_slab, stair_enclosure_boxes, stairwell_railing_boxes,
 };
 
 fn cell(s: &ChunkSnapshot, p: Position, f: u8) -> Option<&FloorCellSnapshot> {
@@ -87,32 +88,33 @@ fn wall_box(
         m.with_tag(GeometryTag::WallUpper),
     );
 }
-fn stair_dirs(
+fn cell_info(c: &FloorCellSnapshot) -> StairCellInfo {
+    StairCellInfo {
+        building_id: c.building_id,
+        surface: c.surface,
+        kind: c.kind,
+        stair_dir: c.stair_dir,
+        stair_segment: c.stair_segment,
+    }
+}
+
+fn build_stair_geom(
     s: &ChunkSnapshot,
     p: Position,
     f: u8,
+    z: f32,
     c: &FloorCellSnapshot,
-) -> ((i8, i8), (i8, i8)) {
-    let low = if c.stair_dir == (0, 0) {
-        (-1, 0)
-    } else {
-        c.stair_dir
-    };
-    let opp = (-low.0, -low.1);
-    let a = (low.1, -low.0);
-    let b = (-low.1, low.0);
-    let (first, second) = if b.1 < a.1 { (b, a) } else { (a, b) };
-    let open = |d: (i8, i8)| {
-        cell(s, Position::new(p.x + d.0 as i32, p.y + d.1 as i32), f + 1).is_some_and(|v| {
-            v.building_id == c.building_id && v.surface != Surface::Air && !barrier(v.kind)
-        })
-    };
-    (
-        low,
-        [opp, first, second]
-            .into_iter()
-            .find(|&d| open(d))
-            .unwrap_or(opp),
+) -> StairGeometry {
+    let tile = Tile3D::from_pos(p, f);
+    let above = cell(s, p, f + 1).map(cell_info);
+    resolve_stair_geometry_with(
+        tile,
+        z,
+        cell_info(c),
+        above,
+        None,
+        |dx, dy| cell(s, Position::new(p.x + dx as i32, p.y + dy as i32), f + 1).map(cell_info),
+        |dx, dy| cell(s, Position::new(p.x + dx as i32, p.y + dy as i32), f).map(cell_info),
     )
 }
 
@@ -152,13 +154,21 @@ fn emit_stairs(
     color: [f32; 4],
     meta: VertexMeta,
 ) {
-    const STEPS: usize = 8;
-    let step = FLOOR_H / STEPS as f32;
     let x0 = g.tile.x as f32 - 0.5;
     let y0 = g.tile.y as f32 - 0.5;
+    let meta = meta.with_tag(GeometryTag::Stair);
+    if g.is_landing() {
+        let z_top = z + 0.5 * FLOOR_H;
+        box3(out, x0, x0 + 1.0, y0, y0 + 1.0, z, z_top, color, meta);
+        return;
+    }
+
+    let (frac_start, frac_end) = g.segment.elevation_span();
+    let steps: usize = if g.segment == StairSegment::Single { 8 } else { 6 };
+    let step = ((frac_end - frac_start) * FLOOR_H / steps as f32).max(1e-4);
+    let z_base = z + frac_start * FLOOR_H;
     let divisions = if g.is_straight() { 1 } else { 2 };
     let size = 1.0 / divisions as f32;
-    let meta = meta.with_tag(GeometryTag::Stair);
     for iy in 0..divisions {
         for ix in 0..divisions {
             let gx = ix * (2 / divisions);
@@ -173,13 +183,13 @@ fn emit_stairs(
             for triangle in [[a, e, b], [a, d, e]] {
                 let underside = triangle.map(|v| v - Vec3::Y * step);
                 out.push_triangle(underside[0], underside[2], underside[1], color, meta);
-                for level in 0..=STEPS {
-                    let low = z + (level as f32 - 0.5) * step;
-                    let high = z + (level as f32 + 0.5) * step;
+                for level in 0..=steps {
+                    let low = z_base + (level as f32 - 0.5) * step;
+                    let high = z_base + (level as f32 + 0.5) * step;
                     let poly = clip_stair_polygon(&triangle, low, true);
                     let poly = clip_stair_polygon(&poly, high, false);
                     if poly.len() >= 3 {
-                        let h = z + level as f32 * step;
+                        let h = z_base + level as f32 * step;
                         let point = |v: Vec3| Vec3::new(v.x, h, v.z);
                         for i in 1..poly.len() - 1 {
                             let (a, b, c) = (point(poly[0]), point(poly[i]), point(poly[i + 1]));
@@ -218,8 +228,8 @@ fn emit_stairs(
                         }
                     }
                 }
-                for level in 0..STEPS {
-                    let threshold = z + (level as f32 + 0.5) * step;
+                for level in 0..steps {
+                    let threshold = z_base + (level as f32 + 0.5) * step;
                     let mut crossings = Vec::new();
                     for i in 0..3 {
                         let a = triangle[i];
@@ -229,7 +239,7 @@ fn emit_stairs(
                         }
                     }
                     if crossings.len() == 2 && crossings[0].distance_squared(crossings[1]) > 1e-12 {
-                        let low = z + level as f32 * step;
+                        let low = z_base + level as f32 * step;
                         let high = low + step;
                         let p = crossings[0];
                         let q = crossings[1];
@@ -264,6 +274,208 @@ fn emit_stairs(
                 }
             }
         }
+    }
+}
+
+fn emit_stair_balustrade(
+    out: &mut MeshBuilder,
+    b: StairWallBox,
+    color: [f32; 4],
+    meta: VertexMeta,
+) {
+    let along_x = (b.x1 - b.x0) > (b.y1 - b.y0);
+    // Bottom curb + mid rail + top handrail beam
+    box3(out, b.x0, b.x1, b.y0, b.y1, b.z0, b.z0 + 0.04, color, meta);
+    box3(
+        out,
+        b.x0,
+        b.x1,
+        b.y0,
+        b.y1,
+        b.z0 + 0.25,
+        b.z0 + 0.29,
+        color,
+        meta,
+    );
+    box3(
+        out,
+        b.x0,
+        b.x1,
+        b.y0,
+        b.y1,
+        b.z1 - 0.06,
+        b.z1,
+        color,
+        meta,
+    );
+
+    if along_x {
+        // Two corner newel posts + three intermediate balusters
+        box3(
+            out,
+            b.x0,
+            b.x0 + 0.07,
+            b.y0,
+            b.y1,
+            b.z0 + 0.04,
+            b.z1 - 0.06,
+            color,
+            meta,
+        );
+        box3(
+            out,
+            b.x1 - 0.07,
+            b.x1,
+            b.y0,
+            b.y1,
+            b.z0 + 0.04,
+            b.z1 - 0.06,
+            color,
+            meta,
+        );
+        let mid_y0 = (b.y0 + b.y1) * 0.5 - 0.02;
+        let mid_y1 = mid_y0 + 0.04;
+        for frac in [0.25_f32, 0.50, 0.75] {
+            let cx = b.x0 + (b.x1 - b.x0) * frac;
+            box3(
+                out,
+                cx - 0.02,
+                cx + 0.02,
+                mid_y0,
+                mid_y1,
+                b.z0 + 0.04,
+                b.z1 - 0.06,
+                color,
+                meta,
+            );
+        }
+    } else {
+        box3(
+            out,
+            b.x0,
+            b.x1,
+            b.y0,
+            b.y0 + 0.07,
+            b.z0 + 0.04,
+            b.z1 - 0.06,
+            color,
+            meta,
+        );
+        box3(
+            out,
+            b.x0,
+            b.x1,
+            b.y1 - 0.07,
+            b.y1,
+            b.z0 + 0.04,
+            b.z1 - 0.06,
+            color,
+            meta,
+        );
+        let mid_x0 = (b.x0 + b.x1) * 0.5 - 0.02;
+        let mid_x1 = mid_x0 + 0.04;
+        for frac in [0.25_f32, 0.50, 0.75] {
+            let cy = b.y0 + (b.y1 - b.y0) * frac;
+            box3(
+                out,
+                mid_x0,
+                mid_x1,
+                cy - 0.02,
+                cy + 0.02,
+                b.z0 + 0.04,
+                b.z1 - 0.06,
+                color,
+                meta,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_stair_under_enclosure(
+    out: &mut MeshBuilder,
+    g: &StairGeometry,
+    b: StairWallBox,
+    z: f32,
+    wall_color: [f32; 4],
+    trim_color: [f32; 4],
+    wall_meta: VertexMeta,
+    trim_meta: VertexMeta,
+) {
+    if g.segment == StairSegment::Upper && b.dir == g.high_dir {
+        wall_box(
+            out,
+            b.x0,
+            b.x1,
+            b.y0,
+            b.y1,
+            z,
+            z + WALL_HEIGHT,
+            z,
+            wall_color,
+            wall_meta,
+        );
+        return;
+    }
+    if g.segment == StairSegment::Landing {
+        box3(
+            out,
+            b.x0,
+            b.x1,
+            b.y0,
+            b.y1,
+            z,
+            z + 0.5 * FLOOR_H,
+            wall_color,
+            wall_meta,
+        );
+        emit_stair_balustrade(
+            out,
+            StairWallBox {
+                z0: z + 0.5 * FLOOR_H,
+                z1: (z + 0.5 * FLOOR_H + 0.52).min(z + FLOOR_H),
+                ..b
+            },
+            trim_color,
+            trim_meta,
+        );
+        return;
+    }
+
+    // Stepped under-ramp skirt & top stringer rail matching the 6 treads of Lower / Upper.
+    let (frac_start, frac_end) = g.segment.elevation_span();
+    let climb_dir = if g.segment == StairSegment::Lower {
+        (-g.low_dir.0, -g.low_dir.1)
+    } else {
+        g.high_dir
+    };
+    let steps = 6usize;
+    let fx0 = g.tile.x as f32 - 0.5;
+    let fy0 = g.tile.y as f32 - 0.5;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let frac = frac_start + (frac_end - frac_start) * ((i + 1) as f32 / steps as f32);
+        let top_skirt = z + frac * FLOOR_H;
+        let top_rail = (top_skirt + 0.36).min(z + FLOOR_H);
+        let (sx0, sx1, sy0, sy1) = match climb_dir {
+            (1, 0) => (fx0 + t0, fx0 + t1, b.y0, b.y1),
+            (-1, 0) => (fx0 + 1.0 - t1, fx0 + 1.0 - t0, b.y0, b.y1),
+            (0, 1) => (b.x0, b.x1, fy0 + t0, fy0 + t1),
+            _ => (b.x0, b.x1, fy0 + 1.0 - t1, fy0 + 1.0 - t0),
+        };
+        box3(out, sx0, sx1, sy0, sy1, z, top_skirt, wall_color, wall_meta);
+        box3(
+            out,
+            sx0,
+            sx1,
+            sy0,
+            sy1,
+            top_skirt,
+            top_rail,
+            trim_color,
+            trim_meta,
+        );
     }
 }
 fn footprint(s: &ChunkSnapshot, p: Position, f: u8, id: u32) -> (f32, f32, f32, f32) {
@@ -358,9 +570,15 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                                 && matches!(sc.kind, TileKind::StairsDown | TileKind::StairsBoth)
                                 && matches!(sb.kind, TileKind::StairsUp | TileKind::StairsBoth)
                             {
-                                let (lo, hi) = stair_dirs(s, q, f - 1, sb);
+                                let g = build_stair_geom(
+                                    s,
+                                    q,
+                                    f - 1,
+                                    info.foundation_z + (f - 1) as f32 * FLOOR_H,
+                                    sb,
+                                );
                                 let d = (-dx as i8, -dy as i8);
-                                if d == lo || d == hi {
+                                if should_trim_stair_slab(g, d, true) {
                                     if dx < 0 {
                                         x0 = x0.max(x - 0.22)
                                     } else if dx > 0 {
@@ -389,9 +607,51 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                 if matches!(c.kind, TileKind::StairsUp | TileKind::StairsBoth)
                     && f + 1 < info.floors
                 {
-                    let (lo, hi) = stair_dirs(s, p, f, c);
-                    let g = StairGeometry::new(Tile3D::from_pos(p, f), z, lo, hi);
+                    let g = build_stair_geom(s, p, f, z, c);
                     emit_stairs(&mut out, &g, z, palette.carpet_trim.to_array(), floormeta);
+                    let (boxes, count) = stair_enclosure_boxes(
+                        Tile3D::from_pos(p, f),
+                        cell_info(c),
+                        z,
+                        g,
+                        |dx, dy| {
+                            cell(s, Position::new(p.x + dx as i32, p.y + dy as i32), f)
+                                .map(cell_info)
+                        },
+                    );
+                    for b in boxes.into_iter().take(count).flatten() {
+                        emit_stair_under_enclosure(
+                            &mut out,
+                            &g,
+                            b,
+                            z,
+                            color,
+                            palette.carpet_trim.to_array(),
+                            wallmeta,
+                            floormeta,
+                        );
+                    }
+                }
+                if f > 0 && matches!(c.kind, TileKind::StairsDown | TileKind::StairsBoth) {
+                    let below = cell(s, p, f - 1).map(cell_info);
+                    let (boxes, count) = stairwell_railing_boxes(
+                        Tile3D::from_pos(p, f),
+                        cell_info(c),
+                        z,
+                        below,
+                        None,
+                        |dx, dy| {
+                            cell(s, Position::new(p.x + dx as i32, p.y + dy as i32), f - 1)
+                                .map(cell_info)
+                        },
+                        |dx, dy| {
+                            cell(s, Position::new(p.x + dx as i32, p.y + dy as i32), f)
+                                .map(cell_info)
+                        },
+                    );
+                    for b in boxes.into_iter().take(count).flatten() {
+                        emit_stair_balustrade(&mut out, b, palette.carpet_trim.to_array(), wallmeta);
+                    }
                 }
                 if !cell(s, p, f + 1).is_some_and(|above| above.building_id == c.building_id) {
                     let (rx0, rx1, ry0, ry1) = footprint(s, p, f, c.building_id as u32);

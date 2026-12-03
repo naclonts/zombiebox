@@ -118,6 +118,33 @@ impl WingRect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum StairSegment {
+    /// Legacy single-tile full-story flight (fallback when only 1 tile is available).
+    #[default]
+    Single = 0,
+    /// Lower ramp tile of a multi-tile flight (`z_low -> z_low + 0.5 * FLOOR_H`).
+    Lower = 1,
+    /// Flat corner landing tile of a 3-tile L-landing flight (`z_low + 0.5 * FLOOR_H`).
+    Landing = 2,
+    /// Upper ramp tile of a multi-tile flight (`z_low + 0.5 * FLOOR_H -> z_low + FLOOR_H`).
+    Upper = 3,
+}
+
+impl StairSegment {
+    /// Normalized vertical elevation span `(start_frac, end_frac)` over `[0.0, 1.0] * FLOOR_H`.
+    #[inline]
+    pub const fn elevation_span(self) -> (f32, f32) {
+        match self {
+            Self::Single => (0.0, 1.0),
+            Self::Lower => (0.0, 0.5),
+            Self::Landing => (0.5, 0.5),
+            Self::Upper => (0.5, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CustomCellSpec {
     pub pos: Position,
@@ -129,6 +156,7 @@ pub struct CustomCellSpec {
     pub load_bearing: bool,
     pub door_axis: Option<DoorAxis>,
     pub stair_dir: (i8, i8),
+    pub stair_segment: StairSegment,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -495,6 +523,7 @@ pub(crate) struct SpatialCell {
     pub building_id: BuildingId,
     pub orientation: WallOrientation,
     pub stair_dir: (i8, i8),
+    pub stair_segment: StairSegment,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -510,6 +539,7 @@ pub struct TileRenderInfo {
     pub visibility: TileVisibility,
     pub orientation: WallOrientation,
     pub stair_dir: (i8, i8),
+    pub stair_segment: StairSegment,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -726,7 +756,11 @@ pub enum InteractPrompt {
     CloseDoor = 3,
     ClimbWindow = 4,
     DropWindow = 5,
+    // Discriminants 6 and 7 (`StairsUp` / `StairsDown`) are unused since stairs are walk-only;
+    // keep discriminants `8..=14` unchanged for C FFI ABI compatibility.
+    #[deprecated(note = "Stairs are traversed by walking; kept only to preserve FFI discriminants")]
     StairsUp = 6,
+    #[deprecated(note = "Stairs are traversed by walking; kept only to preserve FFI discriminants")]
     StairsDown = 7,
     Mount = 8,
     Dismount = 9,

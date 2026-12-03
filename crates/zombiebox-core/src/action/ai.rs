@@ -1458,6 +1458,43 @@ impl Pathfinder {
                         if !world.is_walkable(next_tile, false) {
                             continue;
                         }
+                        if diagonal
+                            && (world.stair_links(cur_tile).1 > 0
+                                || world.stair_links(next_tile).1 > 0)
+                        {
+                            continue;
+                        }
+                        let (next_links, next_count) = world.stair_links(next_tile);
+                        if !diagonal && next_count > 0 {
+                            let multi_tile = next_links
+                                .into_iter()
+                                .take(next_count)
+                                .flatten()
+                                .any(|(paired, _)| paired.pos() != next_tile.pos());
+                            if multi_tile {
+                                let allowed_from_cur = next_links
+                                    .into_iter()
+                                    .take(next_count)
+                                    .flatten()
+                                    .any(|(paired, _)| {
+                                        let (rlinks, rcount) = world.stair_links(paired);
+                                        rlinks
+                                            .into_iter()
+                                            .take(rcount)
+                                            .flatten()
+                                            .any(|(back, entry_dir)| {
+                                                back == next_tile
+                                                    && cur_tile.x
+                                                        == next_tile.x + i32::from(entry_dir.0)
+                                                    && cur_tile.y
+                                                        == next_tile.y + i32::from(entry_dir.1)
+                                            })
+                                    });
+                                if !allowed_from_cur {
+                                    continue;
+                                }
+                            }
+                        }
                         if diagonal {
                             COST_DIAGONAL
                         } else {

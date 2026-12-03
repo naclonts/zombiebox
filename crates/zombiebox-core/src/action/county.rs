@@ -50,8 +50,9 @@ use super::types::{
     BuildingId, BuildingInfo, BuildingStyle, BuildingUid, COUNTY_FLOORS, CacheId, CacheKind,
     CacheLoot, CacheView, CombatWorld, CustomCellSpec, DamageKind, DynamicFlashView, Floor,
     LightKind, LightSourceView, MAX_COMPACT_BUILDING_ID, MAX_COUNTY_FLOORS, Material, PropKind,
-    SpatialCell, Surface, Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo,
-    TileVisibility, Vec2, WallOrientation, Weapon, WingRect, mix64, pack_chunk_slot_id,
+    SpatialCell, StairSegment, Surface, Tile3D, TileDamageResult, TileKind, TileObstruction,
+    TileRenderInfo, TileVisibility, Vec2, WallOrientation, Weapon, WingRect, mix64,
+    pack_chunk_slot_id,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1165,7 +1166,7 @@ impl CountyStage {
                                     .feature_at(p, floor as Floor + 1)
                                     .is_some_and(|above| above != Feature::Empty);
 
-                                let (kind, wall_mat, load_bearing, stair_dir) = match feat {
+                                let (kind, wall_mat, load_bearing, stair_dir, stair_segment) = match feat {
                                     Feature::Wall(mat) => {
                                         if on_perimeter {
                                             (
@@ -1177,6 +1178,7 @@ impl CountyStage {
                                                 b.material,
                                                 supports_above,
                                                 (0, 0),
+                                                StairSegment::Single,
                                             )
                                         } else {
                                             let imat = if mat == Material::MetalPole {
@@ -1184,14 +1186,32 @@ impl CountyStage {
                                             } else {
                                                 Material::Drywall
                                             };
-                                            (TileKind::InteriorWall, imat, false, (0, 0))
+                                            (
+                                                TileKind::InteriorWall,
+                                                imat,
+                                                false,
+                                                (0, 0),
+                                                StairSegment::Single,
+                                            )
                                         }
                                     }
                                     Feature::Window => {
                                         if is_corner {
-                                            (TileKind::Pillar, b.material, supports_above, (0, 0))
+                                            (
+                                                TileKind::Pillar,
+                                                b.material,
+                                                supports_above,
+                                                (0, 0),
+                                                StairSegment::Single,
+                                            )
                                         } else {
-                                            (TileKind::Window, b.material, false, (0, 0))
+                                            (
+                                                TileKind::Window,
+                                                b.material,
+                                                false,
+                                                (0, 0),
+                                                StairSegment::Single,
+                                            )
                                         }
                                     }
                                     Feature::Door => {
@@ -1215,24 +1235,33 @@ impl CountyStage {
                                             Material::WoodDoor,
                                             false,
                                             (0, 0),
+                                            StairSegment::Single,
                                         )
                                     }
                                     Feature::Stairs => {
-                                        let st_kind = match (floor, max_fl) {
-                                            (0, _) => TileKind::StairsUp,
-                                            (f, mf) if f > 0 && f + 1 < mf => TileKind::StairsBoth,
-                                            _ => TileKind::StairsDown,
+                                        let (st_kind, dir, seg) =
+                                            b.stair_cell_spec(p, floor as Floor);
+                                        let dir = if seg == StairSegment::Single && b.stairs.is_empty() {
+                                            compute_stair_dir(&b, p, floor as Floor)
+                                        } else {
+                                            dir
                                         };
-                                        let dir = compute_stair_dir(&b, p, floor as Floor);
-                                        (st_kind, Material::None, false, dir)
+                                        (st_kind, Material::None, false, dir, seg)
                                     }
                                     Feature::Furniture => (
                                         TileKind::Prop(prop_for_room(room, p)),
                                         Material::None,
                                         false,
                                         (0, 0),
+                                        StairSegment::Single,
                                     ),
-                                    _ => (TileKind::Empty, Material::None, false, (0, 0)),
+                                    _ => (
+                                        TileKind::Empty,
+                                        Material::None,
+                                        false,
+                                        (0, 0),
+                                        StairSegment::Single,
+                                    ),
                                 };
 
                                 let cell = &mut chunk.floors[floor][ly][lx];
@@ -1242,6 +1271,7 @@ impl CountyStage {
                                 cell.indoor = !on_perimeter;
                                 cell.load_bearing = load_bearing;
                                 cell.stair_dir = stair_dir;
+                                cell.stair_segment = stair_segment;
                                 cell.door_axis = b.door_axis_at(p, floor as Floor);
                             }
                         }
@@ -1280,6 +1310,7 @@ impl CountyStage {
                     target.stair_dir = structure
                         .transform
                         .world_stair_dir(blueprint_cell.stair_dir);
+                    target.stair_segment = blueprint_cell.stair_segment;
                     target.door_axis = if matches!(
                         blueprint_cell.kind,
                         crate::BlueprintKind::Door { .. } | crate::BlueprintKind::GarageDoor { .. }
@@ -1626,12 +1657,16 @@ impl CountyStage {
         match cell.kind {
             TileKind::Empty
             | TileKind::Rubble
-            | TileKind::StairsUp
-            | TileKind::StairsDown
-            | TileKind::StairsBoth
             | TileKind::BrokenStreetlight
             | TileKind::Door { open: true, .. }
             | TileKind::GarageDoor { open: true, .. } => true,
+            TileKind::StairsUp => {
+                matches!(cell.stair_segment, StairSegment::Single | StairSegment::Lower)
+            }
+            TileKind::StairsDown => {
+                matches!(cell.stair_segment, StairSegment::Single | StairSegment::Upper)
+            }
+            TileKind::StairsBoth => true,
             TileKind::BrokenWindow => can_vault_window && tile.floor == 0,
             _ => false,
         }
@@ -1705,6 +1740,7 @@ impl CountyStage {
                 building_id: cell.building_id,
                 orientation: self.wall_orientation(tile.x, tile.y, tile.floor),
                 stair_dir: cell.stair_dir,
+                stair_segment: cell.stair_segment,
             });
         }
         if tile.floor == 0 {
@@ -1755,6 +1791,7 @@ impl CountyStage {
                 building_id: 0,
                 orientation,
                 stair_dir: (0, 0),
+                stair_segment: StairSegment::Single,
             });
         }
         None
@@ -1932,6 +1969,7 @@ impl CountyStage {
             visibility: cell.visibility,
             orientation,
             stair_dir: cell.stair_dir,
+            stair_segment: cell.stair_segment,
         })
     }
 
@@ -2797,6 +2835,7 @@ impl CountyStage {
                 cell.building_id = id;
                 cell.door_axis = spec.door_axis;
                 cell.stair_dir = spec.stair_dir;
+                cell.stair_segment = spec.stair_segment;
                 chunk.floors[usize::from(spec.floor)][ly][lx] = cell;
                 if spec.floor == 0 {
                     chunk
@@ -3236,13 +3275,14 @@ impl CombatWorld for CountyStage {
         let mut count = 0usize;
         let landing_at = |dest| self.blueprint_stair_landing(dest).unwrap_or(cell.stair_dir);
 
-        match cell.kind {
-            TileKind::StairsUp => {
+        match (cell.kind, cell.stair_segment) {
+            (TileKind::StairsUp, StairSegment::Single) => {
                 if tile.floor + 1 < COUNTY_FLOORS as u8 {
                     let above = Tile3D::new(tile.x, tile.y, tile.floor + 1);
                     if self.has_floor(above)
                         && self.cell_at_world(above).is_some_and(|c| {
                             matches!(c.kind, TileKind::StairsDown | TileKind::StairsBoth)
+                                && c.stair_segment == StairSegment::Single
                         })
                     {
                         out[count] = Some((above, landing_at(above)));
@@ -3250,12 +3290,41 @@ impl CombatWorld for CountyStage {
                     }
                 }
             }
-            TileKind::StairsDown => {
+            (TileKind::StairsUp, StairSegment::Lower) => {
+                if tile.floor + 1 < COUNTY_FLOORS as u8 {
+                    let mut cx = tile.x - i32::from(cell.stair_dir.0);
+                    let mut cy = tile.y - i32::from(cell.stair_dir.1);
+                    if let Some(mid) = self.cell_at_world(Tile3D::new(cx, cy, tile.floor))
+                        && mid.building_id == cell.building_id
+                        && mid.kind == TileKind::StairsUp
+                        && mid.stair_segment == StairSegment::Landing
+                    {
+                        let out_dir = self
+                            .cell_at_world(Tile3D::new(cx, cy, tile.floor + 1))
+                            .map_or((0, 0), |c| c.stair_dir);
+                        cx += i32::from(out_dir.0);
+                        cy += i32::from(out_dir.1);
+                    }
+                    let upper = Tile3D::new(cx, cy, tile.floor + 1);
+                    if self.has_floor(upper)
+                        && self.cell_at_world(upper).is_some_and(|c| {
+                            c.building_id == cell.building_id
+                                && matches!(c.kind, TileKind::StairsDown | TileKind::StairsBoth)
+                                && c.stair_segment == StairSegment::Upper
+                        })
+                    {
+                        out[count] = Some((upper, landing_at(upper)));
+                        count += 1;
+                    }
+                }
+            }
+            (TileKind::StairsDown, StairSegment::Single) => {
                 if tile.floor > 0 {
                     let below = Tile3D::new(tile.x, tile.y, tile.floor - 1);
                     if self.has_floor(below)
                         && self.cell_at_world(below).is_some_and(|c| {
                             matches!(c.kind, TileKind::StairsUp | TileKind::StairsBoth)
+                                && c.stair_segment == StairSegment::Single
                         })
                     {
                         out[count] = Some((below, landing_at(below)));
@@ -3263,7 +3332,32 @@ impl CombatWorld for CountyStage {
                     }
                 }
             }
-            TileKind::StairsBoth => {
+            (TileKind::StairsDown, StairSegment::Upper) => {
+                if tile.floor > 0 {
+                    let mut cx = tile.x - i32::from(cell.stair_dir.0);
+                    let mut cy = tile.y - i32::from(cell.stair_dir.1);
+                    if let Some(mid) = self.cell_at_world(Tile3D::new(cx, cy, tile.floor - 1))
+                        && mid.building_id == cell.building_id
+                        && mid.kind == TileKind::StairsUp
+                        && mid.stair_segment == StairSegment::Landing
+                    {
+                        cx += i32::from(mid.stair_dir.0);
+                        cy += i32::from(mid.stair_dir.1);
+                    }
+                    let lower = Tile3D::new(cx, cy, tile.floor - 1);
+                    if self.has_floor(lower)
+                        && self.cell_at_world(lower).is_some_and(|c| {
+                            c.building_id == cell.building_id
+                                && matches!(c.kind, TileKind::StairsUp | TileKind::StairsBoth)
+                                && c.stair_segment == StairSegment::Lower
+                        })
+                    {
+                        out[count] = Some((lower, landing_at(lower)));
+                        count += 1;
+                    }
+                }
+            }
+            (TileKind::StairsBoth, _) => {
                 if tile.floor + 1 < COUNTY_FLOORS as u8 {
                     let above = Tile3D::new(tile.x, tile.y, tile.floor + 1);
                     if self.has_floor(above)
@@ -4205,6 +4299,7 @@ mod tests {
                     indoor: true,
                     load_bearing: support,
                     stair_dir: (0, 0),
+                    stair_segment: StairSegment::Single,
                     door_axis: None,
                 });
             }

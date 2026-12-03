@@ -315,6 +315,7 @@ pub struct BlueprintCell {
     pub load_bearing: bool,
     pub roof: bool,
     pub stair_dir: (i8, i8),
+    pub stair_segment: crate::action::StairSegment,
 }
 
 impl BlueprintCell {
@@ -329,6 +330,7 @@ impl BlueprintCell {
             load_bearing: false,
             roof: false,
             stair_dir: (0, 0),
+            stair_segment: crate::action::StairSegment::Single,
         }
     }
 
@@ -379,6 +381,8 @@ pub enum SpaceId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StairLink {
     pub lower: LocalCell,
+    /// Optional corner landing on `lower.floor` for 3-tile L-landing flights.
+    pub landing: Option<LocalCell>,
     pub upper: LocalCell,
     /// A clear landing cell adjacent to each endpoint.
     pub lower_landing: LocalCell,
@@ -1017,10 +1021,21 @@ impl BlueprintGrid {
                     reason: "stair endpoints must be adjacent floors",
                 });
             }
-            if stair.lower.u != stair.upper.u || stair.lower.v != stair.upper.v {
-                return Err(FitError::SupportFailure {
-                    reason: "stair endpoints must align vertically",
-                });
+            if let Some(mid) = stair.landing {
+                let d_low = (mid.u - stair.lower.u).abs() + (mid.v - stair.lower.v).abs();
+                let d_up = (stair.upper.u - mid.u).abs() + (stair.upper.v - mid.v).abs();
+                if mid.floor != stair.lower.floor || d_low != 1 || d_up != 1 || (mid.u, mid.v) == (stair.upper.u, stair.upper.v) {
+                    return Err(FitError::SupportFailure {
+                        reason: "L-landing stair cells must connect orthogonally",
+                    });
+                }
+            } else {
+                let manhattan = (stair.upper.u - stair.lower.u).abs() + (stair.upper.v - stair.lower.v).abs();
+                if manhattan > 1 {
+                    return Err(FitError::SupportFailure {
+                        reason: "stair endpoints must be single-tile or adjacent 2-tile",
+                    });
+                }
             }
             for (endpoint, up) in [(stair.lower, true), (stair.upper, false)] {
                 let valid = self

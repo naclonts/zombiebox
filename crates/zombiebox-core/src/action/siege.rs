@@ -1647,7 +1647,9 @@ mod tests {
 
     #[test]
     fn cardinal_spawn_pools_are_gate_reachable_and_reject_sealed_obstacles() {
-        use crate::action::{BuildingInfo, BuildingStyle, BuildingUid, CustomCellSpec, Material};
+        use crate::action::{
+            BuildingInfo, BuildingStyle, BuildingUid, CustomCellSpec, Material, StairSegment,
+        };
 
         // 1. Across multiple seeds, every tile in all 4 cardinal spawn pools must have a
         //    walkable outdoor F0 path to at least one fort gate outside_apron.
@@ -1718,6 +1720,7 @@ mod tests {
                             load_bearing: true,
                             door_axis: None,
                             stair_dir: (0, 0),
+                            stair_segment: StairSegment::Single,
                         });
                     }
                 }

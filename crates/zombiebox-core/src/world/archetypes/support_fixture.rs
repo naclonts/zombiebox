@@ -86,20 +86,28 @@ pub fn support_fixture_blueprint() -> BlueprintGrid {
         kind: DoorKind::Exterior,
         connects: (SpaceId::Exterior, SpaceId::Room(1)),
     });
+    for (u, segment, dir) in [
+        (3, crate::action::StairSegment::Lower, (1_i8, 0_i8)),
+        (2, crate::action::StairSegment::Upper, (-1_i8, 0_i8)),
+    ] {
+        for floor in 0u8..2 {
+            let mut cell = BlueprintCell::new(
+                Stairs {
+                    up: floor == 0,
+                    down: floor == 1,
+                },
+                Material::WoodLight,
+                Surface::WoodFloor,
+            )
+            .with_room(u16::from(floor) + 1)
+            .indoor()
+            .with_roof();
+            cell.stair_dir = dir;
+            cell.stair_segment = segment;
+            bp.set_cell(LocalCell::new(u, 3, floor), cell);
+        }
+    }
     for floor in 0u8..2 {
-        let mut cell = BlueprintCell::new(
-            Stairs {
-                up: floor == 0,
-                down: floor == 1,
-            },
-            Material::WoodLight,
-            Surface::WoodFloor,
-        )
-        .with_room(u16::from(floor) + 1)
-        .indoor()
-        .with_roof();
-        cell.stair_dir = if floor == 0 { (1, 0) } else { (-1, 0) };
-        bp.set_cell(LocalCell::new(3, 3, floor), cell);
         bp.rooms.push(RoomMeta {
             id: u16::from(floor) + 1,
             kind: RoomKind::Hall,
@@ -117,9 +125,10 @@ pub fn support_fixture_blueprint() -> BlueprintGrid {
     }
     bp.stairs.push(StairLink {
         lower: LocalCell::new(3, 3, 0),
-        upper: LocalCell::new(3, 3, 1),
+        landing: None,
+        upper: LocalCell::new(2, 3, 1),
         lower_landing: LocalCell::new(4, 3, 0),
-        upper_landing: LocalCell::new(2, 3, 1),
+        upper_landing: LocalCell::new(1, 3, 1),
     });
     bp
 }
