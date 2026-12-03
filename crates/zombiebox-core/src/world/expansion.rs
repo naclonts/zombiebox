@@ -1,5 +1,9 @@
-//! Stateless geography outside the hand-planned starter county.
+//! Seeded geography outside the starter county.
 use super::*;
+
+mod towns;
+pub(crate) use towns::ExpansionTown;
+pub(super) use towns::{TownCache, town_for_chunk};
 
 fn value(seed: u64, x: i32, y: i32, scale: i32, domain: u64) -> f32 {
     let ix = x.div_euclid(scale);
@@ -14,10 +18,16 @@ fn value(seed: u64, x: i32, y: i32, scale: i32, domain: u64) -> f32 {
     a * (1.0 - fy) + b * fy
 }
 
+fn road_offsets(seed: u64) -> (i32, i32) {
+    (
+        (noise(seed, 0x524f4144, 0, 0) % 128) as i32,
+        (noise(seed, 0x524f4144, 1, 0) % 128) as i32,
+    )
+}
+
 fn road(seed: u64, x: i32, y: i32) -> bool {
     // The same corridors continue through every regional boundary.
-    let ox = (noise(seed, 0x524f4144, 0, 0) % 128) as i32;
-    let oy = (noise(seed, 0x524f4144, 1, 0) % 128) as i32;
+    let (ox, oy) = road_offsets(seed);
     let highway = (x.rem_euclid(128) - ox).rem_euclid(128) <= 2
         || (y.rem_euclid(128) - oy).rem_euclid(128) <= 2;
     highway
@@ -49,7 +59,7 @@ fn lake_distance(seed: u64, x: i32, y: i32) -> f32 {
 }
 
 fn site_eligible(seed: u64, county: &County, cx: i32, cy: i32) -> bool {
-    if !encounter(seed, cx, cy) {
+    if !encounter(seed, cx, cy) || town_for_chunk(seed, county, cx, cy).is_some() {
         return false;
     }
     let Some(x) = cx.checked_mul(CHUNK_SIZE) else {
@@ -83,7 +93,7 @@ fn site_eligible(seed: u64, county: &County, cx: i32, cy: i32) -> bool {
         && lake_distance(seed, x + 8, y + 8) > 12.0
 }
 
-pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
+fn base_tile(seed: u64, county: &County, p: Position) -> Tile {
     let climate = value(seed, p.x, p.y, 192, 0x45585031);
     let urban = value(seed, p.x, p.y, 256, 0x45585032);
     let district = if urban > 0.67 {
@@ -117,27 +127,12 @@ pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
     let road = road(seed, p.x, p.y) || edge_road;
     let lake = lake_distance(seed, p.x, p.y) <= 0.0;
     let water = river(p.y) || lake;
-    let cx = p.x.div_euclid(CHUNK_SIZE);
-    let cy = p.y.div_euclid(CHUNK_SIZE);
-    let lx = p.x.rem_euclid(CHUNK_SIZE);
-    let ly = p.y.rem_euclid(CHUNK_SIZE);
-    let in_footprint = (5..=11).contains(&lx) && (5..=11).contains(&ly);
-    let in_apron = lx == 8 && ly == 12;
-    let eligible = (in_footprint || in_apron) && site_eligible(seed, county, cx, cy);
-    let site = eligible && in_footprint && !water && !road;
-    let apron = eligible && in_apron;
     let ground = if road && water {
         Ground::Bridge
     } else if road {
         Ground::Road
     } else if water {
         if lake { Ground::Lake } else { Ground::River }
-    } else if site || apron {
-        if district == District::City {
-            Ground::Pavement
-        } else {
-            Ground::Gravel
-        }
     } else if climate > 0.72 {
         Ground::Mountain
     } else if district == District::City {
@@ -147,21 +142,7 @@ pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
     } else {
         Ground::Grass
     };
-    let feature = if site && (lx == 5 || lx == 11 || ly == 5 || ly == 11) {
-        if lx == 8 && ly == 11 {
-            Feature::Door
-        } else if ly == 5 && (lx == 7 || lx == 9) {
-            Feature::Window
-        } else {
-            Feature::Wall(if district == District::City {
-                crate::action::Material::BrickMasonry
-            } else {
-                crate::action::Material::WoodSiding
-            })
-        }
-    } else if site {
-        Feature::Floor
-    } else if ground == Ground::Forest && noise(seed, 0x54524545, p.x, p.y) % 13 == 0 {
+    let feature = if ground == Ground::Forest && noise(seed, 0x54524545, p.x, p.y) % 13 == 0 {
         Feature::Tree
     } else {
         Feature::Empty
@@ -177,9 +158,51 @@ pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
             None
         },
         feature,
-        cache: site && lx == 8 && ly == 8,
         ..Tile::default()
     }
+}
+
+pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
+    if let Some(tile) = towns::tile(seed, county, p) {
+        return tile;
+    }
+    let mut tile = base_tile(seed, county, p);
+    let cx = p.x.div_euclid(CHUNK_SIZE);
+    let cy = p.y.div_euclid(CHUNK_SIZE);
+    let lx = p.x.rem_euclid(CHUNK_SIZE);
+    let ly = p.y.rem_euclid(CHUNK_SIZE);
+    let footprint = (5..=11).contains(&lx) && (5..=11).contains(&ly);
+    let apron = lx == 8 && ly == 12;
+    if !(footprint || apron)
+        || tile.ground.is_road()
+        || tile.water.is_some()
+        || !site_eligible(seed, county, cx, cy)
+    {
+        return tile;
+    }
+    let city = tile.district == District::City;
+    tile.ground = if city {
+        Ground::Pavement
+    } else {
+        Ground::Gravel
+    };
+    tile.feature = if apron {
+        Feature::Empty
+    } else if lx == 8 && ly == 11 {
+        Feature::Door
+    } else if ly == 5 && (lx == 7 || lx == 9) {
+        Feature::Window
+    } else if lx == 5 || lx == 11 || ly == 5 || ly == 11 {
+        Feature::Wall(if city {
+            crate::action::Material::BrickMasonry
+        } else {
+            crate::action::Material::WoodSiding
+        })
+    } else {
+        Feature::Floor
+    };
+    tile.cache = lx == 8 && ly == 8;
+    tile
 }
 
 fn raw_height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
@@ -224,6 +247,9 @@ fn raw_height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
 
 pub(super) fn height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
     let raw = raw_height(seed, county, x, y);
+    if let Some(height) = towns::height(seed, county, Position::new(x, y), raw) {
+        return height;
+    }
     let cx = x.div_euclid(CHUNK_SIZE);
     let cy = y.div_euclid(CHUNK_SIZE);
     let lx = x.rem_euclid(CHUNK_SIZE);
@@ -240,8 +266,12 @@ pub(super) fn height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
     raw * (1.0 - blend) + anchor * blend
 }
 
-/// Small encounters are owned by a single chunk and regenerated on demand.
 pub(super) fn kind(seed: u64, county: &County, cx: i32, cy: i32) -> Option<ExpansionEncounterKind> {
+    if let Some(town) = town_for_chunk(seed, county, cx, cy) {
+        let sites = town.chunk_sites(cx, cy);
+        return (!sites.buildings.is_empty() || !sites.structures.is_empty())
+            .then_some(ExpansionEncounterKind::CityBlock);
+    }
     if !site_eligible(seed, county, cx, cy) {
         return None;
     }
@@ -264,6 +294,14 @@ pub(super) fn kind(seed: u64, county: &County, cx: i32, cy: i32) -> Option<Expan
 }
 
 pub(super) fn sites(seed: u64, county: &County, cx: i32, cy: i32) -> Sites {
+    if let Some(town) = town_for_chunk(seed, county, cx, cy) {
+        let sites = town.chunk_sites(cx, cy);
+        return Sites {
+            buildings: sites.buildings.into_iter().cloned().collect(),
+            loot: sites.loot.into_iter().copied().collect(),
+            infected: sites.infected.into_iter().copied().collect(),
+        };
+    }
     if !site_eligible(seed, county, cx, cy) {
         return Sites::default();
     }

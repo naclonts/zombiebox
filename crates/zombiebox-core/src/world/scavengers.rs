@@ -124,10 +124,18 @@ pub(crate) fn describe_region(world: &World, region: RegionKey) -> RegionPlan {
             if !world.contains_chunk(cx, cy) {
                 continue;
             }
-            let Some(chunk) = world.chunk_sites(cx, cy) else {
+            let town = world.expansion_town(cx, cy);
+            let Some(chunk) = town.as_ref().map_or_else(
+                || world.chunk_sites(cx, cy),
+                |town| Some(town.chunk_sites(cx, cy)),
+            ) else {
                 continue;
             };
-            let expansion = world.expansion_sites(cx, cy);
+            let expansion = if town.is_none() {
+                world.expansion_sites(cx, cy)
+            } else {
+                crate::Sites::default()
+            };
             for b in chunk
                 .buildings
                 .into_iter()

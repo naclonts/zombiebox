@@ -313,7 +313,8 @@
   function currentBuilding() {
     if (!selected || showIndex) return null;
     const { x, y } = selected;
-    const onSite = county.buildings.find((b) => inside(b, x, y));
+    const onSite = county.buildings.find((b) => b.entry[0] === x && b.entry[1] === y)
+      || county.buildings.find((b) => inside(b, x, y));
     if (onSite || walk) return onSite;
     // Selecting a public entrance opens the building it serves.
     const landmark = county.landmarks.find((l) => l.x === x && l.y === y);
@@ -558,13 +559,13 @@
       ch = cw;
     fctx.translate((map.width - cw * cols) / 2, (map.height - ch * rows) / 2);
     fctx.textAlign = "left";
-    const upper = (building.upper || [])[floor - 1] || "";
+    const cells = floor === 0 ? building.ground : building.upper?.[floor - 1];
     for (let y = 0; y < rows; y++)
       for (let x = 0; x < cols; x++) {
-        const code =
-          floor === 0
-            ? feat(building.x + x, building.y + y)
-            : upper[y * cols + x] || ".";
+        const wx = building.x + x, wy = building.y + y;
+        const code = floor === 0 && inSheet(wx, wy)
+          ? feat(wx, wy)
+          : cells?.[y * cols + x] || ".";
         fctx.fillStyle = featureColors[code] || "#202a22";
         fctx.fillRect(
           Math.floor(x * cw),

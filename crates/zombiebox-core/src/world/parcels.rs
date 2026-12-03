@@ -28,6 +28,12 @@ impl ParcelTiles {
         Self { lot, width, cells }
     }
 
+    pub(super) fn filled(lot: Lot, tile: Tile) -> Self {
+        let width = (lot.max.x - lot.min.x + 1) as usize;
+        let cells = vec![tile; width * (lot.max.y - lot.min.y + 1) as usize];
+        Self { lot, width, cells }
+    }
+
     fn offset(&self, p: Position) -> usize {
         debug_assert!((self.lot.min.x..=self.lot.max.x).contains(&p.x));
         debug_assert!((self.lot.min.y..=self.lot.max.y).contains(&p.y));
@@ -562,7 +568,11 @@ fn zone_for(district: District) -> ZoneKind {
     }
 }
 
-fn apply_plan_ground(plan: &ParcelPlan, cells: &mut ParcelTiles, planned_outdoors: bool) {
+pub(super) fn apply_plan_ground(
+    plan: &ParcelPlan,
+    cells: &mut ParcelTiles,
+    planned_outdoors: bool,
+) {
     // Paths are established before structures, which remain authoritative.
     for (&(start, end), ground) in plan
         .outdoor

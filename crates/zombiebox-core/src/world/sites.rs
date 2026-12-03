@@ -803,11 +803,7 @@ fn place_building(lot: &Lot, building: &Building, tiles: &mut ParcelTiles) {
         } else {
             p.y += (entry.y - p.y).signum();
         }
-        if p != entry
-            && (0..WORLD_SIZE).contains(&p.x)
-            && (0..WORLD_SIZE).contains(&p.y)
-            && !road(tiles[p].ground)
-        {
+        if p != entry && !road(tiles[p].ground) {
             tiles[p].feature = Feature::Path;
         }
     }
@@ -1174,7 +1170,7 @@ pub(super) fn generate(
     let (min, max) = footprint(lot, k, n);
     let w = max.x - min.x + 1;
     let h = max.y - min.y + 1;
-    if w < 5 || h < 5 || min.x < 0 || min.y < 0 || max.x >= WORLD_SIZE || max.y >= WORLD_SIZE {
+    if w < 5 || h < 5 {
         return sites;
     }
     // Never place a structure over an existing road or another building.

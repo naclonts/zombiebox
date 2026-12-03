@@ -1057,10 +1057,18 @@ fn rect_has_placed_site(
     let max_cy = max_y.div_euclid(CHUNK_SIZE);
     for cy in min_cy..=max_cy {
         for cx in min_cx..=max_cx {
-            let Some(sites) = world.chunk_sites(cx, cy) else {
+            let town = world.expansion_town(cx, cy);
+            let Some(sites) = town.as_ref().map_or_else(
+                || world.chunk_sites(cx, cy),
+                |town| Some(town.chunk_sites(cx, cy)),
+            ) else {
                 continue;
             };
-            let expansion = world.expansion_sites(cx, cy);
+            let expansion = if town.is_none() {
+                world.expansion_sites(cx, cy)
+            } else {
+                crate::Sites::default()
+            };
             if stage.is_none() {
                 let in_rect = |pos: Position| {
                     (min_x..=max_x).contains(&pos.x) && (min_y..=max_y).contains(&pos.y)
@@ -1173,10 +1181,18 @@ fn count_min_cardinal_spawns(world: &World, stage: Option<&CountyStage>, origin:
     let max_cy = max_y.div_euclid(CHUNK_SIZE);
     for cy in min_cy..=max_cy {
         for cx in min_cx..=max_cx {
-            let Some(sites) = world.chunk_sites(cx, cy) else {
+            let town = world.expansion_town(cx, cy);
+            let Some(sites) = town.as_ref().map_or_else(
+                || world.chunk_sites(cx, cy),
+                |town| Some(town.chunk_sites(cx, cy)),
+            ) else {
                 continue;
             };
-            let expansion = world.expansion_sites(cx, cy);
+            let expansion = if town.is_none() {
+                world.expansion_sites(cx, cy)
+            } else {
+                crate::Sites::default()
+            };
             for b in sites.buildings.iter().copied().chain(expansion.buildings.iter()) {
                 mark_rect(b.min.x, b.min.y, b.max.x, b.max.y);
             }

@@ -1,5 +1,9 @@
 //! Shared field atlas payload used by the local web host and offline Android adapter.
-use crate::{District, GENERATOR_VERSION, Ground, LandmarkKind, Position, WORLD_SIZE, World};
+use crate::{
+    Building, BuildingKind, District, Feature, GENERATOR_VERSION, Ground, LandmarkKind,
+    PlacedStructure, Position, RoomKind, WORLD_SIZE, World,
+};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Maximum raster side returned by a bounded atlas request. Pages keep memory
@@ -57,6 +61,33 @@ fn expansion_encounter_name(kind: crate::ExpansionEncounterKind) -> &'static str
     }
 }
 
+fn authored_name(structure: &PlacedStructure) -> &'static str {
+    if structure.archetype == "gas_mart" {
+        "Gas station"
+    } else {
+        structure.name
+    }
+}
+
+fn write_landmark(
+    json: &mut String,
+    count: &mut usize,
+    name: &str,
+    entry: Position,
+) -> std::fmt::Result {
+    if *count > 0 {
+        json.push(',');
+    }
+    *count += 1;
+    write!(
+        json,
+        r#"{{"name":{},"x":{},"y":{}}}"#,
+        serde_json::to_string(name).expect("landmark name"),
+        entry.x,
+        entry.y,
+    )
+}
+
 /// Generate an ASCII JSON survey for a full unsigned 64-bit seed. Maps use
 /// one character per tile, in row-major order, to keep phone memory use small.
 pub fn county_survey_json(seed: u64) -> String {
@@ -86,59 +117,43 @@ pub fn county_survey_json(seed: u64) -> String {
         r#"{{"seed":"{seed}","version":{GENERATOR_VERSION},"size":{WORLD_SIZE},"spawn":[{},{}],"ground":"{ground}","district":"{district}","elevation":"{elevation}","features":"{features}","landmarks":["#,
         spawn.x, spawn.y
     );
-    for (i, l) in world.landmarks().iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        write!(
-            json,
-            r#"{{"name":"{}","x":{},"y":{}}}"#,
+    let structures = || world.fixture_plans_iter().flat_map(|plan| &plan.structures);
+    let mut landmark_count = 0;
+    for l in world.landmarks() {
+        write_landmark(
+            &mut json,
+            &mut landmark_count,
             landmark_name(l.kind),
-            l.entrance.x,
-            l.entrance.y
+            l.entrance,
+        )
+        .unwrap();
+    }
+    for structure in structures().filter(|s| s.archetype != "gas_canopy") {
+        write_landmark(
+            &mut json,
+            &mut landmark_count,
+            authored_name(structure),
+            structure.front_door,
         )
         .unwrap();
     }
     json.push_str(r#"],"buildings":["#);
-    for (i, b) in sites.buildings.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        write!(json, r#"{{"name":"{}","district":"{}","x":{},"y":{},"w":{},"h":{},"floors":{},"entry":[{},{}],"material":"{:?}","upper":["#,
-            b.kind.name(),district_key(b.district).1,b.min.x,b.min.y,b.max.x-b.min.x+1,b.max.y-b.min.y+1,b.floors,b.entry.x,b.entry.y,b.material).unwrap();
-        for floor in 1..b.floors {
-            if floor > 1 {
-                json.push(',');
-            }
-            json.push('"');
-            for y in b.min.y..=b.max.y {
-                for x in b.min.x..=b.max.x {
-                    json.push(
-                        b.feature_at(Position::new(x, y), floor)
-                            .map_or('.', |f| f.symbol()),
-                    );
-                }
-            }
-            json.push('"');
-        }
-        json.push_str(r#"],"rooms":["#);
-        for (i, room) in b.layout.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            write!(
-                json,
-                r#"{{"name":"{:?}","x":{},"y":{},"w":{},"h":{},"floor":{}}}"#,
-                room.kind,
-                room.min.x,
-                room.min.y,
-                room.max.x - room.min.x + 1,
-                room.max.y - room.min.y + 1,
-                room.floor
-            )
-            .unwrap();
-        }
-        json.push_str("]}");
+    let mut building_count = 0;
+    for building in &sites.buildings {
+        write_building(
+            &mut json,
+            &mut building_count,
+            SurveyBuilding::Legacy(building),
+        )
+        .unwrap();
+    }
+    for structure in structures() {
+        write_building(
+            &mut json,
+            &mut building_count,
+            SurveyBuilding::Authored(structure, world.district_at(structure.front_door).unwrap()),
+        )
+        .unwrap();
     }
     json.push_str(r#"],"loot":["#);
     for (i, s) in sites.loot.iter().enumerate() {
@@ -226,94 +241,104 @@ pub fn county_survey_page_json(
     );
     let in_page =
         |p: Position| (origin_x..=end_x).contains(&p.x) && (origin_y..=end_y).contains(&p.y);
-    let mut landmark_count = 0;
-    for l in world.landmarks().iter().filter(|l| in_page(l.entrance)) {
-        if landmark_count > 0 {
-            json.push(',');
-        }
-        landmark_count += 1;
-        write!(
-            json,
-            r#"{{"name":"{}","x":{},"y":{}}}"#,
-            landmark_name(l.kind),
-            l.entrance.x,
-            l.entrance.y
-        )
-        .ok()?;
-    }
-
-    // Expansion encounters are chunk-owned and generated on demand. Expose a
-    // compact landmark label for each generated building in this page; the
-    // action runtime remains authoritative for the full encounter contents.
+    let intersects = |min: Position, max: Position| {
+        max.x >= origin_x && min.x <= end_x && max.y >= origin_y && min.y <= end_y
+    };
     let min_cx = origin_x.div_euclid(crate::CHUNK_SIZE);
     let max_cx = end_x.div_euclid(crate::CHUNK_SIZE);
     let min_cy = origin_y.div_euclid(crate::CHUNK_SIZE);
     let max_cy = end_y.div_euclid(crate::CHUNK_SIZE);
     let mut expansion_pages = Vec::new();
+    let mut town_chunks = Vec::new();
     for cy in min_cy..=max_cy {
         for cx in min_cx..=max_cx {
             if let Some(kind) = world.expansion_encounter(cx, cy) {
                 expansion_pages.push((world.expansion_sites(cx, cy), kind));
             }
+            if let Some(town) = world.expansion_town(cx, cy) {
+                town_chunks.push((town, cx, cy));
+            }
         }
     }
-    for cy in min_cy..=max_cy {
-        for cx in min_cx..=max_cx {
-            let Some((sites, kind)) = expansion_pages.iter().find(|(sites, _)| {
-                sites.buildings.iter().any(|b| {
-                    b.entry.x.div_euclid(crate::CHUNK_SIZE) == cx
-                        && b.entry.y.div_euclid(crate::CHUNK_SIZE) == cy
-                })
-            }) else {
-                continue;
+    let mut seen_buildings = HashSet::new();
+    let expansion_buildings: Vec<_> = expansion_pages
+        .iter()
+        .flat_map(|(sites, kind)| sites.buildings.iter().map(move |b| (b, *kind)))
+        .filter(|(b, _)| intersects(b.min, b.max) && seen_buildings.insert((b.min, b.entry)))
+        .collect();
+    let mut seen_structures = HashSet::new();
+    let structures: Vec<_> = world
+        .fixture_plans_iter()
+        .flat_map(|plan| &plan.structures)
+        .chain(
+            town_chunks
+                .iter()
+                .flat_map(|(town, cx, cy)| town.chunk_sites(*cx, *cy).structures),
+        )
+        .filter(|s| intersects(s.bounds.min, s.bounds.max) && seen_structures.insert(s.id))
+        .collect();
+
+    let mut landmark_count = 0;
+    for l in world.landmarks().iter().filter(|l| in_page(l.entrance)) {
+        write_landmark(
+            &mut json,
+            &mut landmark_count,
+            landmark_name(l.kind),
+            l.entrance,
+        )
+        .ok()?;
+    }
+    for &(building, kind) in &expansion_buildings {
+        if in_page(building.entry) {
+            let name = if building.kind == BuildingKind::Hospital {
+                building.kind.name()
+            } else {
+                expansion_encounter_name(kind)
             };
-            for b in &sites.buildings {
-                if !in_page(b.entry) {
-                    continue;
-                }
-                if landmark_count > 0 {
-                    json.push(',');
-                }
-                landmark_count += 1;
-                write!(
-                    json,
-                    r#"{{"name":"{}","x":{},"y":{}}}"#,
-                    expansion_encounter_name(*kind),
-                    b.entry.x,
-                    b.entry.y
-                )
-                .ok()?;
-            }
+            write_landmark(&mut json, &mut landmark_count, name, building.entry).ok()?;
+        }
+    }
+    for structure in &structures {
+        if structure.archetype != "gas_canopy" && in_page(structure.front_door) {
+            write_landmark(
+                &mut json,
+                &mut landmark_count,
+                authored_name(structure),
+                structure.front_door,
+            )
+            .ok()?;
         }
     }
     json.push_str(r#"],"buildings":["#);
+    let starter_sites =
+        (origin_x < WORLD_SIZE && origin_y < WORLD_SIZE && end_x >= 0 && end_y >= 0)
+            .then(|| world.sites())
+            .flatten();
     let mut building_count = 0;
-    if let Some(sites) = world.sites() {
-        for b in sites.buildings.iter().filter(|b| {
-            b.max.x >= origin_x && b.min.x <= end_x && b.max.y >= origin_y && b.min.y <= end_y
-        }) {
-            if building_count > 0 {
-                json.push(',');
-            }
-            building_count += 1;
-            write_page_building(&mut json, b).ok()?;
-        }
+    for building in starter_sites
+        .into_iter()
+        .flat_map(|sites| &sites.buildings)
+        .filter(|b| intersects(b.min, b.max))
+        .chain(expansion_buildings.iter().map(|(b, _)| *b))
+    {
+        write_building(
+            &mut json,
+            &mut building_count,
+            SurveyBuilding::Legacy(building),
+        )
+        .ok()?;
     }
-    for (sites, _) in &expansion_pages {
-        for b in &sites.buildings {
-            if b.max.x < origin_x || b.min.x > end_x || b.max.y < origin_y || b.min.y > end_y {
-                continue;
-            }
-            if building_count > 0 {
-                json.push(',');
-            }
-            building_count += 1;
-            write_page_building(&mut json, b).ok()?;
-        }
+    for structure in structures {
+        write_building(
+            &mut json,
+            &mut building_count,
+            SurveyBuilding::Authored(structure, world.district_at(structure.front_door)?),
+        )
+        .ok()?;
     }
     json.push_str(r#"],"loot":["#);
     let mut loot_count = 0;
-    if let Some(sites) = world.sites() {
+    if let Some(sites) = starter_sites {
         for s in sites.loot.iter().filter(|s| in_page(s.position)) {
             if loot_count > 0 {
                 json.push(',');
@@ -352,7 +377,7 @@ pub fn county_survey_page_json(
     }
     json.push_str(r#"],"infected":["#);
     let mut infected_count = 0;
-    if let Some(sites) = world.sites() {
+    if let Some(sites) = starter_sites {
         for s in sites.infected.iter().filter(|s| in_page(s.position)) {
             if infected_count > 0 {
                 json.push(',');
@@ -387,36 +412,257 @@ pub fn county_survey_page_json(
     Some(json)
 }
 
-fn write_page_building(json: &mut String, b: &crate::Building) -> std::fmt::Result {
-    write!(
-        json,
-        r#"{{"name":"{}","district":"{}","x":{},"y":{},"w":{},"h":{},"floors":{},"entry":[{},{}],"material":"{:?}","upper":["#,
-        b.kind.name(),
-        district_key(b.district).1,
-        b.min.x,
-        b.min.y,
-        b.max.x - b.min.x + 1,
-        b.max.y - b.min.y + 1,
-        b.floors,
-        b.entry.x,
-        b.entry.y,
-        b.material
-    )?;
-    for floor in 1..b.floors {
-        if floor > 1 {
-            json.push(',');
+enum SurveyBuilding<'a> {
+    Legacy(&'a Building),
+    Authored(&'a PlacedStructure, District),
+}
+
+impl SurveyBuilding<'_> {
+    fn feature_at(&self, position: Position, floor: u8) -> Option<Feature> {
+        match self {
+            Self::Legacy(building) => building.feature_at(position, floor),
+            Self::Authored(structure, _) => structure
+                .cell_at_world(position, floor)
+                .map(|(cell, _)| cell.kind.to_feature(cell.material)),
         }
+    }
+
+    fn write_floor(&self, json: &mut String, min: Position, max: Position, floor: u8) {
         json.push('"');
-        for y in b.min.y..=b.max.y {
-            for x in b.min.x..=b.max.x {
+        for y in min.y..=max.y {
+            for x in min.x..=max.x {
                 json.push(
-                    b.feature_at(Position::new(x, y), floor)
-                        .map_or('.', |f| f.symbol()),
+                    self.feature_at(Position::new(x, y), floor)
+                        .map_or('.', |feature| feature.symbol()),
                 );
             }
         }
         json.push('"');
     }
-    json.push_str(r#"],"rooms":[]}"#);
+}
+
+fn write_building(
+    json: &mut String,
+    count: &mut usize,
+    building: SurveyBuilding<'_>,
+) -> std::fmt::Result {
+    let (name, district, min, max, floors, entry, material) = match building {
+        SurveyBuilding::Legacy(b) => (
+            b.kind.name(),
+            b.district,
+            b.min,
+            b.max,
+            b.floors,
+            b.entry,
+            b.material,
+        ),
+        SurveyBuilding::Authored(s, district) => {
+            let material = s
+                .world_cells()
+                .find(|(_, _, cell)| cell.kind == crate::BlueprintKind::ExteriorWall)
+                .or_else(|| s.world_cells().next())
+                .map_or(crate::action::Material::WoodSiding, |(_, _, cell)| {
+                    cell.material
+                });
+            (
+                authored_name(s),
+                district,
+                s.bounds.min,
+                s.bounds.max,
+                s.floors(),
+                s.front_door,
+                material,
+            )
+        }
+    };
+    if *count > 0 {
+        json.push(',');
+    }
+    *count += 1;
+    write!(
+        json,
+        r#"{{"name":{},"district":"{}","x":{},"y":{},"w":{},"h":{},"floors":{},"entry":[{},{}],"material":"{:?}","ground":"#,
+        serde_json::to_string(name).expect("building name"),
+        district_key(district).1,
+        min.x,
+        min.y,
+        max.x - min.x + 1,
+        max.y - min.y + 1,
+        floors,
+        entry.x,
+        entry.y,
+        material,
+    )?;
+    building.write_floor(json, min, max, 0);
+    json.push_str(r#","upper":["#);
+    for floor in 1..floors {
+        if floor > 1 {
+            json.push(',');
+        }
+        building.write_floor(json, min, max, floor);
+    }
+    json.push_str(r#"],"rooms":["#);
+    let mut count = 0;
+    match building {
+        SurveyBuilding::Legacy(b) => {
+            for room in &b.layout {
+                write_room(json, &mut count, room.kind, room.min, room.max, room.floor)?;
+            }
+        }
+        SurveyBuilding::Authored(s, _) => {
+            for room in &s.blueprint.rooms {
+                let mut cells = room
+                    .cells
+                    .iter()
+                    .map(|&cell| s.transform.local_to_world(cell));
+                let Some(first) = cells.next() else {
+                    continue;
+                };
+                let (min, max) = cells.fold((first, first), |(min, max), p| {
+                    (
+                        Position::new(min.x.min(p.x), min.y.min(p.y)),
+                        Position::new(max.x.max(p.x), max.y.max(p.y)),
+                    )
+                });
+                write_room(json, &mut count, room.kind, min, max, room.floor)?;
+            }
+        }
+    }
+    json.push_str("]}");
     Ok(())
+}
+
+fn write_room(
+    json: &mut String,
+    count: &mut usize,
+    kind: RoomKind,
+    min: Position,
+    max: Position,
+    floor: u8,
+) -> std::fmt::Result {
+    if *count > 0 {
+        json.push(',');
+    }
+    *count += 1;
+    write!(
+        json,
+        r#"{{"name":"{:?}","x":{},"y":{},"w":{},"h":{},"floor":{}}}"#,
+        kind,
+        min.x,
+        min.y,
+        max.x - min.x + 1,
+        max.y - min.y + 1,
+        floor,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    fn named<'a>(records: &'a Value, name: &str) -> &'a Value {
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    #[test]
+    fn starter_atlas_exposes_authored_structures_and_uncropped_plans() {
+        let seed = 7;
+        let full: Value = serde_json::from_str(&county_survey_json(seed)).unwrap();
+        let station = named(&full["buildings"], "Gas station");
+        assert_eq!(
+            named(&full["landmarks"], "Gas station")["x"],
+            station["entry"][0]
+        );
+        let canopy = named(&full["buildings"], "Fuel canopy");
+        assert_ne!(canopy["entry"], station["entry"]);
+        named(&full["buildings"], "Open-span grocery");
+        let colonial = full["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["name"].as_str().unwrap().starts_with("Colonial"))
+            .unwrap();
+        assert_eq!(colonial["upper"].as_array().unwrap().len(), 1);
+        named(&colonial["rooms"], "Kitchen");
+
+        let x = colonial["x"].as_i64().unwrap() as i32;
+        let y = colonial["y"].as_i64().unwrap() as i32;
+        let cropped: Value =
+            serde_json::from_str(&county_survey_page_json(seed, x, y, 1, 1).unwrap()).unwrap();
+        assert_eq!(
+            named(&cropped["buildings"], colonial["name"].as_str().unwrap()),
+            colonial,
+        );
+    }
+
+    #[test]
+    fn signed_atlas_deduplicates_town_structures_across_chunks() {
+        let seed = 7;
+        let world = World::new(seed);
+        let hospital = (-24..0)
+            .flat_map(|cy| (-24..0).map(move |cx| (cx, cy)))
+            .find_map(|(cx, cy)| {
+                world
+                    .expansion_sites(cx, cy)
+                    .buildings
+                    .into_iter()
+                    .find(|building| building.kind == BuildingKind::Hospital)
+            })
+            .expect("signed hospital in reference seed");
+        let town = world
+            .expansion_town(
+                hospital.entry.x.div_euclid(crate::CHUNK_SIZE),
+                hospital.entry.y.div_euclid(crate::CHUNK_SIZE),
+            )
+            .unwrap();
+        let station = town
+            .plans()
+            .flat_map(|plan| &plan.structures)
+            .find(|structure| structure.archetype == "gas_mart")
+            .unwrap();
+        let origin_x = hospital.min.x.min(station.bounds.min.x) - 1;
+        let origin_y = hospital.min.y.min(station.bounds.min.y) - 1;
+        let page: Value = serde_json::from_str(
+            &county_survey_page_json(seed, origin_x, origin_y, 128, 128).unwrap(),
+        )
+        .unwrap();
+        let entry = serde_json::json!([hospital.entry.x, hospital.entry.y]);
+        let buildings: Vec<_> = page["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["name"] == "Hospital" && b["entry"] == entry)
+            .collect();
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0]["floors"], hospital.floors);
+        named(&buildings[0]["rooms"], "Ward");
+        let pins = page["landmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["name"] == "Hospital" && l["x"] == entry[0] && l["y"] == entry[1])
+            .count();
+        assert_eq!(pins, 1);
+        let station_entry = serde_json::json!([station.front_door.x, station.front_door.y]);
+        let stations: Vec<_> = page["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["name"] == "Gas station" && b["entry"] == station_entry)
+            .collect();
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0]["district"], "Downtown");
+        assert!(page["landmarks"].as_array().unwrap().iter().any(|pin| {
+            pin["name"] == "Gas station"
+                && pin["x"] == station_entry[0]
+                && pin["y"] == station_entry[1]
+        }));
+    }
 }

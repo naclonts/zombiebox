@@ -907,27 +907,35 @@ impl CountyStage {
         if self.chunks.contains_key(&(cx, cy)) {
             return;
         }
-        let Some(sites) = world.chunk_sites(cx, cy) else {
-            return;
+        let town = world.expansion_town(cx, cy);
+        let (sites, fallback) = if let Some(town) = &town {
+            (town.chunk_sites(cx, cy), crate::Sites::default())
+        } else {
+            let Some(sites) = world.chunk_sites(cx, cy) else {
+                return;
+            };
+            (sites, world.expansion_sites(cx, cy))
         };
-        let expansion_sites = world.expansion_sites(cx, cy);
         let site_free = sites.buildings.is_empty()
             && sites.structures.is_empty()
             && sites.loot.is_empty()
             && sites.infected.is_empty()
-            && expansion_sites.buildings.is_empty()
-            && expansion_sites.loot.is_empty()
-            && expansion_sites.infected.is_empty();
-        let mut buildings: Vec<_> = sites.buildings.into_iter().map(|b| b.clone()).collect();
-        buildings.extend(expansion_sites.buildings.iter().cloned());
+            && fallback.buildings.is_empty()
+            && fallback.loot.is_empty()
+            && fallback.infected.is_empty();
+        let mut buildings: Vec<_> = sites.buildings.into_iter().cloned().collect();
+        buildings.extend(fallback.buildings);
         let mut infected_sites: Vec<_> = sites.infected.into_iter().copied().collect();
-        infected_sites.extend(expansion_sites.infected);
+        infected_sites.extend(fallback.infected);
 
         // Outdoor parked vehicles use the same stable anchor registry as interior
         // props and are registered by the chunk containing their minimum corner.
-        for plan in world.fixture_plans_iter() {
+        for plan in world
+            .fixture_plans_iter()
+            .chain(town.iter().flat_map(|town| town.plans()))
+        {
             for (slot, &(pos, facing)) in plan.outdoor.vehicle_slots.iter().enumerate() {
-                if pos.x / CHUNK_SIZE != cx || pos.y / CHUNK_SIZE != cy {
+                if pos.x.div_euclid(CHUNK_SIZE) != cx || pos.y.div_euclid(CHUNK_SIZE) != cy {
                     continue;
                 }
                 let span = crate::world::blueprint::world_span_for_facing(
@@ -3991,6 +3999,94 @@ mod tests {
                 .find_teleport_destination(&world, Tile3D::new(i32::MAX, 0, 0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn signed_town_streams_blueprints_and_hospital_state_across_chunk_seams() {
+        let seed = 7;
+        let world = World::new(seed);
+        let town = (-32..0)
+            .flat_map(|cy| (-32..32).map(move |cx| (cx, cy)))
+            .find_map(|(cx, cy)| world.expansion_town(cx, cy))
+            .expect("signed town");
+        let gas = town
+            .plans()
+            .find(|plan| plan.structures.iter().any(|s| s.archetype == "gas_mart"))
+            .unwrap();
+        let structures: Vec<_> = town.plans().flat_map(|plan| &plan.structures).collect();
+        let mut chunks: Vec<_> = town
+            .plans()
+            .flat_map(|plan| {
+                let min_x = plan.bounds.min.x.div_euclid(CHUNK_SIZE);
+                let max_x = plan.bounds.max.x.div_euclid(CHUNK_SIZE);
+                let min_y = plan.bounds.min.y.div_euclid(CHUNK_SIZE);
+                let max_y = plan.bounds.max.y.div_euclid(CHUNK_SIZE);
+                (min_y..=max_y).flat_map(move |cy| (min_x..=max_x).map(move |cx| (cx, cy)))
+            })
+            .collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        let (mut forward, _, _) = CountyStage::new(&world, seed);
+        let (mut reverse, _, _) = CountyStage::new(&world, seed);
+        for &(cx, cy) in &chunks {
+            forward.materialize_chunk(&world, cx, cy);
+        }
+        for &(cx, cy) in chunks.iter().rev() {
+            reverse.materialize_chunk(&world, cx, cy);
+        }
+        for structure in structures {
+            assert_eq!(
+                blueprint_snapshot(&forward, structure),
+                blueprint_snapshot(&reverse, structure)
+            );
+            assert_blueprint_door_sweep(&mut forward, structure);
+        }
+        for &(p, _) in &gas.outdoor.vehicle_slots {
+            assert_eq!(
+                forward
+                    .blueprint_prop_anchors()
+                    .iter()
+                    .filter(|anchor| anchor.id == PropId::Car && anchor.tile.pos() == p)
+                    .count(),
+                1
+            );
+        }
+
+        let (gas_cx, gas_cy) = (
+            gas.bounds.min.x.div_euclid(CHUNK_SIZE),
+            gas.bounds.min.y.div_euclid(CHUNK_SIZE),
+        );
+        let hospital = (gas_cy - 4..=gas_cy + 4)
+            .flat_map(|cy| (gas_cx - 6..=gas_cx + 6).map(move |cx| (cx, cy)))
+            .find_map(|(cx, cy)| town.chunk_sites(cx, cy).buildings.first().copied())
+            .expect("hospital in signed town");
+        let door = Tile3D::from_pos(hospital.entry, 0);
+        let mut active = Vec::new();
+        forward.sync_active_window(&world, hospital.entry, &mut active);
+        let cache = forward
+            .caches()
+            .iter()
+            .find(|cache| {
+                cache.pos.floor > 0
+                    && hospital
+                        .feature_at(cache.pos.pos(), cache.pos.floor)
+                        .is_some_and(|feature| {
+                            feature == Feature::Floor || feature == Feature::Door
+                        })
+            })
+            .expect("hospital upper floor cache")
+            .id;
+        assert_eq!(forward.toggle_door(door), Some(true));
+        assert!(forward.take_cache(cache).is_some());
+
+        forward.sync_active_window(&world, Position::new(900, -900), &mut active);
+        assert!(!forward.in_window(hospital.entry));
+        forward.sync_active_window(&world, hospital.entry, &mut active);
+        assert!(matches!(
+            forward.tile_kind(door),
+            TileKind::Door { open: true, .. }
+        ));
+        assert!(forward.take_cache(cache).is_none());
     }
 
     #[test]

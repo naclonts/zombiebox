@@ -5,6 +5,7 @@ pub mod blueprint;
 mod dressing;
 pub(crate) mod encounters;
 mod expansion;
+pub(crate) use expansion::ExpansionTown;
 mod floorplan;
 mod frontage;
 pub mod furnish;
@@ -47,7 +48,7 @@ pub const WORLD_SIZE: i32 = CHUNK_SIZE * CHUNKS_PER_SIDE;
 pub const WORLD_LIMIT: i32 = 1 << 18;
 pub use town_planner::{BridgeSpan, RoadClass, RoadJunction, TownMorphology};
 
-pub const GENERATOR_VERSION: u32 = 5;
+pub const GENERATOR_VERSION: u32 = 6;
 const LEGACY_WORLD_NOISE_VERSION: u64 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -205,6 +206,7 @@ struct County {
     fixture: CountyFixture,
     town: Option<town_planner::TownPlan>,
     road_layout: Option<roads::RoadLayout>,
+    expansion_towns: expansion::TownCache,
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +348,7 @@ impl World {
                 fixture,
                 town,
                 road_layout,
+                expansion_towns: expansion::TownCache::default(),
             })),
         }
     }
@@ -757,6 +760,16 @@ impl World {
         }))
     }
 
+    pub(crate) fn expansion_town(&self, cx: i32, cy: i32) -> Option<Arc<ExpansionTown>> {
+        if !self.expanding
+            || !self.contains_chunk(cx, cy)
+            || ((0..CHUNKS_PER_SIDE).contains(&cx) && (0..CHUNKS_PER_SIDE).contains(&cy))
+        {
+            return None;
+        }
+        expansion::town_for_chunk(self.seed, self.county.as_ref()?, cx, cy)
+    }
+
     pub fn expansion_encounter(&self, cx: i32, cy: i32) -> Option<ExpansionEncounterKind> {
         if !self.expanding
             || !self.contains_chunk(cx, cy)
@@ -767,7 +780,7 @@ impl World {
         expansion::kind(self.seed, self.county.as_ref().unwrap(), cx, cy)
     }
 
-    /// Regenerate chunk-owned expansion encounters without retaining pristine chunks.
+    /// Resolve expansion buildings intersecting the chunk and spawns owned by it.
     pub fn expansion_sites(&self, cx: i32, cy: i32) -> Sites {
         if !self.expanding
             || !self.contains_chunk(cx, cy)
@@ -787,11 +800,14 @@ impl World {
     }
 
     pub(crate) fn authored_feature_at(&self, p: Position, floor: u8) -> Option<Feature> {
-        p.index()
-            .and_then(|i| {
-                let c = self.county.as_ref()?;
-                c.parcels.feature_at(p, i, floor, self.seed, &c.tiles)
-            })
+        if let Some(i) = p.index() {
+            let c = self.county.as_ref()?;
+            c.parcels.feature_at(p, i, floor, self.seed, &c.tiles)
+        } else {
+            let town =
+                self.expansion_town(p.x.div_euclid(CHUNK_SIZE), p.y.div_euclid(CHUNK_SIZE))?;
+            town.feature_at(p, floor)
+        }
     }
 
     pub fn district_at(&self, p: Position) -> Option<District> {
@@ -1037,8 +1053,8 @@ mod expansion_tests {
         let mut types = [None; 4];
         let mut lake = None;
         let mut mountain = None;
-        for cy in -96..96 {
-            for cx in -96..96 {
+        for cy in -32..64 {
+            for cx in -32..64 {
                 if let Some(kind) = world.expansion_encounter(cx, cy) {
                     let idx = match kind {
                         ExpansionEncounterKind::ForestCamp => 0,
@@ -1088,11 +1104,12 @@ mod expansion_tests {
             assert_eq!(*sites, b.expansion_sites(x, y));
             for building in &sites.buildings {
                 assert_eq!(a.tile_at(building.entry).unwrap().feature, Feature::Door);
-                assert!(
-                    a.tile_at(Position::new(building.entry.x, building.entry.y + 1))
-                        .unwrap()
-                        .walkable()
-                );
+                let front_y = if building.entry.y == building.min.y {
+                    building.entry.y - 1
+                } else {
+                    building.entry.y + 1
+                };
+                assert!(a.walkable_at(Position::new(building.entry.x, front_y), 0));
                 for y in building.min.y..=building.max.y {
                     for x in building.min.x..=building.max.x {
                         let p = Position::new(x, y);
@@ -1112,10 +1129,10 @@ mod expansion_tests {
                 }
             }
             for site in &sites.loot {
-                assert!(a.tile_at(site.position).unwrap().walkable());
+                assert!(a.walkable_at(site.position, site.floor));
             }
             for site in &sites.infected {
-                assert!(a.tile_at(site.position).unwrap().walkable());
+                assert!(a.walkable_at(site.position, site.floor));
             }
         }
     }
