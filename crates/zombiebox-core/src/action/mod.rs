@@ -2094,21 +2094,18 @@ impl ActionGame {
         }
 
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
-        let county_siege = self.county_forts.siege_for_drops();
         if let Stage::County(county) = &mut self.stage {
             county.record_road_pack_losses(&self.monsters);
-            if self.fort_layout.is_some() || county_siege.is_some() {
-                for monster in self.monsters.iter().filter(|monster| {
-                    !monster.is_alive() && !monster.is_swelling()
-                        && county_siege.is_none_or(|siege| siege.contains_member(monster.id))
-                })
-                {
-                    county.drop_fort_ammo(self.seed, monster, |tile| {
-                        self.prop_tile_index
-                            .get(&tile)
-                            .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
-                    });
-                }
+            for monster in self
+                .monsters
+                .iter()
+                .filter(|monster| !monster.is_alive() && !monster.is_swelling())
+            {
+                county.drop_infected_ammo(self.seed, monster, |tile| {
+                    self.prop_tile_index
+                        .get(&tile)
+                        .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
+                });
             }
         }
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
