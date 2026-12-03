@@ -441,11 +441,9 @@ impl Population {
             return;
         };
         let id = GroupId::Scavengers(region);
-        let group_seed = crate::action::mix64(
-            world.seed() ^ ((region.x as u32 as u64) << 32 | region.y as u32 as u64),
-        );
+        let group_seed = region.scavenger_seed(world.seed());
         let roster_size = (3 + (group_seed % 4) as usize).min(home.shelter_slots.len());
-        let fort_site = plan_county_fort(world, region, home.shelter_slots[0], group_seed);
+        let fort_site = plan_county_fort(world, region, || Some(home.shelter_slots[0]));
         let roster = GroupRoster::new(id, roster_size, |id| {
             let slot = if let Some(site) = fort_site
                 && (id.slot == 0 || id.slot >= 3 || id.slot == 2 && roster_size == 3)

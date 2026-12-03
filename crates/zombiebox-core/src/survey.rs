@@ -1,5 +1,10 @@
 //! Shared field atlas payload used by the local web host and offline Android adapter.
-use crate::{District, GENERATOR_VERSION, Ground, LandmarkKind, Position, WORLD_SIZE, World};
+use crate::action::fort::plan_county_fort;
+use crate::action::groups::{REGION_SIDE_CHUNKS, RegionKey};
+use crate::world::scavengers::describe_region;
+use crate::{
+    CHUNK_SIZE, District, GENERATOR_VERSION, Ground, LandmarkKind, Position, WORLD_SIZE, World,
+};
 use std::fmt::Write;
 
 /// Maximum raster side returned by a bounded atlas request. Pages keep memory
@@ -57,6 +62,41 @@ fn expansion_encounter_name(kind: crate::ExpansionEncounterKind) -> &'static str
     }
 }
 
+fn write_fort_landmarks(
+    json: &mut String,
+    world: &World,
+    min: Position,
+    max: Position,
+    mut landmark_count: usize,
+) -> std::fmt::Result {
+    let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
+    for y in min.y.div_euclid(side)..=max.y.div_euclid(side) {
+        for x in min.x.div_euclid(side)..=max.x.div_euclid(side) {
+            let region = RegionKey { x, y };
+            let Some(site) = plan_county_fort(world, region, || {
+                let plan = describe_region(world, region);
+                plan.home.map(|home| home.shelter_slots[0])
+            }) else {
+                continue;
+            };
+            let entry = site.atlas_entry();
+            if !(min.x..=max.x).contains(&entry.x) || !(min.y..=max.y).contains(&entry.y) {
+                continue;
+            }
+            if landmark_count > 0 {
+                json.push(',');
+            }
+            landmark_count += 1;
+            write!(
+                json,
+                r#"{{"name":"Scavenger fort","x":{},"y":{}}}"#,
+                entry.x, entry.y
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Generate an ASCII JSON survey for a full unsigned 64-bit seed. Maps use
 /// one character per tile, in row-major order, to keep phone memory use small.
 pub fn county_survey_json(seed: u64) -> String {
@@ -99,6 +139,14 @@ pub fn county_survey_json(seed: u64) -> String {
         )
         .unwrap();
     }
+    write_fort_landmarks(
+        &mut json,
+        &world,
+        Position::new(0, 0),
+        Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1),
+        world.landmarks().len(),
+    )
+    .unwrap();
     json.push_str(r#"],"buildings":["#);
     for (i, b) in sites.buildings.iter().enumerate() {
         if i > 0 {
@@ -286,6 +334,14 @@ pub fn county_survey_page_json(
             }
         }
     }
+    write_fort_landmarks(
+        &mut json,
+        &world,
+        Position::new(origin_x, origin_y),
+        Position::new(end_x, end_y),
+        landmark_count,
+    )
+    .ok()?;
     json.push_str(r#"],"buildings":["#);
     let mut building_count = 0;
     if let Some(sites) = world.sites() {
@@ -419,4 +475,52 @@ fn write_page_building(json: &mut String, b: &crate::Building) -> std::fmt::Resu
     }
     json.push_str(r#"],"rooms":[]}"#);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{ActionGame, Tile3D};
+
+    fn fort_entries(survey: &str) -> Vec<Position> {
+        let survey: serde_json::Value = serde_json::from_str(survey).unwrap();
+        survey["landmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|landmark| landmark["name"] == "Scavenger fort")
+            .map(|landmark| {
+                Position::new(
+                    landmark["x"].as_i64().unwrap() as i32,
+                    landmark["y"].as_i64().unwrap() as i32,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn starter_overview_and_page_show_the_same_fort() {
+        let seed = 1;
+        let entry = Position::new(396, 229);
+        assert!(fort_entries(&county_survey_json(seed)).contains(&entry));
+        let one_cell_page = county_survey_page_json(seed, entry.x, entry.y, 1, 1).unwrap();
+        assert_eq!(fort_entries(&one_cell_page), [entry]);
+        let adjacent_page = county_survey_page_json(seed, entry.x + 1, entry.y, 1, 1).unwrap();
+        assert!(fort_entries(&adjacent_page).is_empty());
+    }
+
+    #[test]
+    fn signed_survey_fort_marker_deploys_to_the_real_north_gate() {
+        let page = county_survey_page_json(42, -128, -128, 128, 128).unwrap();
+        let entries = fort_entries(&page);
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0];
+        let target = Tile3D::from_pos(entry, 0);
+        let mut game = ActionGame::county(42);
+        assert_eq!(game.deploy(target), Some(target));
+        assert!(game.buildings().iter().any(|building| {
+            building.name == "Fort Perimeter"
+                && building.front_door == Position::new(entry.x, entry.y + 1)
+        }));
+    }
 }

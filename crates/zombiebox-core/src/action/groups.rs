@@ -22,6 +22,10 @@ impl RegionKey {
             y: cy.div_euclid(REGION_SIDE_CHUNKS),
         }
     }
+
+    pub(crate) fn scavenger_seed(self, world_seed: u64) -> u64 {
+        super::mix64(world_seed ^ ((self.x as u32 as u64) << 32 | self.y as u32 as u64))
+    }
 }
 
 /// A seed-local identity whose domain distinguishes different group types.

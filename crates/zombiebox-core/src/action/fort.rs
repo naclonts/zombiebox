@@ -437,7 +437,7 @@ impl FortBlueprint {
             FortGate {
                 side: CardinalSide::North,
                 door: Tile3D::new(ox + half, oy, 0),
-                outside_apron: Tile3D::new(ox + half, oy - 1, 0),
+                outside_apron: north_gate_apron(origin),
                 inside_apron: Tile3D::new(ox + half, oy + 1, 0),
             },
             FortGate {
@@ -773,7 +773,7 @@ pub fn stamp_fort(
 
 /// Generation-only site coordinates, calculated with the resident population.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CountyFortSite {
+pub(crate) struct CountyFortSite {
     pub origin: Position,
     pub foundation_z: f32,
 }
@@ -793,20 +793,30 @@ impl CountyFortSite {
         ][ordinal % 4];
         Tile3D::new(self.origin.x + dx, self.origin.y + dy, 0)
     }
+
+    pub(crate) fn atlas_entry(self) -> Position {
+        north_gate_apron(self.origin).pos()
+    }
+}
+
+fn north_gate_apron(origin: Position) -> Tile3D {
+    Tile3D::new(origin.x + FORT_SIZE / 2, origin.y - 1, 0)
 }
 
 /// Select one compound near a scavenger home in a subset of county regions.
-pub(super) fn plan_county_fort(
+/// Resolve the home only for a region eligible to host a fort.
+pub(crate) fn plan_county_fort(
     world: &World,
     region: RegionKey,
-    home: Tile3D,
-    region_seed: u64,
+    home: impl FnOnce() -> Option<Tile3D>,
 ) -> Option<CountyFortSite> {
     let wake = world.wake_position();
     let starter = RegionKey::from_chunk(wake.x.div_euclid(CHUNK_SIZE), wake.y.div_euclid(CHUNK_SIZE));
+    let region_seed = region.scavenger_seed(world.seed());
     if region != starter && !super::mix64(region_seed ^ 0x666f_7274_7369_7465).is_multiple_of(3) {
         return None;
     }
+    let home = home()?;
     let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
     let region_x = region.x * side;
     let region_y = region.y * side;
