@@ -302,6 +302,8 @@ impl ZbAction {
                 let look = Some(LookInput {
                     delta: Vec2::ZERO,
                     stick: Vec2::new(input.aim_x, -input.aim_y),
+                    aim_origin_offset: Some(camera.direct_aim_origin_offset()),
+                    pitch_limits: Some(camera.sim_pitch_limits()),
                 });
                 (movement, None, look)
             }

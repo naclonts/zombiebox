@@ -185,13 +185,17 @@ pub struct CameraConfig {
     pub orbit_focus_height: f32,
     pub orbit_fov_y: f32,
 
-    // Chase preset (perspective, aligned to the building floor height)
+    // Chase preset (on-foot over-the-shoulder TPS vs mounted centered vehicle chase)
     pub chase_pitch: f32,
     pub chase_distance: f32,
     pub chase_focus_height: f32,
+    pub chase_shoulder_offset: f32,
     pub chase_fov_y: f32,
     pub chase_min_pitch: f32,
     pub chase_max_pitch: f32,
+    pub chase_mounted_pitch: f32,
+    pub chase_mounted_distance: f32,
+    pub chase_mounted_focus_height: f32,
 
     // Conventional first/third-person look input
     pub look_yaw_speed: f32,
@@ -246,12 +250,16 @@ impl Default for CameraConfig {
             orbit_focus_height: 0.75,
             orbit_fov_y: 50.0_f32.to_radians(),
 
-            chase_pitch: 0.42,
-            chase_distance: 6.5,
-            chase_focus_height: 0.85,
+            chase_pitch: 0.05,
+            chase_distance: 2.7,
+            chase_focus_height: 0.94,
+            chase_shoulder_offset: 0.44,
             chase_fov_y: 55.0_f32.to_radians(),
-            chase_min_pitch: 0.0,
-            chase_max_pitch: 1.30,
+            chase_min_pitch: -1.15,
+            chase_max_pitch: 1.25,
+            chase_mounted_pitch: 0.42,
+            chase_mounted_distance: 6.5,
+            chase_mounted_focus_height: 0.85,
 
             look_yaw_speed: DEFAULT_LOOK_YAW_SPEED,
             look_pitch_speed: DEFAULT_LOOK_PITCH_SPEED,
@@ -720,7 +728,9 @@ pub struct CameraRig {
     orbit_distance: f32,
 
     obstruction_distance: Option<f32>,
+    shoulder_obstruction_distance: Option<f32>,
     chase_boom_distance: Option<f32>,
+    chase_shoulder_distance: Option<f32>,
     shake_amplitude: f32,
     shake_clock_s: f32,
 }
@@ -751,7 +761,9 @@ impl CameraRig {
             orbit_pitch: config.orbit_default_pitch,
             orbit_distance: config.orbit_default_distance,
             obstruction_distance: None,
+            shoulder_obstruction_distance: None,
             chase_boom_distance: None,
+            chase_shoulder_distance: None,
             shake_amplitude: 0.0,
             shake_clock_s: 0.0,
         }
@@ -768,7 +780,11 @@ impl CameraRig {
         if changed {
             match mode {
                 CameraMode::Chase => {
-                    self.view_pitch = self.config.chase_pitch;
+                    self.view_pitch = if self.mounted_view_mode.is_some() {
+                        self.config.chase_mounted_pitch
+                    } else {
+                        self.config.chase_pitch
+                    };
                     self.view_yaw_initialized = false;
                 }
                 CameraMode::FirstPerson => {
@@ -779,8 +795,10 @@ impl CameraRig {
             }
         }
         self.obstruction_distance = None;
+        self.shoulder_obstruction_distance = None;
         if changed {
             self.chase_boom_distance = None;
+            self.chase_shoulder_distance = None;
         }
     }
 
@@ -838,7 +856,9 @@ impl CameraRig {
         self.view_yaw_initialized = false;
         self.shake_amplitude = 0.0;
         self.obstruction_distance = None;
+        self.shoulder_obstruction_distance = None;
         self.chase_boom_distance = None;
+        self.chase_shoulder_distance = None;
     }
 
     /// Snaps the Chase/FirstPerson view yaw to the actor heading (`renderer yaw = heading + π`).
@@ -962,14 +982,93 @@ impl CameraRig {
         self.view_pitch = self.config.first_person_default_pitch;
     }
 
+    /// Pitch limits in simulation radians (`+` = up, `-` = down) matching the active camera mode.
+    #[must_use]
+    pub fn sim_pitch_limits(&self) -> (f32, f32) {
+        let (min_cam, max_cam) = self.pitch_limits();
+        (-max_cam, -min_cam)
+    }
+
+    #[must_use]
+    pub fn chase_desired_distance(&self) -> f32 {
+        if self.mounted_view_mode.is_some() {
+            self.config.chase_mounted_distance
+        } else {
+            self.config.chase_distance
+        }
+    }
+
+    #[must_use]
+    pub fn chase_desired_focus_height(&self) -> f32 {
+        if self.mounted_view_mode.is_some() {
+            self.config.chase_mounted_focus_height
+        } else {
+            self.config.chase_focus_height
+        }
+    }
+
+    #[must_use]
+    pub fn chase_desired_shoulder_offset(&self) -> f32 {
+        if self.mounted_view_mode.is_some() {
+            0.0
+        } else {
+            self.config.chase_shoulder_offset.max(0.0)
+        }
+    }
+
+    /// Unoffset survivor/vehicle focal center in renderer `(X, Y, Z)` space before any OTS shoulder shift.
+    #[must_use]
+    pub fn chase_anchor_center(&self) -> Vec3 {
+        sim_to_render_point(
+            self.anchor_sim + SimVec3::new(0.0, 0.0, self.chase_desired_focus_height()),
+        )
+    }
+
+    /// Screen-center crosshair ray origin `(right_offset, height_z)` in player-local
+    /// horizontal-right & world-up coordinates for zero-lag simulation aim convergence.
+    #[must_use]
+    pub fn direct_aim_origin_offset(&self) -> SimVec2 {
+        match self.mode {
+            CameraMode::Chase => {
+                let desired = self.chase_desired_shoulder_offset();
+                let shoulder = self
+                    .chase_shoulder_distance
+                    .or(self.shoulder_obstruction_distance)
+                    .map_or(desired, |d| desired.min(d.max(0.0)));
+                SimVec2::new(shoulder, self.chase_desired_focus_height())
+            }
+            _ => SimVec2::new(0.0, self.config.first_person_eye_height),
+        }
+    }
+
     /// Optional camera collision distance override for `Orbit`/`Chase` (`T09` obstruction solver).
     pub fn set_obstruction_distance(&mut self, max_distance: Option<f32>) {
         self.obstruction_distance = max_distance.filter(|d| d.is_finite() && *d >= 0.0);
     }
 
+    /// Optional lateral shoulder collision override for on-foot over-the-shoulder `Chase`.
+    pub fn set_shoulder_obstruction_distance(&mut self, max_distance: Option<f32>) {
+        self.shoulder_obstruction_distance = max_distance.filter(|d| d.is_finite() && *d >= 0.0);
+    }
+
+    /// Retract lateral shoulder offset immediately when obstructed, then ease back out (`0.25s` halflife).
+    pub fn update_chase_shoulder_obstruction(&mut self, limit: f32, dt: f32) -> f32 {
+        let desired = self.chase_desired_shoulder_offset();
+        let limit = limit.clamp(0.0, desired);
+        let previous = self.chase_shoulder_distance.unwrap_or(limit);
+        let distance = if limit <= previous {
+            limit
+        } else {
+            previous + (limit - previous) * damp_factor(dt.clamp(0.0, 0.1), 0.25)
+        };
+        self.chase_shoulder_distance = Some(distance);
+        self.set_shoulder_obstruction_distance(Some(distance));
+        distance
+    }
+
     /// Retract immediately when obstructed, then ease back out as space opens.
     pub fn update_chase_obstruction(&mut self, limit: f32, dt: f32) {
-        let limit = limit.clamp(0.0, self.config.chase_distance);
+        let limit = limit.clamp(0.0, self.chase_desired_distance());
         let previous = self.chase_boom_distance.unwrap_or(limit);
         let distance = if limit <= previous {
             limit
@@ -1006,9 +1105,14 @@ impl CameraRig {
         } else {
             0.0
         };
+        let was_mounted = self.mounted_view_mode.is_some();
         let mounted_view_mode = mounted.then_some(self.mode);
         let entered_mounted_view = mounted && self.mounted_view_mode != mounted_view_mode;
         self.mounted_view_mode = mounted_view_mode;
+        if was_mounted != mounted {
+            self.chase_boom_distance = None;
+            self.chase_shoulder_distance = None;
+        }
         if target.heading.is_finite() {
             self.last_target_heading = target.heading;
         }
@@ -1049,7 +1153,7 @@ impl CameraRig {
                 );
             }
             if mounted_chase {
-                self.view_pitch = self.config.chase_pitch;
+                self.view_pitch = self.config.chase_mounted_pitch;
             } else if mounted_first_person {
                 self.view_pitch = self.config.first_person_default_pitch;
             }
@@ -1255,10 +1359,13 @@ impl CameraRig {
                     .view_pitch
                     .clamp(self.config.chase_min_pitch, self.config.chase_max_pitch);
                 let (right, up, forward) = basis_from_yaw_pitch(yaw, pitch);
-                let focus = sim_to_render_point(
-                    self.anchor_sim + SimVec3::new(0.0, 0.0, self.config.chase_focus_height),
-                );
-                let dist = self.config.chase_distance;
+                let anchor_center = self.chase_anchor_center();
+                let desired_shoulder = self.chase_desired_shoulder_offset();
+                let eff_shoulder = self
+                    .shoulder_obstruction_distance
+                    .map_or(desired_shoulder, |obs| desired_shoulder.min(obs.max(0.0)));
+                let focus = anchor_center + right * eff_shoulder;
+                let dist = self.chase_desired_distance();
                 let eff_dist = self
                     .obstruction_distance
                     .map_or(dist, |obs| dist.min(obs.max(0.0)));
@@ -1384,26 +1491,115 @@ mod tests {
         let _ = rig.update(target, 0.016);
         target.position = SimVec3::new(1.0, 2.0, 0.2);
         let frame = rig.update(target, 0.016);
-        let focus = crate::coords::render_to_sim_point(frame.focus);
+        let anchor = crate::coords::render_to_sim_point(rig.chase_anchor_center());
         assert!(
-            (focus - (target.position + SimVec3::new(0.0, 0.0, rig.config.chase_focus_height)))
+            (anchor - (target.position + SimVec3::new(0.0, 0.0, rig.config.chase_focus_height)))
                 .length()
                 < 1e-5
         );
+        // On-foot Chase shifts focus to the right shoulder so the survivor sits left of center.
+        let expected_focus = rig.chase_anchor_center() + frame.right * rig.config.chase_shoulder_offset;
+        assert!(frame.focus.distance(expected_focus) < 1e-5);
+        let survivor_px = frame.project_to_screen(rig.chase_anchor_center()).unwrap();
+        assert!(survivor_px.px.x < frame.viewport_size.x as f32 * 0.5);
+        assert!(
+            (rig.direct_aim_origin_offset()
+                - SimVec2::new(rig.config.chase_shoulder_offset, rig.config.chase_focus_height))
+            .length()
+                < 1e-5
+        );
+
+        let anchor_before_turn = rig.chase_anchor_center();
         rig.adjust_first_person_look(0.8, 0.0);
         let turned = rig.update(target, 0.016);
-        assert!(turned.focus.distance(frame.focus) < 1e-5);
+        assert!(rig.chase_anchor_center().distance(anchor_before_turn) < 1e-5);
+        assert!(
+            turned
+                .focus
+                .distance(anchor_before_turn + turned.right * rig.config.chase_shoulder_offset)
+                < 1e-5
+        );
 
+        // Stage 1 lateral shoulder sweep: instant retract, smooth ease-out, snap on teleport.
+        let retracted_shoulder = rig.update_chase_shoulder_obstruction(0.10, 0.016);
+        assert!((retracted_shoulder - 0.10).abs() < 1e-5);
+        assert!((rig.direct_aim_origin_offset().x - 0.10).abs() < 1e-5);
+        let eased_shoulder =
+            rig.update_chase_shoulder_obstruction(rig.config.chase_shoulder_offset, 0.016);
+        assert!(eased_shoulder > 0.10 && eased_shoulder < rig.config.chase_shoulder_offset);
+        assert!(
+            (rig.update_chase_shoulder_obstruction(0.05, 0.016) - 0.05).abs() < 1e-5
+        );
+
+        // Stage 2 boom sweep: instant retract, smooth ease-out up to on-foot chase_distance, snap on teleport.
+        let max_boom = rig.config.chase_distance;
         rig.update_chase_obstruction(0.05, 0.016);
         assert!((rig.current_frame().eye.distance(rig.current_frame().focus) - 0.05).abs() < 1e-5);
-        rig.update_chase_obstruction(6.5, 0.016);
+        rig.update_chase_obstruction(max_boom, 0.016);
         let extended = rig.current_frame().eye.distance(rig.current_frame().focus);
-        assert!(extended > 0.05 && extended < 6.5);
+        assert!(extended > 0.05 && extended < max_boom);
         rig.update_chase_obstruction(0.02, 0.016);
         assert!((rig.current_frame().eye.distance(rig.current_frame().focus) - 0.02).abs() < 1e-5);
         rig.notify_teleport();
-        rig.update_chase_obstruction(6.5, 0.016);
-        assert!((rig.current_frame().eye.distance(rig.current_frame().focus) - 6.5).abs() < 1e-5);
+        rig.update_chase_shoulder_obstruction(rig.config.chase_shoulder_offset, 0.016);
+        rig.update_chase_obstruction(max_boom, 0.016);
+        assert!(
+            (rig.current_frame().eye.distance(rig.current_frame().focus) - max_boom).abs() < 1e-5
+        );
+        assert!(
+            (rig.direct_aim_origin_offset().x - rig.config.chase_shoulder_offset).abs() < 1e-5
+        );
+    }
+
+    #[test]
+    fn chase_upward_pitch_and_mounted_framing_split() {
+        let target = CameraTarget {
+            position: SimVec3::new(10.0, 10.0, 0.0),
+            heading: 0.0,
+            aim: sim_vec2_from_heading(0.0),
+            ..CameraTarget::default()
+        };
+        let mut rig = CameraRig::new(1280, 720);
+        rig.set_mode(CameraMode::Chase);
+        let _ = rig.update(target, 0.016);
+
+        // Upward pitch (negative camera pitch) is allowed down to chase_min_pitch (-1.15).
+        assert_eq!(
+            rig.sim_pitch_limits(),
+            (-rig.config.chase_max_pitch, -rig.config.chase_min_pitch)
+        );
+        rig.set_authoritative_look(PI, -2.0);
+        let up = rig.current_frame();
+        assert!((up.pitch - rig.config.chase_min_pitch).abs() < 1e-5);
+        assert!(up.forward.y > 0.85, "expected upward look, got {:?}", up.forward);
+
+        rig.set_authoritative_look(PI, 2.0);
+        let down = rig.current_frame();
+        assert!((down.pitch - rig.config.chase_max_pitch).abs() < 1e-5);
+        assert!(down.forward.y < -0.9);
+
+        // Mounted Chase switches to centered, pulled-back motorcycle framing.
+        let mounted = rig.update_mounted(target, 0.016);
+        assert!((mounted.pitch - rig.config.chase_mounted_pitch).abs() < 1e-5);
+        assert!(
+            (mounted.eye.distance(mounted.focus) - rig.config.chase_mounted_distance).abs() < 1e-5
+        );
+        assert!(mounted.focus.distance(rig.chase_anchor_center()) < 1e-5);
+        assert!(
+            (crate::coords::render_to_sim_point(mounted.focus).z
+                - rig.config.chase_mounted_focus_height)
+                .abs()
+                < 1e-5
+        );
+
+        // Dismounting restores on-foot OTS Chase framing.
+        let on_foot = rig.update(target, 0.016);
+        assert!((on_foot.eye.distance(on_foot.focus) - rig.config.chase_distance).abs() < 1e-5);
+        assert!(
+            (on_foot.focus.distance(rig.chase_anchor_center()) - rig.config.chase_shoulder_offset)
+                .abs()
+                < 1e-5
+        );
     }
 
     #[test]
@@ -1681,15 +1877,22 @@ mod tests {
             let quiet = frame.map_stick_to_world(SimVec2::new(0.3, -0.4));
             assert!((quiet.length() - 0.5).abs() < 1e-5);
 
-            let ref_sim = if mode == CameraMode::FirstPerson {
-                let fwd = sim_vec2_from_heading(heading);
-                SimVec3::new(
-                    target.position.x + fwd.x * 4.0,
-                    target.position.y + fwd.y * 4.0,
-                    0.0,
-                )
-            } else {
-                target.position
+            let ref_sim = match mode {
+                CameraMode::FirstPerson => {
+                    let fwd = sim_vec2_from_heading(heading);
+                    SimVec3::new(
+                        target.position.x + fwd.x * 4.0,
+                        target.position.y + fwd.y * 4.0,
+                        0.0,
+                    )
+                }
+                CameraMode::Chase => {
+                    // Use the ground point on the OTS camera's horizontal optical axis so
+                    // forward/backward steps have zero perspective parallax in screen X.
+                    let focus_sim = render_to_sim_point(frame.focus);
+                    SimVec3::new(focus_sim.x, focus_sim.y, 0.0)
+                }
+                _ => target.position,
             };
             let base_px = frame.project_sim_to_screen(ref_sim).unwrap().px;
 

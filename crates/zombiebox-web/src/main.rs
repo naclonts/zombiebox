@@ -204,6 +204,14 @@ impl ActionSession {
             .renderer
             .as_ref()
             .and_then(|r| r.camera().audio_screen_right());
+        let aim_origin_offset = self
+            .renderer
+            .as_ref()
+            .map(|r| r.camera().direct_aim_origin_offset());
+        let pitch_limits = self
+            .renderer
+            .as_ref()
+            .map(|r| r.camera().sim_pitch_limits());
 
         while self.partial_tick >= TICK_UNIT {
             self.partial_tick -= TICK_UNIT;
@@ -216,6 +224,8 @@ impl ActionSession {
             let look = self.look_stick.map(|stick| LookInput {
                 delta: mem::replace(&mut self.pending_look_delta, Vec2::ZERO),
                 stick,
+                aim_origin_offset,
+                pitch_limits,
             });
 
             let mode_before = self.game.control_mode();
