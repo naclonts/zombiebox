@@ -30,7 +30,7 @@ pub(super) const PORCH_LIGHT_INTENSITY: u8 = 125;
 pub(super) const WINDOW_LIGHT_TRANSMIT: f32 = 0.85;
 pub(super) const TREE_LIGHT_TRANSMIT: f32 = 0.65;
 /// Tile-reveal/sight radius in world units
-pub(super) const VISIBILITY_RANGE: f32 = 56.0;
+pub const VISIBILITY_RANGE: f32 = 56.0;
 pub(super) const MAX_DYNAMIC_FLASHES: usize = 32;
 
 mod roster;
@@ -1668,16 +1668,7 @@ impl ResidentialBlock {
         if !(0..BLOCK_WIDTH as i32).contains(&lx) || !(0..BLOCK_HEIGHT as i32).contains(&ly) {
             return true;
         }
-        matches!(
-            self.cell_at(lx as usize, ly as usize, fl).kind,
-            TileKind::ExteriorWall
-                | TileKind::InteriorWall
-                | TileKind::Pillar
-                | TileKind::Door { open: false, .. }
-                | TileKind::GarageDoor { open: false, .. }
-                | TileKind::Prop(PropKind::Shed)
-                | TileKind::Prop(PropKind::BirchTree)
-        )
+        is_los_opaque_kind(self.cell_at(lx as usize, ly as usize, fl).kind)
     }
 
     fn trace_grid_dda<F>(&self, from: Vec2, to: Vec2, visit: F) -> bool
@@ -2167,7 +2158,6 @@ pub(super) fn is_los_opaque_kind(kind: TileKind) -> bool {
             | TileKind::Door { open: false, .. }
             | TileKind::GarageDoor { open: false, .. }
             | TileKind::Prop(PropKind::Shed)
-            | TileKind::Prop(PropKind::BirchTree)
     )
 }
 
@@ -3048,5 +3038,19 @@ mod tests {
             pos.y,
             door_pos.y
         );
+    }
+
+    #[test]
+    fn birch_tree_does_not_block_2d_los() {
+        assert!(!is_los_opaque_kind(TileKind::Prop(PropKind::BirchTree)));
+        assert!(is_los_opaque_kind(TileKind::ExteriorWall));
+        assert!(is_los_opaque_kind(TileKind::Door {
+            open: false,
+            exterior: true,
+        }));
+        assert!(!is_los_opaque_kind(TileKind::Door {
+            open: true,
+            exterior: true,
+        }));
     }
 }

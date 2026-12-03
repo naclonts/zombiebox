@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use zombiebox_core::spatial::SpatialWorld;
 
 use zombiebox_core::{
-    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Floor, MonsterView, Position,
-    Tile3D, TileKind, TileVisibility, Vec2 as SimVec2,
+    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Position, Tile3D, TileKind,
+    TileVisibility, VISIBILITY_RANGE, Vec2 as SimVec2, Vec3 as SimVec3,
 };
 
 use crate::camera::CameraFrame;
@@ -26,34 +26,58 @@ pub use snapshot::{
 
 pub const CUTAWAY_FADE_S: f32 = 0.16;
 
-pub(crate) fn cross_floor_sight_candidate(
-    game: &ActionGame,
-    visibility: &LocalVisibilityGrid,
-    position: SimVec2,
-    floor: Floor,
-) -> bool {
-    const STAIR_SIGHT_RANGE_SQUARED: f32 = 12.0 * 12.0;
-    let viewer = game.player_pose();
-    viewer.floor.abs_diff(floor) == 1
-        && (position - viewer.position).length_squared() <= STAIR_SIGHT_RANGE_SQUARED
-        && visibility
-            .sample(Tile3D::from_vec2(position, floor))
-            .is_some_and(|cell| cell.visibility != TileVisibility::Visible)
+const ACTOR_CHEST_HEIGHT: f32 = 0.55;
+const ACTOR_HEAD_HEIGHT: f32 = 0.85;
+const ACTOR_SHOULDER_OFFSET: f32 = 0.20;
+
+/// Unified 3D geometric line-of-sight check from the player's eye to a world point,
+/// capped at [`VISIBILITY_RANGE`] and shared across all camera modes.
+pub(crate) fn point_has_line_of_sight(game: &ActionGame, point: SimVec3) -> bool {
+    let viewer = game.player_eye_position();
+    let horiz = point.xy() - viewer.xy();
+    if horiz.length_squared() > VISIBILITY_RANGE * VISIBILITY_RANGE {
+        return false;
+    }
+    game.has_line_of_sight_to_point(point)
 }
 
-fn cross_floor_monster_visible(
-    game: &ActionGame,
-    visibility: &LocalVisibilityGrid,
-    monster: &MonsterView,
-) -> bool {
-    if !cross_floor_sight_candidate(game, visibility, monster.pos, monster.floor) {
+/// Unified 3D geometric line-of-sight check for an actor standing at `foot` (`+z` up).
+///
+/// Samples torso, head, and left/right shoulder offsets in priority order so narrow
+/// window jambs, Keep embrasure piers, or thin birch tree trunks do not falsely hide
+/// a visibly peeking actor while solid walls, closed doors, and floor slabs still occlude.
+pub(crate) fn actor_has_line_of_sight(game: &ActionGame, foot: SimVec3) -> bool {
+    let viewer = game.player_eye_position();
+    let horiz = foot.xy() - viewer.xy();
+    let horiz_sq = horiz.length_squared();
+    if horiz_sq > VISIBILITY_RANGE * VISIBILITY_RANGE {
         return false;
     }
 
-    // An actor can be visible through a stair opening before its foot reaches the next floor.
-    // Sample the actual body so the floor, railings, and walls can still occlude it.
-    let torso = monster.body.position + (monster.eye_pos - monster.body.position) * 0.55;
-    game.has_line_of_sight_to_point(monster.eye_pos) || game.has_line_of_sight_to_point(torso)
+    let chest = foot.with_z(foot.z + ACTOR_CHEST_HEIGHT);
+    if game.has_line_of_sight_to_point(chest) {
+        return true;
+    }
+
+    let head = foot.with_z(foot.z + ACTOR_HEAD_HEIGHT);
+    if game.has_line_of_sight_to_point(head) {
+        return true;
+    }
+
+    if horiz_sq > 1e-6 {
+        let inv_len = horiz_sq.sqrt().recip();
+        let perp = SimVec2::new(-horiz.y * inv_len, horiz.x * inv_len) * ACTOR_SHOULDER_OFFSET;
+        let left_shoulder = SimVec3::new(chest.x + perp.x, chest.y + perp.y, chest.z);
+        if game.has_line_of_sight_to_point(left_shoulder) {
+            return true;
+        }
+        let right_shoulder = SimVec3::new(chest.x - perp.x, chest.y - perp.y, chest.z);
+        if game.has_line_of_sight_to_point(right_shoulder) {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,10 +478,18 @@ impl SceneManager {
         };
 
         let monsters = game.monster_views();
-        let cross_floor_visible_monsters = monsters
+        let visible_monsters = monsters
             .iter()
-            .filter(|monster| cross_floor_monster_visible(game, &local_visibility, monster))
+            .filter(|monster| actor_has_line_of_sight(game, monster.body.position))
             .map(|monster| monster.id)
+            .collect();
+        let survivors = game.survivor_views();
+        let visible_survivors = survivors
+            .iter()
+            .filter(|survivor| {
+                actor_has_line_of_sight(game, survivor.pose.position.extend(survivor.base_z))
+            })
+            .map(|survivor| survivor.id)
             .collect();
 
         let dynamic = DynamicSceneState {
@@ -478,8 +510,9 @@ impl SceneManager {
             vehicles: game.vehicle_views().collect(),
             mounted_vehicle: game.mounted_vehicle(),
             monsters,
-            cross_floor_visible_monsters,
-            survivors: game.survivor_views(),
+            visible_monsters,
+            survivors,
+            visible_survivors,
             projectiles: game.projectiles(),
             caches,
             props,
@@ -570,7 +603,7 @@ mod tests {
     use super::*;
     use crate::camera::{CameraMode, CameraRig, CameraTarget};
     use crate::coords::tile_local_in_chunk;
-    use zombiebox_core::{ActionInput, DamageKind, InteractPrompt, Weapon};
+    use zombiebox_core::{ActionInput, DamageKind, InteractPrompt, MonsterView, Weapon};
 
     #[test]
     fn cutaways_follow_occupied_wings_and_floor_height() {
@@ -981,16 +1014,7 @@ mod tests {
 
         let mut manager = SceneManager::new();
         let mut scene = manager.prepare_at_focus(&game, landing.pos(), 0.0).dynamic;
-        assert!(
-            !scene
-                .local_visibility
-                .is_actor_visible(blocked.pos, blocked.floor)
-        );
-        assert!(!cross_floor_monster_visible(
-            &game,
-            &scene.local_visibility,
-            &blocked,
-        ));
+        assert!(!actor_has_line_of_sight(&game, blocked.body.position));
 
         // These points lie on the same flight while the zombie's semantic floor is still F0.
         for x in [-0.3, 0.0, 0.3] {
@@ -1003,19 +1027,13 @@ mod tests {
                 .expect("support on Keep stairs")
                 .z;
             place(&mut climbing, pos, z);
-            assert!(
-                !scene
-                    .local_visibility
-                    .is_actor_visible(climbing.pos, climbing.floor)
-            );
+            assert!(actor_has_line_of_sight(&game, climbing.body.position));
 
             scene.monsters = vec![climbing, blocked];
-            scene.cross_floor_visible_monsters = scene
+            scene.visible_monsters = scene
                 .monsters
                 .iter()
-                .filter(|monster| {
-                    cross_floor_monster_visible(&game, &scene.local_visibility, monster)
-                })
+                .filter(|monster| actor_has_line_of_sight(&game, monster.body.position))
                 .map(|monster| monster.id)
                 .collect();
             let records = visible_zombie_records(&scene, &rig);
@@ -1163,6 +1181,197 @@ mod tests {
             let snap = manager.prepare(&game, &cam_frame, 0.016);
             assert_eq!(snap.dynamic.active_floor, 1);
             assert_eq!(snap.dynamic.survivors.len(), 6);
+        }
+    }
+
+    #[test]
+    fn fort_midrange_visibility_stays_continuous_across_all_cameras() {
+        let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+        let layout = game.fort_layout().expect("fort layout").clone();
+        let ox = layout.origin.x;
+        let oy = layout.origin.y;
+        let foundation_z = layout.foundation_z;
+
+        // Open the north perimeter gate so the north corridor from Keep 2F embrasure
+        // and courtyard extends cleanly out through the north apron beyond 12 tiles.
+        let north_gate = Tile3D::new(ox + 9, oy, 0);
+        assert_eq!(game.toggle_door(north_gate), Some(true));
+
+        let mut manager = SceneManager::new();
+        let mut rig = CameraRig::new(640, 360);
+
+        // 1. Standing on Keep F1 north embrasure looking out over F0 courtyard & north approach:
+        //    continuous cross-floor 3D LOS at midrange (18 -> 14 -> 10 -> 6 tiles), with no
+        //    12-tile cross-floor dropout, while a zombie under the F1 slab stays hidden.
+        let f1_post = Tile3D::new(ox + 9, oy + 7, 1);
+        assert_eq!(game.teleport(f1_post), Some(f1_post));
+
+        for dist in [18, 14, 10, 6] {
+            let pos = SimVec2::new((ox + 9) as f32, (oy + 7 - dist) as f32);
+            let z = game
+                .spatial()
+                .terrain_at(pos)
+                .map_or(foundation_z, |t| t.z);
+            assert!(
+                actor_has_line_of_sight(&game, pos.extend(z)),
+                "F1 embrasure must keep clear 3D LOS to F0 actor at distance {dist}"
+            );
+        }
+        // Directly beneath Keep F1 solid slab stays hidden.
+        assert!(
+            !actor_has_line_of_sight(
+                &game,
+                SimVec3::new((ox + 10) as f32, (oy + 10) as f32, foundation_z),
+            ),
+            "actor beneath intact Keep F1 slab must remain occluded"
+        );
+
+        // 2. Standing in F0 south courtyard looking north through the open Keep doors
+        //    and open north gate to the cleared north outer apron: continuous same-floor
+        //    3D LOS across 18 -> 14 -> 10 -> 2 tiles, while an actor behind the solid
+        //    curtain wall stays hidden.
+        let f0_courtyard = Tile3D::new(ox + 9, oy + 17, 0);
+        assert_eq!(game.teleport(f0_courtyard), Some(f0_courtyard));
+        for dist in [18, 14, 10, 2] {
+            let pos = SimVec2::new((ox + 9) as f32, (oy + 17 - dist) as f32);
+            let z = game
+                .spatial()
+                .terrain_at(pos)
+                .map_or(foundation_z, |t| t.z);
+            assert!(
+                actor_has_line_of_sight(&game, pos.extend(z)),
+                "F0 courtyard must keep clear 3D LOS to F0 actor at distance {dist}"
+            );
+        }
+        let behind_wall = SimVec2::new((ox + 2) as f32, (oy + 20) as f32);
+        let behind_wall_z = game
+            .spatial()
+            .terrain_at(behind_wall)
+            .map_or(foundation_z, |t| t.z);
+        assert!(
+            !actor_has_line_of_sight(&game, behind_wall.extend(behind_wall_z)),
+            "solid fort curtain wall must block 3D LOS"
+        );
+
+        // 3. All 5 camera modes share the exact same actor visibility sets.
+        let target = CameraTarget {
+            position: game.player_body().position,
+            ..Default::default()
+        };
+        let mut baseline_monsters = None;
+        let mut baseline_survivors = None;
+        for mode in CameraMode::ALL {
+            rig.set_mode(mode);
+            let cam_frame = rig.update(target, 0.016);
+            let snap = manager.prepare(&game, &cam_frame, 0.016);
+            if let Some(ref expected) = baseline_monsters {
+                assert_eq!(
+                    &snap.dynamic.visible_monsters, expected,
+                    "mode {mode:?} diverged on visible_monsters"
+                );
+            } else {
+                baseline_monsters = Some(snap.dynamic.visible_monsters.clone());
+            }
+            if let Some(ref expected) = baseline_survivors {
+                assert_eq!(
+                    &snap.dynamic.visible_survivors, expected,
+                    "mode {mode:?} diverged on visible_survivors"
+                );
+            } else {
+                baseline_survivors = Some(snap.dynamic.visible_survivors.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn fort_2f_defender_visibility_follows_3d_los_across_all_cameras() {
+        let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+        let layout = game.fort_layout().expect("fort layout").clone();
+        let ox = layout.origin.x;
+        let oy = layout.origin.y;
+        let mut manager = SceneManager::new();
+        let mut rig = CameraRig::new(640, 360);
+
+        let f1_north_defender_id = game
+            .survivor_views()
+            .into_iter()
+            .find(|s| {
+                s.pose.floor == 1
+                    && Tile3D::from_vec2(s.pose.position, 1) == Tile3D::new(ox + 9, oy + 7, 1)
+            })
+            .expect("north 2F Keep defender at (ox+9, oy+7, 1)")
+            .id;
+        let f1_east_defender_id = game
+            .survivor_views()
+            .into_iter()
+            .find(|s| {
+                s.pose.floor == 1
+                    && Tile3D::from_vec2(s.pose.position, 1) == Tile3D::new(ox + 11, oy + 9, 1)
+            })
+            .expect("east 2F Keep defender at (ox+11, oy+9, 1)")
+            .id;
+
+        // 1. From north courtyard F0 looking up through the Keep F1 north embrasure:
+        //    the north 2F defender is visible across all 5 cameras, while the east 2F
+        //    defender behind the Keep masonry corner stays occluded.
+        let north_courtyard = Tile3D::new(ox + 9, oy + 1, 0);
+        assert_eq!(game.teleport(north_courtyard), Some(north_courtyard));
+        let target_f0 = CameraTarget {
+            position: game.player_body().position,
+            ..Default::default()
+        };
+        for mode in CameraMode::ALL {
+            rig.set_mode(mode);
+            let cam_frame = rig.update(target_f0, 0.016);
+            let snap = manager.prepare(&game, &cam_frame, 0.016);
+            assert!(
+                snap.dynamic
+                    .visible_survivors
+                    .contains(&f1_north_defender_id),
+                "mode {mode:?}: north 2F defender must be visible from north courtyard through embrasure"
+            );
+            assert!(
+                !snap.dynamic.visible_survivors.contains(&f1_east_defender_id),
+                "mode {mode:?}: east 2F defender behind Keep wall must remain occluded"
+            );
+        }
+
+        // 2. Inside Keep F0 beneath the intact F1 slab: 2F defenders above the slab stay occluded.
+        let keep_f0 = Tile3D::new(ox + 10, oy + 10, 0);
+        assert_eq!(game.teleport(keep_f0), Some(keep_f0));
+        let snap_f0 = manager.prepare_at_focus(&game, keep_f0.pos(), 0.016);
+        assert!(
+            !snap_f0
+                .dynamic
+                .visible_survivors
+                .contains(&f1_north_defender_id),
+            "intact Keep F1 floor slab must occlude 2F defenders from Keep F0 interior"
+        );
+
+        // 3. Standing on Keep F1: all 3 F1 Keep defenders are visible across all 5 cameras.
+        let keep_f1 = Tile3D::new(ox + 9, oy + 9, 1);
+        assert_eq!(game.teleport(keep_f1), Some(keep_f1));
+        let f1_ids: Vec<u64> = game
+            .survivor_views()
+            .into_iter()
+            .filter(|s| s.pose.floor == 1)
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(f1_ids.len(), 3);
+        let target_f1 = CameraTarget {
+            position: game.player_body().position,
+            ..Default::default()
+        };
+        for mode in CameraMode::ALL {
+            rig.set_mode(mode);
+            let cam_frame = rig.update(target_f1, 0.016);
+            let snap = manager.prepare(&game, &cam_frame, 0.016);
+            for id in &f1_ids {
+                assert!(
+                    snap.dynamic.visible_survivors.contains(id),
+                    "mode {mode:?}: F1 defender {id} must be visible from Keep F1 center"
+                );
+            }
         }
     }
 }

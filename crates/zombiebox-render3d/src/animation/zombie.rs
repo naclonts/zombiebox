@@ -79,11 +79,7 @@ pub fn visible_zombie_records(
 ) -> Vec<ZombieDrawRecord> {
     let mut records = Vec::new();
     for monster in &scene.monsters {
-        if !scene
-            .local_visibility
-            .is_actor_visible(monster.pos, monster.floor)
-            && !scene.cross_floor_visible_monsters.contains(&monster.id)
-        {
+        if !scene.visible_monsters.contains(&monster.id) {
             continue;
         }
         let archetype = zombie_archetype(monster.kind, monster.id);
