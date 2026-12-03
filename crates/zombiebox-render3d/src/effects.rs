@@ -5,7 +5,7 @@ use crate::{
     mesh::{
         FaceMask, GeometryTag, MaterialFlags, MeshBuffer, MeshBuilder, VertexMeta, emit_box_min_max,
     },
-    scene::{BlastSnapshotKind, cross_floor_sight_candidate},
+    scene::{BlastSnapshotKind, point_has_line_of_sight},
 };
 use glam::Vec3;
 use zombiebox_core::{
@@ -440,9 +440,7 @@ impl Effects {
         }
         let mut mesh = MeshBuilder::new();
         for s in &self.sparks {
-            // Impact sparks are local surface effects: keep them tied to tile discovery
-            // so a hidden room does not leak its damage state through the shroud.
-            if tile_visible(frame, s.at, s.floor) {
+            if effect_visible(frame, game, s.at, s.floor) {
                 let fraction = (s.life / s.duration).clamp(0.0, 1.0);
                 cube(
                     &mut mesh,
@@ -471,7 +469,7 @@ impl Effects {
         }
         for flame in &self.flames {
             let midpoint = (flame.from + flame.to) * 0.5;
-            if tile_visible(frame, midpoint, flame.floor) {
+            if effect_visible(frame, game, midpoint, flame.floor) {
                 emit_flame(&mut mesh, *flame);
             }
         }
@@ -986,23 +984,28 @@ fn tile_visible(frame: &FrameSnapshot, p: SimVec3, floor: Floor) -> bool {
         == TileVisibility::Visible
 }
 
+fn effect_visible(
+    frame: &FrameSnapshot,
+    game: Option<&ActionGame>,
+    at: SimVec3,
+    floor: Floor,
+) -> bool {
+    match game {
+        Some(game) => point_has_line_of_sight(game, at),
+        None => tile_visible(frame, at, floor),
+    }
+}
+
 fn emit_blast(
     mesh: &mut MeshBuilder,
     frame: &FrameSnapshot,
     blast: Blast,
     game: Option<&ActionGame>,
 ) {
-    let cross_floor_visible = game.is_some_and(|game| {
-        cross_floor_sight_candidate(
-            game,
-            &frame.dynamic.local_visibility,
-            blast.at.xy(),
-            blast.floor,
-        ) && game.has_line_of_sight_to_point(blast.at)
-    });
-    // Once the center is visible through an opening, scene depth clips the particles.
-    let visible = |at| cross_floor_visible || tile_visible(frame, at, blast.floor);
-    if !visible(blast.at) {
+    let visible = |at| effect_visible(frame, game, at, blast.floor);
+    let center_visible =
+        visible(blast.at) || (game.is_some() && visible(blast.at + SimVec3::Z * 0.55));
+    if !center_visible {
         return;
     }
     let (hot, edge, smoke) = match blast.kind {

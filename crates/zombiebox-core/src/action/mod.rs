@@ -25,6 +25,7 @@ mod weather;
 
 pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
+pub use block::VISIBILITY_RANGE;
 pub use elements::{
     ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE,
     ROCKET_HEAT_PULSE, ThermalProfile,

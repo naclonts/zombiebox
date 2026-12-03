@@ -16,8 +16,8 @@ use crate::scene::DynamicSceneState;
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{BTreeMap, VecDeque};
 use zombiebox_core::{
-    ActionEvent, MonsterId, MonsterKind, Tile3D, Vec2 as SimVec2, Vec3 as SimVec3, VehicleView,
-    WallOrientation, Weapon,
+    ActionEvent, ActionGame, MonsterId, MonsterKind, Tile3D, Vec2 as SimVec2, Vec3 as SimVec3,
+    VehicleView, WallOrientation, Weapon,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,13 +290,12 @@ impl ActorAnimator {
         &mut self,
         scene: &DynamicSceneState,
         skeletons: &[(zombie::ZombieArchetype, zombie::ZombieSkeleton)],
+        game: &ActionGame,
     ) -> Vec<zombie::ZombieDrawRecord> {
         let mut records = zombie::visible_zombie_records(scene, skeletons);
         for corpse in &mut self.corpses {
             if scene.monsters.iter().any(|m| m.id == corpse.id)
-                || !scene
-                    .local_visibility
-                    .is_actor_visible(corpse.at.xy(), corpse.floor)
+                || !crate::scene::actor_has_line_of_sight(game, corpse.at)
             {
                 continue;
             }
@@ -463,12 +462,9 @@ impl ActorAnimator {
                     .and_then(|instance| weapon_muzzle_pose(part, instance, false));
             }
         }
-        // Scavengers reuse the human rig and obey the same room visibility as infected.
+        // Scavengers reuse the human rig and obey the same unified 3D LOS as infected.
         for survivor in &scene.survivors {
-            if !scene
-                .local_visibility
-                .is_actor_visible(survivor.pose.position, survivor.pose.floor)
-            {
+            if !scene.visible_survivors.contains(&survivor.id) {
                 continue;
             }
             let before: BTreeMap<ActorPart, usize> = out
@@ -643,7 +639,7 @@ fn actor_meta(floor: u8) -> [u32; 2] {
 mod tests {
     use super::*;
     use crate::scene::SceneManager;
-    use zombiebox_core::{ActionGame, TileVisibility};
+    use zombiebox_core::ActionGame;
 
     fn zombie_skeletons() -> Vec<(zombie::ZombieArchetype, zombie::ZombieSkeleton)> {
         crate::mesh::zombie_skeletons::all_zombie_skeletons()
@@ -668,11 +664,9 @@ mod tests {
         let mut scene = SceneManager::new()
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
+        scene.visible_monsters = scene.monsters.iter().map(|m| m.id).collect();
         let mut animator = ActorAnimator::new();
-        let records = animator.prepare_zombie_records(&scene, &zombie_skeletons());
+        let records = animator.prepare_zombie_records(&scene, &zombie_skeletons(), &game);
         assert_eq!(records.len(), scene.monsters.len());
         assert!(records.iter().all(|record| record.skin_palette.len() == 66));
         assert!(records.iter().all(|record| {
@@ -705,9 +699,6 @@ mod tests {
         let mut scene = SceneManager::new()
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
         scene.survivors = vec![zombiebox_core::SurvivorView {
             id: 123,
             pose: scene.player.render.pose,
@@ -721,6 +712,7 @@ mod tests {
             group_tint: 1,
             activity: zombiebox_core::SurvivorActivity::Holding,
         }];
+        scene.visible_survivors = vec![123];
         let mut animator = ActorAnimator::new();
         let batches = animator.prepare(&scene, 0.016);
         let pelvis = &batches[&ActorPart::Survivor(SurvivorNode::Pelvis)];
@@ -732,9 +724,7 @@ mod tests {
         assert_ne!(pelvis[0].color_tint, pelvis[1].color_tint);
         assert_eq!(animator.scavenger_muzzles[0].0, 123);
         assert!(batches.contains_key(&ActorPart::Flamethrower));
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Hidden;
-        }
+        scene.visible_survivors.clear();
         let hidden = animator.prepare(&scene, 0.016);
         assert_eq!(hidden[&ActorPart::Survivor(SurvivorNode::Pelvis)].len(), 1);
         assert!(animator.scavenger_muzzles.is_empty());
@@ -746,15 +736,13 @@ mod tests {
         let mut scene = SceneManager::new()
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
         scene.survivors = vec![zombiebox_core::SurvivorView {
             id: 123, pose: scene.player.render.pose, hp: 6, max_hp: 6,
             variant: 3, base_z: scene.player.foot_pos.z, firing: false,
             speed: 2.0, equipped: None, group_tint: 1,
             activity: zombiebox_core::SurvivorActivity::Traveling,
         }];
+        scene.visible_survivors = vec![123];
         let mut animator = ActorAnimator::new();
         // A whole-number cycle offset must produce the same two feet. This
         // catches an unwrapped phase being passed to one ankle's gait helper.
@@ -811,7 +799,7 @@ mod tests {
         let actor = game.survivor_views().into_iter().find(|v| v.id == id).expect("marker has local actor");
         let scene = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0).dynamic;
         eprintln!("player {:?}, actor {:?}, visibility {:?}",game.player_tile(),actor.pose, scene.local_visibility.visibility_at(Tile3D::from_vec2(actor.pose.position, actor.pose.floor)));
-        assert!(scene.local_visibility.is_actor_visible(actor.pose.position, actor.pose.floor));
+        assert!(scene.visible_survivors.contains(&id));
         assert!(scene.survivors.iter().any(|v| v.id == id));
         let batches = ActorAnimator::new().prepare(&scene, 0.0);
         assert!(batches[&ActorPart::Survivor(SurvivorNode::Pelvis)].len() >= 2);
@@ -823,14 +811,12 @@ mod tests {
         let mut scene = SceneManager::new()
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
+        scene.visible_monsters = scene.monsters.iter().map(|m| m.id).collect();
         let mut flat_animator = ActorAnimator::new();
         let flat = flat_animator.prepare(&scene, 0.0);
         let flat_player = flat[&ActorPart::Survivor(SurvivorNode::Pelvis)][0].model;
         let flat_monster =
-            flat_animator.prepare_zombie_records(&scene, &zombie_skeletons())[0].root;
+            flat_animator.prepare_zombie_records(&scene, &zombie_skeletons(), &game)[0].root;
 
         let slope = zombiebox_core::Vec3::new(-0.35, 0.0, 1.0).normalized();
         scene.player.render.ground_normal = slope;
@@ -840,7 +826,7 @@ mod tests {
         let mut sloped_animator = ActorAnimator::new();
         let sloped = sloped_animator.prepare(&scene, 0.0);
         let sloped_monster =
-            sloped_animator.prepare_zombie_records(&scene, &zombie_skeletons())[0].root;
+            sloped_animator.prepare_zombie_records(&scene, &zombie_skeletons(), &game)[0].root;
         assert_ne!(
             flat_player,
             sloped[&ActorPart::Survivor(SurvivorNode::Pelvis)][0].model
@@ -855,19 +841,17 @@ mod tests {
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
         assert!(!scene.monsters.is_empty());
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Hidden;
-        }
+        scene.visible_monsters.clear();
         let rigs = zombie_skeletons();
         let mut animator = ActorAnimator::new();
-        assert!(animator.prepare_zombie_records(&scene, &rigs).is_empty());
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
-        let visible = animator.prepare_zombie_records(&scene, &rigs);
+        assert!(
+            animator
+                .prepare_zombie_records(&scene, &rigs, &game)
+                .is_empty()
+        );
+        scene.visible_monsters = scene.monsters.iter().map(|m| m.id).collect();
+        let visible = animator.prepare_zombie_records(&scene, &rigs, &game);
         assert_eq!(visible.len(), scene.monsters.len());
-        scene.local_visibility.cells.clear();
-        assert!(animator.prepare_zombie_records(&scene, &rigs).is_empty());
     }
 
     #[test]
@@ -919,35 +903,44 @@ mod tests {
             .prepare_at_focus(&game, game.player_tile().pos(), 0.0)
             .dynamic;
         let monster = scene.monsters[0];
+        let hidden_monster = scene
+            .monsters
+            .iter()
+            .copied()
+            .find(|m| !crate::scene::actor_has_line_of_sight(&game, m.body.position))
+            .expect("residential has at least one occluded monster behind walls");
+        let visible_at = scene.player.foot_pos;
         scene.monsters.clear();
+        scene.visible_monsters.clear();
         let event = ActionEvent::MonsterDown {
             id: monster.id,
             kind: monster.kind,
-            at: monster.body.position,
-            floor: monster.floor,
+            at: visible_at,
+            floor: scene.player.render.pose.floor,
             facing: monster.facing,
             overkill: false,
         };
+        let hidden_event = ActionEvent::MonsterDown {
+            id: MonsterId(monster.id.0 + 10_000),
+            kind: hidden_monster.kind,
+            at: hidden_monster.body.position,
+            floor: hidden_monster.floor,
+            facing: hidden_monster.facing,
+            overkill: false,
+        };
         let mut animator = ActorAnimator::new();
-        animator.observe_events(&[event]);
+        animator.observe_events(&[event, hidden_event]);
         let rigs = zombie_skeletons();
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Visible;
-        }
-        let visible = animator.prepare_zombie_records(&scene, &rigs);
+        let visible = animator.prepare_zombie_records(&scene, &rigs, &game);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, monster.id);
-        assert!(visible[0].root.w_axis.y < monster.body.position.z + 0.2);
+        assert!(visible[0].root.w_axis.y < visible_at.z + 0.2);
         for _ in 0..4 {
             let _ = animator.prepare(&scene, 0.1);
         }
-        let fallen = animator.prepare_zombie_records(&scene, &rigs);
+        let fallen = animator.prepare_zombie_records(&scene, &rigs, &game);
         assert_eq!(fallen.len(), 1);
-        assert!(fallen[0].root.w_axis.y < monster.body.position.z + 0.15);
-        for cell in &mut scene.local_visibility.cells {
-            cell.visibility = TileVisibility::Hidden;
-        }
-        assert!(animator.prepare_zombie_records(&scene, &rigs).is_empty());
+        assert!(fallen[0].root.w_axis.y < visible_at.z + 0.15);
         for _ in 0..61 {
             let _ = animator.prepare(&scene, 0.1);
         }
@@ -956,8 +949,8 @@ mod tests {
             animator.observe_events(&[ActionEvent::MonsterDown {
                 id: MonsterId(id),
                 kind: monster.kind,
-                at: monster.body.position,
-                floor: monster.floor,
+                at: visible_at,
+                floor: scene.player.render.pose.floor,
                 facing: monster.facing,
                 overkill: false,
             }]);

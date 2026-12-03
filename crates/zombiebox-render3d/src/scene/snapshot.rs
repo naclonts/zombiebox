@@ -2,8 +2,8 @@ use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
     CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor, Ground,
     LightSourceView, Material, MonsterId, MonsterView, Position, ProjectileView, PropKind, PropView,
-    Surface, SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, Vec2 as SimVec2, VehicleId,
-    VehicleView, WallOrientation, World,
+    Surface, SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, VehicleId, VehicleView,
+    WallOrientation, World,
 };
 
 use crate::coords::{ChunkCoord, RenderAabb, SimVec3};
@@ -445,7 +445,7 @@ pub struct VisibilityCell {
     pub visibility: TileVisibility,
 }
 
-/// Compact local-window room visibility for shrouding and actor culling.
+/// Compact local-window room visibility for cutaway shrouding and exploration shading.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalVisibilityGrid {
     pub origin: Position,
@@ -476,12 +476,6 @@ impl LocalVisibilityGrid {
         self.sample(tile)
             .map_or(TileVisibility::Hidden, |c| c.visibility)
     }
-
-    #[must_use]
-    pub fn is_actor_visible(&self, xy: SimVec2, floor: Floor) -> bool {
-        let t = Tile3D::from_vec2(xy, floor);
-        self.visibility_at(t) == TileVisibility::Visible
-    }
 }
 
 /// Complete dynamic frame state consumed by `T06`–`T09` without touching static chunk meshes.
@@ -502,12 +496,16 @@ pub struct DynamicSceneState {
     pub vehicles: Vec<(VehicleId, VehicleView)>,
     pub mounted_vehicle: Option<VehicleId>,
     pub monsters: Vec<MonsterView>,
-    /// Infected with clear sight across adjacent floors despite the room visibility grid.
-    pub cross_floor_visible_monsters: Vec<MonsterId>,
+    /// Infected with clear 3D geometric line of sight from the player's eye
+    /// (same-floor and cross-floor, unified across all camera modes).
+    pub visible_monsters: Vec<MonsterId>,
     /// Friendly county survivors are published separately from infected so
     /// hosts can use the existing human survivor rig and HUD threat counts do
     /// not include allies.
     pub survivors: Vec<SurvivorView>,
+    /// Allied survivors / fort defenders with clear 3D geometric line of sight
+    /// from the player's eye (unified across all camera modes).
+    pub visible_survivors: Vec<u64>,
     pub projectiles: Vec<ProjectileView>,
     pub caches: Vec<CacheSnapshot>,
     /// Persistent furnishing/retail props. These remain dynamic instances so

@@ -32,7 +32,8 @@ pub use action::{
     ScavengerCueKind, SiegeController, SiegeHud, SiegePhase, Surface, SurvivorActivity,
     SurvivorView, ThermalProfile,
     Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo, TileVisibility,
-    VehicleId, VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, WaveSpec, Weapon, WeaponSpec,
+    VISIBILITY_RANGE, VehicleId, VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, WaveSpec,
+    Weapon, WeaponSpec,
     WeatherKind, Wind, WingRect, mix64, monster_spec, pack_chunk_slot_id, readable_text,
     sample_county_environment, weapon_spec,
 };
