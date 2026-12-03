@@ -1,6 +1,7 @@
 //! Transient, visibility-gated CPU effect geometry.
 use crate::{
     FrameSnapshot,
+    animation::MuzzlePose,
     mesh::{
         FaceMask, GeometryTag, MaterialFlags, MeshBuffer, MeshBuilder, VertexMeta, emit_box_min_max,
     },
@@ -8,8 +9,8 @@ use crate::{
 };
 use glam::Vec3;
 use zombiebox_core::{
-    ActionEvent, ActionGame, Floor, MotorcyclePhase, ProjectileKind, TileVisibility, Vec3 as SimVec3,
-    VehicleView,
+    ActionEvent, ActionGame, FLOOR_H, Floor, MaterialCategory, MotorcyclePhase, ProjectileKind,
+    TileVisibility, Vec2 as SimVec2, Vec3 as SimVec3, VehicleView, Weapon,
 };
 
 #[derive(Clone, Copy)]
@@ -36,11 +37,63 @@ struct Trace {
     from: SimVec3,
     to: SimVec3,
     floor: Floor,
-    life: f32,
+    age: f32,
+    duration: f32,
+    speed: f32,
+    streak_len: f32,
+    half_width: f32,
+    total_len: f32,
+    roll: f32,
+}
+#[derive(Clone, Copy)]
+struct MuzzleFlash {
+    pos: SimVec3,
+    forward: SimVec3,
+    floor: Floor,
+    weapon: Weapon,
+    age: f32,
+    duration: f32,
+    roll: f32,
+    first_person: bool,
+}
+#[derive(Clone, Copy)]
+struct SmokeWisp {
+    pos: SimVec3,
+    vel: SimVec3,
+    floor: Floor,
+    age: f32,
+    duration: f32,
+    start_radius: f32,
+    end_radius: f32,
+    color: [f32; 3],
+    peak_alpha: f32,
+    roll: f32,
+}
+#[derive(Clone, Copy)]
+struct ImpactStreak {
+    origin: SimVec3,
+    vel: SimVec3,
+    gravity: f32,
+    floor: Floor,
+    age: f32,
+    duration: f32,
+    half_width: f32,
+    tail_dt: f32,
+    head_color: [f32; 4],
+    tail_color: [f32; 4],
+    roll: f32,
 }
 
 const MAX_LIVE_BLASTS: usize = 16;
+const MAX_LIVE_FLASHES: usize = 64;
+const MAX_LIVE_WISPS: usize = 256;
+const MAX_LIVE_IMPACT_STREAKS: usize = 512;
 const BLAST_DURATION: f32 = 1.15;
+const TRACER_INITIAL_ADVANCE: f32 = 0.012;
+const TRACER_HEAD_COLOR: [f32; 4] = [1.0, 0.98, 0.88, 0.95];
+const TRACER_BODY_COLOR: [f32; 4] = [1.0, 0.72, 0.28, 0.55];
+const TRACER_TAIL_COLOR: [f32; 4] = [0.9, 0.5, 0.18, 0.0];
+const MUZZLE_SANITY_DISTANCE: f32 = 2.0;
 
 #[derive(Clone, Copy)]
 struct Blast {
@@ -51,13 +104,25 @@ struct Blast {
     kind: BlastSnapshotKind,
 }
 
+#[derive(Clone, Copy)]
+struct RecentShot {
+    sim_muzzle: SimVec3,
+    weapon: Weapon,
+    floor: Floor,
+    pose: Option<MuzzlePose>,
+}
+
 /// Effects are retained for a short, bounded interval and never mutate the simulation.
 #[derive(Default)]
 pub struct Effects {
     sparks: Vec<Spark>,
+    flashes: Vec<MuzzleFlash>,
+    wisps: Vec<SmokeWisp>,
+    impact_streaks: Vec<ImpactStreak>,
     traces: Vec<Trace>,
     flames: Vec<Flame>,
     blasts: Vec<Blast>,
+    shot_seq: u32,
 }
 impl Effects {
     #[must_use]
@@ -71,8 +136,8 @@ impl Effects {
         &mut self,
         frame: &FrameSnapshot,
         dt: f32,
-        muzzle: Option<SimVec3>,
-        scavenger_muzzles: &[(u64, SimVec3)],
+        muzzle: Option<MuzzlePose>,
+        scavenger_muzzles: &[(u64, MuzzlePose)],
         game: Option<&ActionGame>,
     ) -> MeshBuffer {
         let dt = if dt.is_finite() {
@@ -81,27 +146,114 @@ impl Effects {
             0.0
         };
         for s in &mut self.sparks {
-            s.life -= dt
+            s.life -= dt;
         }
         self.sparks.retain(|s| s.life > 0.0);
+        for flash in &mut self.flashes {
+            flash.age += dt;
+        }
+        self.flashes.retain(|flash| flash.age < flash.duration);
+        for wisp in &mut self.wisps {
+            wisp.age += dt;
+        }
+        self.wisps.retain(|wisp| wisp.age < wisp.duration);
+        for impact in &mut self.impact_streaks {
+            impact.age += dt;
+        }
+        self.impact_streaks
+            .retain(|impact| impact.age < impact.duration);
         for f in &mut self.flames {
             f.life -= dt;
         }
         self.flames.retain(|f| f.life > 0.0);
         for t in &mut self.traces {
-            t.life -= dt
+            t.age += dt;
         }
-        self.traces.retain(|t| t.life > 0.0);
+        self.traces.retain(|t| t.age < t.duration);
         for blast in &mut self.blasts {
             blast.age += dt;
         }
         self.blasts.retain(|blast| blast.age < BLAST_DURATION);
-        for event in &frame.events {
+
+        let mut recent_shots: Vec<RecentShot> = Vec::new();
+        for (event_index, event) in frame.events.iter().enumerate() {
             match *event {
-                ActionEvent::ShotFired { muzzle, floor, .. }
-                | ActionEvent::SurvivorShot { muzzle, floor }
-                | ActionEvent::ScavengerShot { muzzle, floor, .. } => {
-                    self.add(muzzle, floor, [1.0, 0.73, 0.25, 1.0], 0.08, 0.13)
+                ActionEvent::ShotFired {
+                    weapon,
+                    muzzle: sim_muzzle,
+                    floor,
+                    facing,
+                    dir,
+                    ..
+                } => {
+                    let pose =
+                        muzzle.filter(|p| (p.pos - sim_muzzle).length() < MUZZLE_SANITY_DISTANCE);
+                    recent_shots.push(RecentShot {
+                        sim_muzzle,
+                        weapon,
+                        floor,
+                        pose,
+                    });
+                    if weapon != Weapon::Flamethrower {
+                        let (pos, forward, first_person) = pose.map_or_else(
+                            || (sim_muzzle, fallback_shot_dir(dir, facing), false),
+                            |p| (p.pos, p.forward, p.is_first_person),
+                        );
+                        self.add_muzzle_flash_and_smoke(pos, forward, floor, weapon, first_person);
+                    }
+                }
+                ActionEvent::ScavengerShot {
+                    id,
+                    weapon,
+                    muzzle: sim_muzzle,
+                    floor,
+                } => {
+                    let pose = id
+                        .view_id()
+                        .and_then(|key| {
+                            scavenger_muzzles
+                                .iter()
+                                .find(|(k, _)| *k == key)
+                                .map(|(_, p)| *p)
+                        })
+                        .filter(|p| (p.pos - sim_muzzle).length() < MUZZLE_SANITY_DISTANCE);
+                    recent_shots.push(RecentShot {
+                        sim_muzzle,
+                        weapon,
+                        floor,
+                        pose,
+                    });
+                    if weapon != Weapon::Flamethrower {
+                        let (pos, forward) = pose.map_or_else(
+                            || {
+                                let inferred = peek_trace_dir(
+                                    &frame.events[event_index + 1..],
+                                    weapon,
+                                    sim_muzzle,
+                                )
+                                .unwrap_or(SimVec3::X);
+                                (sim_muzzle, inferred)
+                            },
+                            |p| (p.pos, p.forward),
+                        );
+                        self.add_muzzle_flash_and_smoke(pos, forward, floor, weapon, false);
+                    }
+                }
+                ActionEvent::SurvivorShot {
+                    muzzle: sim_muzzle,
+                    floor,
+                } => {
+                    let pose = scavenger_muzzles
+                        .iter()
+                        .map(|(_, p)| *p)
+                        .filter(|p| (p.pos - sim_muzzle).length() < 1.5)
+                        .min_by(|a, b| {
+                            (a.pos - sim_muzzle)
+                                .length_squared()
+                                .total_cmp(&(b.pos - sim_muzzle).length_squared())
+                        });
+                    let (pos, forward) = pose.map_or((sim_muzzle, SimVec3::X), |p| (p.pos, p.forward));
+                    self.add_muzzle_flash_and_smoke(pos, forward, floor, Weapon::Pistol, false);
                 }
                 ActionEvent::Flame { from, to, floor }
                 | ActionEvent::ScavengerFlame {
@@ -109,12 +261,12 @@ impl Effects {
                 } => {
                     // Each emitter uses its own posed socket, never the player socket.
                     let socket = match *event {
-                        ActionEvent::Flame { .. } => muzzle,
+                        ActionEvent::Flame { .. } => muzzle.map(|p| p.pos),
                         ActionEvent::ScavengerFlame { id, .. } => id.view_id().and_then(|id| {
                             scavenger_muzzles
                                 .iter()
                                 .find(|(key, _)| *key == id)
-                                .map(|(_, p)| *p)
+                                .map(|(_, p)| p.pos)
                         }),
                         _ => None,
                     };
@@ -161,12 +313,22 @@ impl Effects {
                     }
                     self.add(pos, at.floor, [0.88, 0.98, 1.0, 1.0], 0.12, 0.11);
                 }
-                ActionEvent::BulletTrace { from, to, .. } => self.traces.push(Trace {
+                ActionEvent::BulletTrace {
+                    weapon,
                     from,
                     to,
-                    floor: frame.dynamic.active_floor,
-                    life: 0.08,
-                }),
+                    hit_normal,
+                    hit_material,
+                } => {
+                    let paired = recent_shots
+                        .iter()
+                        .rev()
+                        .find(|s| s.weapon == weapon && (s.sim_muzzle - from).length_squared() < 0.01)
+                        .or_else(|| recent_shots.iter().rev().find(|s| s.weapon == weapon));
+                    let floor = paired.map_or(frame.dynamic.active_floor, |s| s.floor);
+                    let pose = paired.and_then(|s| s.pose);
+                    self.add_bullet_trace(weapon, from, to, floor, pose, hit_normal, hit_material);
+                }
                 ActionEvent::MaterialHit {
                     at,
                     hit_pos,
@@ -212,6 +374,16 @@ impl Effects {
         if self.sparks.len() > 1024 {
             self.sparks.drain(..self.sparks.len() - 1024);
         }
+        if self.flashes.len() > MAX_LIVE_FLASHES {
+            self.flashes.drain(..self.flashes.len() - MAX_LIVE_FLASHES);
+        }
+        if self.wisps.len() > MAX_LIVE_WISPS {
+            self.wisps.drain(..self.wisps.len() - MAX_LIVE_WISPS);
+        }
+        if self.impact_streaks.len() > MAX_LIVE_IMPACT_STREAKS {
+            self.impact_streaks
+                .drain(..self.impact_streaks.len() - MAX_LIVE_IMPACT_STREAKS);
+        }
         if self.flames.len() > 512 {
             self.flames.drain(..self.flames.len() - 512);
         }
@@ -234,6 +406,22 @@ impl Effects {
                     s.color,
                     s.floor,
                 );
+            }
+        }
+        for &flash in &self.flashes {
+            if flash.first_person || point_visible(frame, game, flash.pos, flash.floor) {
+                emit_muzzle_flash(&mut mesh, flash);
+            }
+        }
+        for &wisp in &self.wisps {
+            let pos = wisp.pos + wisp.vel * wisp.age;
+            if point_visible(frame, game, pos, wisp.floor) {
+                emit_smoke_wisp(&mut mesh, wisp, pos);
+            }
+        }
+        for &impact in &self.impact_streaks {
+            if point_visible(frame, game, impact.origin, impact.floor) {
+                emit_impact_streak(&mut mesh, impact);
             }
         }
         for flame in &self.flames {
@@ -324,20 +512,12 @@ impl Effects {
                 }
             }
         }
-        for trace in &self.traces {
+        for &trace in &self.traces {
             // Tracers always originate from an actor the player can see (shooters need
             // line of sight before firing; player shots start at the player), so the
             // depth buffer is the correct visibility policy. Floor-tile gating here
             // made tracers pop between visible/explored tiles mid-flight.
-            let d = trace.to - trace.from;
-            let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
-            let steps = ((len / 0.2).ceil() as usize).clamp(1, 512);
-            for i in 0..steps {
-                let a = i as f32 / steps as f32;
-                let b = (i + 1) as f32 / steps as f32;
-                let p = trace.from + d * ((a + b) * 0.5);
-                cube(&mut mesh, p, 0.035, [1.0, 0.82, 0.45, 1.0], trace.floor);
-            }
+            emit_bullet_tracer(&mut mesh, trace);
         }
         for p in &frame.dynamic.projectiles {
             // Projectiles are 3D actors: rely on the shared depth pass for world
@@ -413,6 +593,339 @@ impl Effects {
             size,
         });
     }
+
+    fn next_roll(&mut self) -> f32 {
+        self.shot_seq = self.shot_seq.wrapping_add(1);
+        (self.shot_seq as f32 * 2.399_963_2) % std::f32::consts::TAU
+    }
+
+    fn add_muzzle_flash_and_smoke(
+        &mut self,
+        pos: SimVec3,
+        forward: SimVec3,
+        floor: Floor,
+        weapon: Weapon,
+        first_person: bool,
+    ) {
+        let fwd = if forward.length_squared() > 1e-6 {
+            forward.normalized()
+        } else {
+            SimVec3::X
+        };
+        let roll = self.next_roll();
+        self.flashes.push(MuzzleFlash {
+            pos,
+            forward: fwd,
+            floor,
+            weapon,
+            age: 0.0,
+            duration: if first_person { 0.040 } else { 0.048 },
+            roll,
+            first_person,
+        });
+
+        let smoke_color = if weapon == Weapon::Shotgun {
+            [0.74, 0.76, 0.79]
+        } else {
+            [0.78, 0.80, 0.82]
+        };
+        let lateral = SimVec3::new(-fwd.y, fwd.x, 0.0);
+        let lateral = if lateral.length_squared() > 1e-4 {
+            lateral.normalized()
+        } else {
+            SimVec3::Y
+        };
+        if first_person {
+            // Keep 1P gunsmoke light and compact so rapid rifle fire stays clear of aim.
+            let sway = roll.sin() * 0.08;
+            self.wisps.push(SmokeWisp {
+                pos: pos + fwd * 0.05,
+                vel: fwd * 0.28 + SimVec3::Z * 0.40 + lateral * sway,
+                floor,
+                age: 0.0,
+                duration: 0.22,
+                start_radius: 0.020,
+                end_radius: 0.052,
+                color: smoke_color,
+                peak_alpha: 0.14,
+                roll,
+            });
+        } else {
+            let scale = if weapon == Weapon::Shotgun { 1.25 } else { 1.0 };
+            for i in 0..2 {
+                let sign = if i == 0 { 1.0 } else { -1.0 };
+                let sway = (roll + i as f32 * 1.7).sin() * 0.12 * sign;
+                self.wisps.push(SmokeWisp {
+                    pos: pos + fwd * (0.04 + 0.05 * i as f32),
+                    vel: fwd * (0.34 - 0.08 * i as f32)
+                        + SimVec3::Z * (0.42 + 0.14 * i as f32)
+                        + lateral * sway,
+                    floor,
+                    age: 0.0,
+                    duration: if i == 0 { 0.23 } else { 0.30 },
+                    start_radius: (0.030 + 0.008 * i as f32) * scale,
+                    end_radius: (0.082 + 0.018 * i as f32) * scale,
+                    color: smoke_color,
+                    peak_alpha: if i == 0 { 0.24 } else { 0.18 },
+                    roll: roll + i as f32 * 1.1,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_bullet_trace(
+        &mut self,
+        weapon: Weapon,
+        from: SimVec3,
+        to: SimVec3,
+        floor: Floor,
+        pose: Option<MuzzlePose>,
+        hit_normal: SimVec3,
+        hit_material: MaterialCategory,
+    ) {
+        let sim_delta = to - from;
+        let sim_len = sim_delta.length();
+        let sim_dir = if sim_len > 1e-4 {
+            sim_delta * (1.0 / sim_len)
+        } else {
+            pose.map_or(SimVec3::X, |p| p.forward)
+        };
+        let visual_from = if let Some(pose) = pose {
+            let candidate = if pose.is_first_person {
+                pose.pos + pose.forward * 0.03
+            } else {
+                pose.pos
+            };
+            let forward_proj = (to - candidate).dot(sim_dir);
+            if forward_proj >= 0.08 {
+                candidate
+            } else {
+                let pullback = (sim_len - 0.04).clamp(0.0, 0.45);
+                let clamped = to - sim_dir * pullback;
+                if (to - clamped).dot(sim_dir) > 0.02 {
+                    clamped
+                } else {
+                    from
+                }
+            }
+        } else {
+            from
+        };
+
+        let seg_len = (to - visual_from).length();
+        if seg_len >= 0.02 {
+            let (speed, streak_len, half_width) = match weapon {
+                Weapon::Pistol => (85.0, 1.8, 0.011),
+                Weapon::AssaultRifle => (115.0, 2.4, 0.010),
+                Weapon::Shotgun => (75.0, 1.0, 0.007),
+                _ => (85.0, 1.6, 0.010),
+            };
+            let duration =
+                ((seg_len + streak_len) / speed - TRACER_INITIAL_ADVANCE).clamp(0.028, 0.35);
+            let roll = self.next_roll();
+            self.traces.push(Trace {
+                from: visual_from,
+                to,
+                floor,
+                age: 0.0,
+                duration,
+                speed,
+                streak_len,
+                half_width,
+                total_len: seg_len,
+                roll,
+            });
+        }
+
+        let impact_floor = infer_impact_floor(floor, from.z, to.z);
+        self.add_bullet_impact(to, hit_normal, -sim_dir, hit_material, weapon, impact_floor);
+    }
+
+    fn add_bullet_impact(
+        &mut self,
+        at: SimVec3,
+        hit_normal: SimVec3,
+        fallback_normal: SimVec3,
+        material: MaterialCategory,
+        weapon: Weapon,
+        floor: Floor,
+    ) {
+        if material == MaterialCategory::None {
+            return;
+        }
+        let normal = if hit_normal.length_squared() > 1e-4 {
+            hit_normal.normalized()
+        } else if fallback_normal.length_squared() > 1e-4 {
+            fallback_normal.normalized()
+        } else {
+            SimVec3::Z
+        };
+        let (tangent_u, tangent_v) = sim_orthonormal_basis(normal);
+        let base_roll = self.next_roll();
+        let pellet = weapon == Weapon::Shotgun;
+
+        let (count, speed_base, spread, gravity, half_width, tail_dt, duration_base, head, tail) =
+            match material {
+                MaterialCategory::Metal => (
+                    if pellet { 3 } else { 5 },
+                    4.2,
+                    0.78,
+                    8.5,
+                    0.009,
+                    0.036,
+                    0.15,
+                    [1.0, 0.98, 0.86, 0.96],
+                    [1.0, 0.52, 0.10, 0.0],
+                ),
+                MaterialCategory::Stone => (
+                    if pellet { 2 } else { 4 },
+                    3.4,
+                    0.82,
+                    9.0,
+                    0.009,
+                    0.032,
+                    0.13,
+                    [1.0, 0.92, 0.74, 0.92],
+                    [0.95, 0.48, 0.14, 0.0],
+                ),
+                MaterialCategory::Wood => (
+                    if pellet { 2 } else { 4 },
+                    2.8,
+                    0.76,
+                    8.0,
+                    0.011,
+                    0.038,
+                    0.17,
+                    [0.86, 0.70, 0.46, 0.95],
+                    [0.56, 0.38, 0.20, 0.05],
+                ),
+                MaterialCategory::Glass => (
+                    if pellet { 2 } else { 4 },
+                    3.3,
+                    0.85,
+                    8.5,
+                    0.010,
+                    0.035,
+                    0.16,
+                    [0.88, 0.99, 1.0, 0.96],
+                    [0.46, 0.86, 0.96, 0.10],
+                ),
+                MaterialCategory::Flesh => (
+                    if pellet { 2 } else { 4 },
+                    2.6,
+                    0.72,
+                    9.2,
+                    0.014,
+                    0.038,
+                    0.16,
+                    [0.76, 0.09, 0.08, 0.95],
+                    [0.42, 0.04, 0.04, 0.05],
+                ),
+                MaterialCategory::Caustic => (
+                    if pellet { 2 } else { 3 },
+                    2.6,
+                    0.75,
+                    8.5,
+                    0.012,
+                    0.036,
+                    0.16,
+                    [0.78, 1.0, 0.36, 0.94],
+                    [0.34, 0.68, 0.10, 0.05],
+                ),
+                MaterialCategory::None => return,
+            };
+
+        for i in 0..count {
+            let angle = base_roll + i as f32 * std::f32::consts::TAU / count as f32;
+            let ring = spread * (0.45 + 0.55 * ((i % 3) as f32 / 2.0));
+            let dir =
+                (normal + (tangent_u * angle.cos() + tangent_v * angle.sin()) * ring).normalized();
+            let speed = speed_base * (0.78 + 0.18 * (i % 3) as f32);
+            self.impact_streaks.push(ImpactStreak {
+                origin: at + normal * 0.012,
+                vel: dir * speed + SimVec3::Z * (0.35 + 0.22 * (i % 2) as f32),
+                gravity,
+                floor,
+                age: 0.0,
+                duration: duration_base + 0.025 * (i % 3) as f32,
+                half_width,
+                tail_dt,
+                head_color: head,
+                tail_color: tail,
+                roll: angle,
+            });
+        }
+
+        if matches!(material, MaterialCategory::Stone | MaterialCategory::Wood) {
+            let (color, peak_alpha, start_r, end_r) = if material == MaterialCategory::Stone {
+                ([0.74, 0.72, 0.68], if pellet { 0.16 } else { 0.25 }, 0.034, 0.095)
+            } else {
+                ([0.74, 0.64, 0.50], if pellet { 0.14 } else { 0.21 }, 0.028, 0.080)
+            };
+            self.wisps.push(SmokeWisp {
+                pos: at + normal * 0.025,
+                vel: normal * 0.45 + SimVec3::Z * 0.32,
+                floor,
+                age: 0.0,
+                duration: 0.23,
+                start_radius: start_r,
+                end_radius: end_r,
+                color,
+                peak_alpha,
+                roll: base_roll,
+            });
+        }
+    }
+}
+
+fn fallback_shot_dir(dir: SimVec3, facing: SimVec2) -> SimVec3 {
+    if dir.length_squared() > 1e-6 {
+        dir.normalized()
+    } else if facing.length_squared() > 1e-6 {
+        facing.normalized().extend(0.0)
+    } else {
+        SimVec3::X
+    }
+}
+
+fn peek_trace_dir(events: &[ActionEvent], weapon: Weapon, sim_muzzle: SimVec3) -> Option<SimVec3> {
+    for event in events {
+        match *event {
+            ActionEvent::BulletTrace {
+                weapon: w,
+                from,
+                to,
+                ..
+            } if w == weapon && (from - sim_muzzle).length_squared() < 0.01 => {
+                let d = to - from;
+                if d.length_squared() > 1e-6 {
+                    return Some(d.normalized());
+                }
+            }
+            ActionEvent::ShotFired { .. } | ActionEvent::ScavengerShot { .. } => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn infer_impact_floor(shot_floor: Floor, from_z: f32, to_z: f32) -> Floor {
+    let delta = ((to_z - from_z) / FLOOR_H).round() as i32;
+    (i32::from(shot_floor) + delta).clamp(0, 15) as Floor
+}
+
+fn point_visible(
+    frame: &FrameSnapshot,
+    game: Option<&ActionGame>,
+    at: SimVec3,
+    floor: Floor,
+) -> bool {
+    tile_visible(frame, at, floor)
+        || game.is_some_and(|game| {
+            cross_floor_sight_candidate(game, &frame.dynamic.local_visibility, at.xy(), floor)
+                && game.has_line_of_sight_to_point(at)
+        })
 }
 /// Local fog-of-war gate for surface-bound effects (impact sparks, blasts).
 ///
@@ -577,6 +1090,296 @@ fn emit_blast(
 
 fn render_point(position: SimVec3) -> Vec3 {
     Vec3::new(position.x, position.z, position.y)
+}
+
+fn render_dir(direction: SimVec3) -> Vec3 {
+    Vec3::new(direction.x, direction.z, direction.y).normalize_or(Vec3::Z)
+}
+
+fn orthonormal_basis(dir: Vec3, roll: f32) -> (Vec3, Vec3) {
+    let up_hint = if dir.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+    let right = dir.cross(up_hint).normalize_or(Vec3::X);
+    let up = right.cross(dir).normalize_or(Vec3::Y);
+    if roll.abs() < 1e-5 {
+        (right, up)
+    } else {
+        let (s, c) = roll.sin_cos();
+        (right * c + up * s, up * c - right * s)
+    }
+}
+
+fn sim_orthonormal_basis(normal: SimVec3) -> (SimVec3, SimVec3) {
+    let hint = if normal.z.abs() < 0.92 {
+        SimVec3::Z
+    } else {
+        SimVec3::X
+    };
+    let u = normal.cross(hint).normalized();
+    let v = normal.cross(u).normalized();
+    (u, v)
+}
+
+/// Crossed double-sided tapered ribbon (exact 8 triangles per bullet/ribbon).
+#[allow(clippy::too_many_arguments)]
+fn emit_tapered_ribbon(
+    mesh: &mut MeshBuilder,
+    p_tail: Vec3,
+    p_head: Vec3,
+    half_width: f32,
+    body_frac: f32,
+    head_color: [f32; 4],
+    body_color: [f32; 4],
+    tail_color: [f32; 4],
+    roll: f32,
+    meta: VertexMeta,
+) {
+    let axis = p_head - p_tail;
+    let len = axis.length();
+    if len < 1e-3 || half_width < 1e-4 {
+        return;
+    }
+    let dir = axis / len;
+    let p_body = p_tail + axis * body_frac;
+    let (side_a, side_b) = orthonormal_basis(dir, roll);
+    for side in [side_a, side_b] {
+        let left = p_body - side * half_width;
+        let right = p_body + side * half_width;
+        // Front face (2 triangles)
+        mesh.push_colored_triangle(
+            p_head, head_color, left, body_color, right, body_color, meta,
+        );
+        mesh.push_colored_triangle(
+            p_tail, tail_color, right, body_color, left, body_color, meta,
+        );
+        // Back face (2 triangles)
+        mesh.push_colored_triangle(
+            p_head, head_color, right, body_color, left, body_color, meta,
+        );
+        mesh.push_colored_triangle(
+            p_tail, tail_color, left, body_color, right, body_color, meta,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_double_sided_spike(
+    mesh: &mut MeshBuilder,
+    base: Vec3,
+    tip: Vec3,
+    side: Vec3,
+    half_width: f32,
+    base_color: [f32; 4],
+    tip_color: [f32; 4],
+    meta: VertexMeta,
+) {
+    let left = base - side * half_width;
+    let right = base + side * half_width;
+    mesh.push_colored_triangle(left, base_color, right, base_color, tip, tip_color, meta);
+    mesh.push_colored_triangle(right, base_color, left, base_color, tip, tip_color, meta);
+}
+
+fn emit_bullet_tracer(mesh: &mut MeshBuilder, trace: Trace) {
+    if trace.total_len < 0.02 {
+        return;
+    }
+    let raw_head = (trace.age + TRACER_INITIAL_ADVANCE) * trace.speed;
+    let head_dist = raw_head.min(trace.total_len);
+    let tail_dist = (raw_head - trace.streak_len).clamp(0.0, trace.total_len);
+    if head_dist - tail_dist < 0.02 {
+        return;
+    }
+    let dir = (trace.to - trace.from) * (1.0 / trace.total_len);
+    let p_tail = render_point(trace.from + dir * tail_dist);
+    let p_head = render_point(trace.from + dir * head_dist);
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(trace.floor)
+        .with_flags(MaterialFlags::UNLIT);
+    emit_tapered_ribbon(
+        mesh,
+        p_tail,
+        p_head,
+        trace.half_width,
+        0.72,
+        TRACER_HEAD_COLOR,
+        TRACER_BODY_COLOR,
+        TRACER_TAIL_COLOR,
+        trace.roll,
+        meta,
+    );
+}
+
+fn emit_muzzle_flash(mesh: &mut MeshBuilder, flash: MuzzleFlash) {
+    let t = (flash.age / flash.duration).clamp(0.0, 1.0);
+    let fade = (1.0 - t).powf(0.65);
+    let scale = 1.0 - 0.35 * t;
+    let (fwd_len, radial_r, core_len, prongs) = match (flash.weapon, flash.first_person) {
+        (Weapon::Pistol, true) => (0.11, 0.042, 0.042, 4usize),
+        (Weapon::Pistol, false) => (0.15, 0.065, 0.060, 4),
+        (Weapon::AssaultRifle, true) => (0.16, 0.048, 0.052, 4),
+        (Weapon::AssaultRifle, false) => (0.24, 0.085, 0.085, 4),
+        (Weapon::Shotgun, true) => (0.19, 0.065, 0.065, 6),
+        (Weapon::Shotgun, false) => (0.28, 0.125, 0.100, 6),
+        (Weapon::RocketLauncher, true) => (0.18, 0.068, 0.062, 6),
+        (Weapon::RocketLauncher, false) => (0.26, 0.130, 0.095, 6),
+        (_, true) => (0.11, 0.042, 0.042, 4),
+        (_, false) => (0.15, 0.065, 0.060, 4),
+    };
+    let flags = if flash.first_person {
+        MaterialFlags::UNLIT | MaterialFlags::FIRST_PERSON_HELD
+    } else {
+        MaterialFlags::UNLIT
+    };
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(flash.floor)
+        .with_flags(flags);
+
+    let fwd = render_dir(flash.forward);
+    let (right, up) = orthonormal_basis(fwd, flash.roll);
+    let base = render_point(flash.pos) + fwd * if flash.first_person { 0.012 } else { 0.008 };
+
+    // Forward tapered flame petals (crossed double-sided kites along bore).
+    emit_tapered_ribbon(
+        mesh,
+        base,
+        base + fwd * (fwd_len * scale),
+        radial_r * 0.44 * scale,
+        0.30,
+        [1.0, 0.40, 0.08, 0.08 * fade],
+        [1.0, 0.76, 0.22, 0.88 * fade],
+        [1.0, 0.98, 0.85, 0.95 * fade],
+        flash.roll,
+        meta,
+    );
+
+    // Bright white-yellow inner core right at the barrel exit.
+    emit_tapered_ribbon(
+        mesh,
+        base,
+        base + fwd * (core_len * scale),
+        radial_r * 0.28 * scale,
+        0.38,
+        [1.0, 0.92, 0.56, 0.35 * fade],
+        [1.0, 1.0, 0.94, 0.98 * fade],
+        [1.0, 0.99, 0.90, 0.98 * fade],
+        flash.roll + std::f32::consts::FRAC_PI_4,
+        meta,
+    );
+
+    // Radial directional star prongs around the muzzle.
+    let prong_base_col = [1.0, 0.95, 0.74, 0.92 * fade];
+    let prong_tip_col = [1.0, 0.56, 0.14, 0.10 * fade];
+    for i in 0..prongs {
+        let angle = i as f32 * std::f32::consts::TAU / prongs as f32;
+        let radial = right * angle.cos() + up * angle.sin();
+        let tangent = -right * angle.sin() + up * angle.cos();
+        let prong_len = radial_r * scale * if i % 2 == 0 { 1.0 } else { 0.76 };
+        let tip = base + radial * prong_len + fwd * (prong_len * 0.26);
+        emit_double_sided_spike(
+            mesh,
+            base,
+            tip,
+            tangent,
+            radial_r * 0.17 * scale,
+            prong_base_col,
+            prong_tip_col,
+            meta,
+        );
+    }
+}
+
+fn emit_smoke_wisp(mesh: &mut MeshBuilder, wisp: SmokeWisp, pos: SimVec3) {
+    const VERTICES: [Vec3; 6] = [
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    ];
+    const TRIANGLES: [[usize; 3]; 8] = [
+        [0, 4, 2],
+        [0, 2, 5],
+        [0, 5, 3],
+        [0, 3, 4],
+        [1, 2, 4],
+        [1, 5, 2],
+        [1, 3, 5],
+        [1, 4, 3],
+    ];
+    let t = (wisp.age / wisp.duration).clamp(0.0, 1.0);
+    let alpha = wisp.peak_alpha * (1.0 - t);
+    if alpha < 0.025 {
+        return;
+    }
+    let radius = wisp.start_radius + (wisp.end_radius - wisp.start_radius) * t.sqrt();
+    let center = render_point(pos);
+    let rot = glam::Quat::from_rotation_y(wisp.roll + t * 0.8);
+    let verts = VERTICES.map(|v| center + rot * (v * Vec3::new(1.0, 1.12, 0.92) * radius));
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(wisp.floor)
+        .with_flags(MaterialFlags::UNLIT);
+    for (idx, [a, b, c]) in TRIANGLES.into_iter().enumerate() {
+        let shade = if idx < 4 { 1.0 } else { 0.88 };
+        let color = [
+            wisp.color[0] * shade,
+            wisp.color[1] * shade,
+            wisp.color[2] * shade,
+            alpha,
+        ];
+        mesh.push_triangle(verts[a], verts[b], verts[c], color, meta);
+    }
+}
+
+fn emit_impact_streak(mesh: &mut MeshBuilder, impact: ImpactStreak) {
+    let t = (impact.age / impact.duration).clamp(0.0, 1.0);
+    let fade = 1.0 - t;
+    if fade < 0.03 {
+        return;
+    }
+    let sample = |time: f32| {
+        impact.origin + impact.vel * time - SimVec3::Z * (0.5 * impact.gravity * time * time)
+    };
+    let head_t = impact.age + 0.014;
+    let tail_t = (head_t - impact.tail_dt).max(0.0);
+    let p_head = render_point(sample(head_t));
+    let p_tail = render_point(sample(tail_t));
+    let head = [
+        impact.head_color[0],
+        impact.head_color[1],
+        impact.head_color[2],
+        impact.head_color[3] * fade,
+    ];
+    let body = [
+        impact.head_color[0] * 0.7 + impact.tail_color[0] * 0.3,
+        impact.head_color[1] * 0.7 + impact.tail_color[1] * 0.3,
+        impact.head_color[2] * 0.7 + impact.tail_color[2] * 0.3,
+        (impact.head_color[3] * 0.65) * fade,
+    ];
+    let tail = [
+        impact.tail_color[0],
+        impact.tail_color[1],
+        impact.tail_color[2],
+        impact.tail_color[3] * fade,
+    ];
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(impact.floor)
+        .with_flags(MaterialFlags::UNLIT);
+    emit_tapered_ribbon(
+        mesh,
+        p_tail,
+        p_head,
+        impact.half_width * (0.5 + 0.5 * fade),
+        0.68,
+        head,
+        body,
+        tail,
+        impact.roll,
+        meta,
+    );
 }
 
 fn emit_blast_lobe(
@@ -759,7 +1562,15 @@ mod tests {
         for cell in &mut frame.dynamic.local_visibility.cells {
             cell.visibility = TileVisibility::Visible;
         }
-        assert!(effects.prepare(&frame, 0.1).is_empty());
+        // Flash expires quickly (~48ms), while the brief gunsmoke wisp fades out by ~0.30s.
+        assert!(effects.flashes.len() == 1);
+        let after_flash = effects.prepare(&frame, 0.06);
+        after_flash.validate().unwrap();
+        assert!(effects.flashes.is_empty());
+        for _ in 0..4 {
+            let _ = effects.prepare(&frame, 0.1);
+        }
+        assert!(effects.prepare(&frame, 0.0).is_empty());
     }
 
     #[test]
@@ -912,7 +1723,17 @@ mod tests {
         assert_eq!(effects.flames.last().unwrap().to, to);
         let visual_muzzle = from + SimVec3::new(0.1, 0.1, 0.0);
         let mut aligned = Effects::new();
-        aligned.prepare_with_muzzles(&frame, 0.0, Some(visual_muzzle), &[], None);
+        aligned.prepare_with_muzzles(
+            &frame,
+            0.0,
+            Some(MuzzlePose {
+                pos: visual_muzzle,
+                forward: SimVec3::X,
+                is_first_person: false,
+            }),
+            &[],
+            None,
+        );
         assert_eq!(aligned.flames.first().unwrap().from, visual_muzzle);
         assert_eq!(aligned.flames.last().unwrap().to, to);
         assert!(
@@ -982,5 +1803,233 @@ mod tests {
             effects.prepare(&frame, 0.0).is_empty(),
             "projectile without 3D LOS is culled even when floor tiles are visible"
         );
+    }
+
+    #[test]
+    fn tapered_tracer_uses_eight_triangles_starts_at_posed_muzzle_and_never_reverses() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+
+        let torso = frame.dynamic.player.foot_pos + SimVec3::Z * 1.1;
+        let posed = MuzzlePose {
+            pos: torso + SimVec3::X * 0.55,
+            forward: SimVec3::X,
+            is_first_person: false,
+        };
+        let target = torso + SimVec3::X * 14.0;
+        frame.events = vec![ActionEvent::BulletTrace {
+            weapon: Weapon::AssaultRifle,
+            from: torso,
+            to: target,
+            hit_normal: -SimVec3::X,
+            hit_material: MaterialCategory::None,
+        }];
+
+        // Standalone trace without ShotFired produces exactly 8 triangles (crossed double-sided tapered ribbon).
+        let mut standalone = Effects::new();
+        let mesh = standalone.prepare(&frame, 0.0);
+        mesh.validate().unwrap();
+        assert_eq!(mesh.triangle_count(), 8);
+
+        // Paired with ShotFired, the tracer snaps to the posed muzzle ahead of the torso and travels forward.
+        frame.events = vec![
+            ActionEvent::ShotFired {
+                weapon: Weapon::AssaultRifle,
+                from: frame.dynamic.player.foot_pos,
+                muzzle: torso,
+                floor: 0,
+                facing: Vec2::new(1.0, 0.0),
+                dir: SimVec3::X,
+            },
+            ActionEvent::BulletTrace {
+                weapon: Weapon::AssaultRifle,
+                from: torso,
+                to: target,
+                hit_normal: -SimVec3::X,
+                hit_material: MaterialCategory::None,
+            },
+        ];
+        let mut effects = Effects::new();
+        let shot_mesh = effects.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], None);
+        shot_mesh.validate().unwrap();
+        assert_eq!(effects.traces.len(), 1);
+        assert_eq!(effects.traces[0].from, posed.pos);
+        assert!(
+            effects.traces[0].from.x >= torso.x + 0.5,
+            "tracer must start at the forward barrel tip, never inside the shooter's torso/back"
+        );
+
+        // After one 60fps frame, the tracer tail is already well ahead of the muzzle.
+        frame.events.clear();
+        let next = effects.prepare_with_muzzles(&frame, 1.0 / 60.0, Some(posed), &[], None);
+        next.validate().unwrap();
+        let trace = effects.traces[0];
+        let raw_head = (trace.age + TRACER_INITIAL_ADVANCE) * trace.speed;
+        let tail_dist = (raw_head - trace.streak_len).max(0.0);
+        assert!(tail_dist > 0.5, "tail must clear the muzzle within ~1 frame");
+
+        // Ultra-close target behind the extended barrel tip must never produce a backward tracer.
+        let close_target = torso + SimVec3::X * 0.30;
+        frame.events = vec![
+            ActionEvent::ShotFired {
+                weapon: Weapon::Pistol,
+                from: frame.dynamic.player.foot_pos,
+                muzzle: torso,
+                floor: 0,
+                facing: Vec2::new(1.0, 0.0),
+                dir: SimVec3::X,
+            },
+            ActionEvent::BulletTrace {
+                weapon: Weapon::Pistol,
+                from: torso,
+                to: close_target,
+                hit_normal: -SimVec3::X,
+                hit_material: MaterialCategory::None,
+            },
+        ];
+        let mut close_fx = Effects::new();
+        let close_mesh = close_fx.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], None);
+        close_mesh.validate().unwrap();
+        assert_eq!(close_fx.traces.len(), 1);
+        let dir = close_fx.traces[0].to - close_fx.traces[0].from;
+        assert!(
+            dir.x > 0.0,
+            "clamped point-blank tracer must still travel forward: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn first_person_muzzle_flash_sets_held_flag_and_scavenger_pairs_true_floor() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        frame.dynamic.active_floor = 0;
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+
+        let torso = frame.dynamic.player.foot_pos + SimVec3::Z * 1.1;
+        let fp_muzzle = MuzzlePose {
+            pos: torso + SimVec3::new(0.6, 0.1, 0.2),
+            forward: SimVec3::X,
+            is_first_person: true,
+        };
+        frame.events = vec![ActionEvent::ShotFired {
+            weapon: Weapon::Pistol,
+            from: frame.dynamic.player.foot_pos,
+            muzzle: torso,
+            floor: 0,
+            facing: Vec2::new(1.0, 0.0),
+            dir: SimVec3::X,
+        }];
+        let mut fp_fx = Effects::new();
+        let fp_mesh = fp_fx.prepare_with_muzzles(&frame, 0.0, Some(fp_muzzle), &[], None);
+        fp_mesh.validate().unwrap();
+        assert!(
+            fp_mesh
+                .vertices
+                .iter()
+                .any(|v| v.unpacked_meta().flags.contains(MaterialFlags::FIRST_PERSON_HELD)),
+            "1P muzzle flash geometry must carry MaterialFlags::FIRST_PERSON_HELD"
+        );
+
+        // Multi-pellet Shotgun fired on floor 1 while active_floor == 0 (with an interleaved
+        // MaterialHit event) must pair every BulletTrace to the posed muzzle and true floor 1.
+        let shooter_torso = torso + SimVec3::new(3.0, 0.0, FLOOR_H);
+        let shooter_muzzle = MuzzlePose {
+            pos: shooter_torso + SimVec3::new(0.45, 0.0, -0.05),
+            forward: SimVec3::new(0.9, 0.0, -0.43).normalized(),
+            is_first_person: false,
+        };
+        let hit_tile = zombiebox_core::Tile3D::from_vec2(shooter_torso.xy(), 0);
+        frame.events = vec![
+            ActionEvent::ShotFired {
+                weapon: Weapon::Shotgun,
+                from: shooter_torso - SimVec3::Z,
+                muzzle: shooter_torso,
+                floor: 1,
+                facing: Vec2::new(1.0, 0.0),
+                dir: shooter_muzzle.forward,
+            },
+            ActionEvent::MaterialHit {
+                at: hit_tile,
+                hit_pos: shooter_torso + SimVec3::new(5.0, 0.2, -FLOOR_H),
+                hit_normal: SimVec3::Z,
+                destroyed: false,
+                light_changed: false,
+                material: zombiebox_core::Material::BrickMasonry,
+            },
+            ActionEvent::BulletTrace {
+                weapon: Weapon::Shotgun,
+                from: shooter_torso,
+                to: shooter_torso + SimVec3::new(5.0, 0.2, -FLOOR_H),
+                hit_normal: SimVec3::Z,
+                hit_material: MaterialCategory::Stone,
+            },
+            ActionEvent::BulletTrace {
+                weapon: Weapon::Shotgun,
+                from: shooter_torso,
+                to: shooter_torso + SimVec3::new(5.0, -0.2, -FLOOR_H),
+                hit_normal: SimVec3::Z,
+                hit_material: MaterialCategory::Metal,
+            },
+        ];
+        let mut multi_fx = Effects::new();
+        let multi_mesh =
+            multi_fx.prepare_with_muzzles(&frame, 0.0, Some(shooter_muzzle), &[], None);
+        multi_mesh.validate().unwrap();
+        assert_eq!(multi_fx.traces.len(), 2);
+        for trace in &multi_fx.traces {
+            assert_eq!(trace.from, shooter_muzzle.pos);
+            assert_eq!(trace.floor, 1);
+        }
+        assert!(
+            !multi_fx.impact_streaks.is_empty(),
+            "stone and metal impacts must emit directional ricochet streaks"
+        );
+    }
+
+    #[test]
+    fn material_aware_impacts_emit_distinct_palettes_for_each_surface() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        let from = frame.dynamic.player.foot_pos + SimVec3::Z;
+        let to = from + SimVec3::X * 4.0;
+
+        for (material, expect_wisp) in [
+            (MaterialCategory::Metal, false),
+            (MaterialCategory::Stone, true),
+            (MaterialCategory::Wood, true),
+            (MaterialCategory::Glass, false),
+            (MaterialCategory::Flesh, false),
+        ] {
+            frame.events = vec![ActionEvent::BulletTrace {
+                weapon: Weapon::Pistol,
+                from,
+                to,
+                hit_normal: -SimVec3::X,
+                hit_material: material,
+            }];
+            let mut fx = Effects::new();
+            let mesh = fx.prepare(&frame, 0.0);
+            mesh.validate().unwrap();
+            assert!(
+                !fx.impact_streaks.is_empty(),
+                "{material:?} must emit impact streaks"
+            );
+            assert_eq!(
+                !fx.wisps.is_empty(),
+                expect_wisp,
+                "{material:?} dust puff expectation mismatch"
+            );
+        }
     }
 }

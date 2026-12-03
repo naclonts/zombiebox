@@ -26,6 +26,26 @@ pub fn weapon_nodes(model: WeaponModel) -> &'static [WeaponNode] {
         WeaponModel::SniperRifle => SNIPER_RIFLE_NODES,
     }
 }
+
+/// Resolve an authored socket translation in weapon-local space (+Y up, +Z bore forward).
+#[must_use]
+pub fn weapon_socket_translation(model: WeaponModel, socket_name: &str) -> Option<[f32; 3]> {
+    let nodes = weapon_nodes(model);
+    let mut name = socket_name;
+    let mut found = false;
+    let mut position = [0.0_f32; 3];
+    while let Some(node) = nodes.iter().find(|node| node.name == name) {
+        found = true;
+        position[0] += node.translation[0];
+        position[1] += node.translation[1];
+        position[2] += node.translation[2];
+        match node.parent {
+            Some(parent) => name = parent,
+            None => break,
+        }
+    }
+    found.then_some(position)
+}
 pub fn weapon_mesh(model: WeaponModel, node: &str) -> Option<MeshBuffer> {
     let triangles = match (model, node) {
         (WeaponModel::Axe, "handle") => AXE_HANDLE,
