@@ -108,6 +108,40 @@ fn walk_path_on_floor(game: &mut ActionGame, goal: Tile3D, max_ticks_per_tile: u
     }
 }
 
+fn climb_birch_house_one(game: &mut ActionGame, origin: Position) {
+    let approach = Tile3D::new(origin.x + 10, origin.y + 22, 0);
+    assert!(walk_path_on_floor(game, approach, 70));
+    for (x, y) in [(10, 22), (12, 22), (12, 20)] {
+        let destination = pos_center(Position::new(origin.x + x, origin.y + y));
+        for _ in 0..250 {
+            let delta = destination - game.player_pose().position;
+            if delta.length() < 0.17 && game.player_body().velocity.xy().length() < 0.6 {
+                break;
+            }
+            let moving_up = y == 20;
+            game.step(ActionInput {
+                aim: moving_up.then(|| delta.normalized()),
+                fire: moving_up && game.monster_views().iter().any(|m| {
+                    m.floor == 1 && m.pos.distance(destination) < 1.0
+                }),
+                movement: if delta.length() > 0.10 {
+                    delta.normalized() * (delta.length() * 1.5).clamp(0.20, 0.55)
+                } else {
+                    Vec2::ZERO
+                },
+                quiet_walk: true,
+                ..ActionInput::default()
+            });
+        }
+        assert!(
+            game.player_pose().position.distance(destination) < 0.17,
+            "{:?} could not reach {destination:?} with {} HP",
+            game.player_body(), game.hud().health
+        );
+    }
+    assert_eq!(game.player_pose().floor, 1);
+}
+
 #[test]
 fn birch_street_flat_ground_3d_invariants() {
     let game = ActionGame::residential(42);
@@ -532,15 +566,7 @@ fn multi_floor_3d_shooting_slab_occlusion_and_fall_injury_curve() {
 
     // Climb House 1 stairs to F1.
     let block_origin = game.block_bounds().expect("block bounds").0;
-    let stair_f0 = Tile3D::new(block_origin.x + 12, block_origin.y + 21, 0);
-    assert!(walk_path_on_floor(&mut game, stair_f0, 45));
-    for _ in 0..30 {
-        if game.player_pose().floor == 1 {
-            break;
-        }
-        game.step(ActionInput::default());
-    }
-    assert_eq!(game.player_pose().floor, 1);
+    climb_birch_house_one(&mut game, block_origin);
 
     // Walk next to House 1 F1 south window and shoot downward out onto Floor 0 yard.
     let f1_win = Tile3D::new(h1.x + 2, h1.y + h1.height - 1, 1);
@@ -774,18 +800,10 @@ fn monster_3d_stair_pursuit_and_uneven_county_combat() {
     });
 
     let b_origin = game.block_bounds().expect("block bounds").0;
-    let stair_f0 = Tile3D::new(b_origin.x + 12, b_origin.y + 21, 0);
-    assert!(walk_path_on_floor(&mut game, stair_f0, 45));
-    for _ in 0..30 {
-        if game.player_pose().floor == 1 {
-            break;
-        }
-        game.step(ActionInput::default());
-    }
-    assert_eq!(game.player_pose().floor, 1);
+    climb_birch_house_one(&mut game, b_origin);
 
     // Step aside from the stairwell exit so ascending F0 monsters have an unobstructed F1 landing.
-    let landing_side = Tile3D::new(stair_f0.x - 2, stair_f0.y - 1, 1);
+    let landing_side = Tile3D::new(b_origin.x + 10, b_origin.y + 20, 1);
     let _ = walk_path_on_floor(&mut game, landing_side, 20);
 
     let mut climbed_to_f1 = false;

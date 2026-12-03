@@ -852,16 +852,16 @@ where
         };
         if n.building_id != here.building_id
             || n.surface == Surface::Air
-            || is_room_barrier(n.kind)
             || matches!(n.kind, TileKind::StairsDown | TileKind::StairsBoth)
         {
             continue;
         }
-        // Back wall under `Upper`'s top exit ends at `WALL_HEIGHT` (`FLOOR_H - SLAB_THICKNESS`)
-        // so walking across onto `Upper` from `fl + 1` stays completely unobstructed; side edges
-        // extend to `FLOOR_H` to meet the `fl + 1` stairwell guardrail with zero vertical seam.
+        // A neighboring room wall may be centered in its tile, leaving room to
+        // enter underneath the ramp from its side. Close the stair edge itself.
+        // At the upper exit, feet descend before the capsule clears the back wall.
+        // Give the wall the same clearance as the trimmed slab, projected onto the ramp.
         let top_h = if geom.segment == StairSegment::Upper && d == geom.high_dir {
-            WALL_HEIGHT
+            FLOOR_H - STAIR_SLAB_TRIM * (0.5 * FLOOR_H)
         } else {
             FLOOR_H
         };
@@ -892,15 +892,6 @@ pub fn should_trim_stair_slab(
         StairSegment::Upper => !for_visual && from_stair == geom.high_dir,
         StairSegment::Lower | StairSegment::Landing => false,
     }
-}
-
-pub(crate) fn resolve_stair_high_dir<S: SpatialStageSource + ?Sized>(
-    src: &S,
-    tile: Tile3D,
-    cell: SpatialCell,
-) -> ((i8, i8), (i8, i8)) {
-    let geom = build_stair_geometry(src, tile, 0.0, cell);
-    (geom.low_dir, geom.high_dir)
 }
 
 fn build_stair_geometry<S: SpatialStageSource + ?Sized>(

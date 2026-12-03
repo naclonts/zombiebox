@@ -5116,7 +5116,6 @@ mod tests {
                     for link in &structure.blueprint.stairs {
                         let lower = structure.transform.local_to_world(link.lower);
                         let upper = structure.transform.local_to_world(link.upper);
-                        assert_eq!(lower, upper);
                         let low_tile = Tile3D::from_pos(lower, link.lower.floor);
                         let high_tile = Tile3D::from_pos(upper, link.upper.floor);
                         assert_eq!(forward.stair_link(low_tile).unwrap().0, high_tile);
@@ -5149,37 +5148,19 @@ mod tests {
                     );
                     if first_layout {
                         let link = structure.blueprint.stairs[0];
-                        let lower_landing = structure.transform.local_to_world(link.lower_landing);
+                        let world_tile = |local: crate::LocalCell| {
+                            Tile3D::from_pos(structure.transform.local_to_world(local), local.floor)
+                        };
+                        let lower = world_tile(link.lower_landing);
+                        let upper = world_tile(link.upper_landing);
                         let mut game = crate::action::ActionGame::county_with_world(world.clone());
-                        assert_eq!(
-                            game.teleport(Tile3D::from_pos(lower_landing, link.lower.floor))
-                                .map(Tile3D::pos),
-                            Some(lower_landing)
-                        );
-                        for _ in 0..40 {
-                            game.step(crate::action::ActionInput::default());
+                        assert_eq!(game.teleport(lower), Some(lower));
+                        game.monsters.clear();
+                        game.robot = super::super::Robot::disabled(game.player, game.player_body);
+                        for target in [upper, lower] {
+                            super::super::tests::walk_stair_waypoint(&mut game, target.center());
+                            assert_eq!(game.player_pose().floor, target.floor, "seed {seed}");
                         }
-                        game.step(crate::action::ActionInput {
-                            interact: true,
-                            ..Default::default()
-                        });
-                        assert_eq!(
-                            game.player_pose().floor,
-                            link.upper.floor,
-                            "seed {seed} stair up"
-                        );
-                        for _ in 0..40 {
-                            game.step(crate::action::ActionInput::default());
-                        }
-                        game.step(crate::action::ActionInput {
-                            interact: true,
-                            ..Default::default()
-                        });
-                        assert_eq!(
-                            game.player_pose().floor,
-                            link.lower.floor,
-                            "seed {seed} stair down"
-                        );
                     }
                 } else {
                     for door in &structure.blueprint.doors {
@@ -5446,15 +5427,14 @@ mod tests {
             );
             assert!(colliders.iter().any(|c| matches!(c.kind, ColliderKind::BuildingSlab { building_id, floor, is_roof: true } if building_id == id && floor == expected_floor)));
         }
-        let stair = structure
-            .transform
-            .local_to_world(structure.blueprint.stairs[0].lower);
-        for floor in 0..2 {
-            let tile = Tile3D::from_pos(stair, floor);
-            let (dest, direction) = stage.stair_link(tile).expect("live stair link");
-            assert_eq!(dest.floor, 1 - floor);
-            let landing_dir = if floor == 0 { (-1, 0) } else { (1, 0) };
-            assert_eq!(direction, structure.transform.world_stair_dir(landing_dir));
+        let stair = structure.blueprint.stairs[0];
+        let lower = Tile3D::from_pos(structure.transform.local_to_world(stair.lower), 0);
+        let upper = Tile3D::from_pos(structure.transform.local_to_world(stair.upper), 1);
+        for (from, to, direction) in [(lower, upper, (-1, 0)), (upper, lower, (1, 0))] {
+            assert_eq!(
+                stage.stair_link(from),
+                Some((to, structure.transform.world_stair_dir(direction)))
+            );
         }
         let adjacent = structure
             .transform

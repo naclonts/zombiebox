@@ -167,12 +167,17 @@ impl Building {
             .iter()
             .find(|f| f.floor == floor && f.lower == p)
         {
-            let seg = if f.lower == f.upper {
-                StairSegment::Single
-            } else {
-                StairSegment::Lower
-            };
-            return (TileKind::StairsUp, f.lower_dir, seg);
+            if f.lower == f.upper {
+                let kind = if self.stairs.iter().any(|flight| {
+                    flight.floor + 1 == floor && flight.lower == p && flight.upper == p
+                }) {
+                    TileKind::StairsBoth
+                } else {
+                    TileKind::StairsUp
+                };
+                return (kind, f.lower_dir, StairSegment::Single);
+            }
+            return (TileKind::StairsUp, f.lower_dir, StairSegment::Lower);
         }
         if let Some(f) = self
             .stairs
