@@ -290,12 +290,11 @@ pub struct CountyStage {
     window_rooms: Vec<u16>,
     rooms_version: u64,
     currently_visible: Vec<Tile3D>,
-    /// `(player tile, floor, terrain version)` of the last LOS sweep. The sweep
-    /// output depends only on those inputs — doors, damage and window moves all bump
-    /// `terrain_version` — so an unchanged key can neither reveal nor hide anything
-    /// new and the sweep can be skipped entirely. This mirrors how `rooms_version`
-    /// and the static light cache below are invalidated.
-    visibility_key: Option<(Tile3D, u64)>,
+    /// `(quarter-tile viewer XY, floor, terrain version)` of the last LOS sweep.
+    /// Quantizing to quarter-tile steps invalidates on sub-tile movement so
+    /// approaching a doorway, window, or Keep embrasure updates room visibility
+    /// smoothly while still skipping redundant sweeps when stationary.
+    visibility_key: Option<(i32, i32, Floor, u64)>,
     terrain_version: u64,
     pending_collapses: Vec<Tile3D>,
     starter_open_door: Option<Position>,
@@ -2400,7 +2399,12 @@ impl CountyStage {
         if floor >= self.window_max_floors {
             return;
         }
-        let key = (Tile3D::from_vec2(viewer, floor), self.terrain_version);
+        let key = (
+            (viewer.x * 4.0).round() as i32,
+            (viewer.y * 4.0).round() as i32,
+            floor,
+            self.terrain_version,
+        );
         if self.visibility_key == Some(key) {
             return;
         }
@@ -5680,5 +5684,28 @@ mod tests {
         game.teleport(Tile3D::from_pos(prop.tile.pos(), 0))
             .expect("teleport back");
         assert_eq!(count(&game), 1);
+    }
+
+    #[test]
+    fn county_visibility_cache_invalidates_on_sub_tile_movement() {
+        let world = World::new(42);
+        let (mut stage, spawn, _) = CountyStage::new(&world, 42);
+        let base = spawn.center();
+        stage.update_visibility(base, spawn.floor);
+        let key_center = stage.visibility_key.expect("visibility key set");
+
+        // Sub-tile move of 0.35 tiles stays inside the same integer tile but must
+        // invalidate the quantized cache key so peeking doorways/embrasures updates smoothly.
+        let shifted = Vec2::new(base.x + 0.35, base.y);
+        assert_eq!(
+            Tile3D::from_vec2(base, spawn.floor),
+            Tile3D::from_vec2(shifted, spawn.floor)
+        );
+        stage.update_visibility(shifted, spawn.floor);
+        let key_shifted = stage.visibility_key.expect("visibility key updated");
+        assert_ne!(
+            key_center, key_shifted,
+            "sub-tile movement must invalidate CountyStage::visibility_key"
+        );
     }
 }

@@ -84,6 +84,29 @@ impl ActorPart {
             .position(|p| *p == self)
             .unwrap_or(0)
     }
+
+    /// Authored weapon-local `socket_muzzle` position (+Y up, +Z bore forward, primary grip at origin).
+    #[must_use]
+    pub fn muzzle_local(self) -> Option<Vec3> {
+        match self {
+            Self::Pistol => {
+                super::weapons::weapon_socket_translation(WeaponModel::Pistol, "socket_muzzle")
+                    .map(Vec3::from_array)
+            }
+            Self::Shotgun => {
+                super::weapons::weapon_socket_translation(WeaponModel::Shotgun, "socket_muzzle")
+                    .map(Vec3::from_array)
+            }
+            Self::RocketLauncher => super::weapons::weapon_socket_translation(
+                WeaponModel::RocketLauncher,
+                "socket_muzzle",
+            )
+            .map(Vec3::from_array),
+            Self::AssaultRifle | Self::BoltLauncher => Some(Vec3::new(0.0, 0.120, 0.564)),
+            Self::Flamethrower => Some(Vec3::new(0.0, 0.082, 0.501)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

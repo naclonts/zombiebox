@@ -568,7 +568,7 @@ impl Presentation {
         self.last_zombie_lod_counts = [0; 4];
         for record in self
             .actors
-            .prepare_zombie_records(&frame.dynamic, &self.zombie_skeletons)
+            .prepare_zombie_records(&frame.dynamic, &self.zombie_skeletons, game)
         {
             let archetype_index = zombie_archetype_index(record.archetype);
             let local_bounds = self.zombie_bounds[archetype_index];
