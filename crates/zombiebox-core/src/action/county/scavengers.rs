@@ -462,10 +462,11 @@ impl Population {
                 home.shelter_slots.len() - 1 - usize::from(id.slot.saturating_sub(1))
             }] };
             let mut inventory = Inventory::new();
-            // Every member has a melee fallback; a small deterministic share carry
-            // a firearm and finite ammunition from the group's initial equipment.
+            // Every member has a melee fallback and a starter medkit; a small
+            // deterministic share carry a firearm and finite ammunition.
             inventory.accept_loot(crate::action::CacheLoot {
                 weapon: Some(Weapon::Axe),
+                medkits: 1,
                 ..Default::default()
             });
             let kit = crate::action::mix64(group_seed ^ u64::from(id.slot));
@@ -473,7 +474,6 @@ impl Population {
                 inventory.accept_loot(crate::action::CacheLoot {
                     weapon: Some(Weapon::Pistol),
                     pistol_ammo: 8 + (kit % 9) as u16,
-                    medkits: u8::from(kit % 4 == 0),
                     ..Default::default()
                 });
             }
@@ -637,11 +637,15 @@ impl Population {
             if !matches!(group.duty, GroupDuty::Scavenge) {
                 continue;
             }
+            let mut healed_offscreen = false;
             group.roster.retain_mut(|id, human| {
                 if human.hp == 0 || human.fort_post.is_some() {
                     return true;
                 }
                 let local = movement.humans.contains_key(&id);
+                if !local && is_at_home(&group.home, human) {
+                    healed_offscreen |= heal_offscreen_member(human);
+                }
                 let hazardous = hazard_at_position(hazards, human.pose.position, human.pose.floor);
                 if !local || hazardous {
                     release_resupply(human, id, &mut claimed_targets, None);
@@ -682,6 +686,9 @@ impl Population {
                 }
                 true
             });
+            if healed_offscreen && group.target.is_none() && group.stock.medkits > 0 {
+                distribute_home_medkits(group);
+            }
         }
         if !hazards.is_empty() {
             for (&region, group) in &self.groups {
@@ -1100,10 +1107,15 @@ impl Population {
                     group.stock.deposit(&mut human.cargo);
                     group.completed_trips += 1;
                     group.fatigue = group.fatigue.saturating_add(1).min(5);
-                    group.stock.equip(&mut human.inventory);
+                    group.stock.equip_armaments(&mut human.inventory);
                     group.target = None;
                     group.next_decision = tick + DECISION_TICKS * (1 + u64::from(group.fatigue));
                     human.goal = None;
+                    human.search_at = None;
+                    distribute_home_medkits(group);
+                    if heal_offscreen_at_base(group, stage, &self.detailed) {
+                        distribute_home_medkits(group);
+                    }
                 } else if let Some(start) = human.search_at {
                     if tick
                         >= start
@@ -1210,7 +1222,11 @@ impl Population {
                             continue;
                         }
                         let preview = stage.preview_scavenger_cache(cache_id);
-                        let fits = preview.is_some_and(|loot| human.cargo.can_carry(loot));
+                        let fits = preview.is_some_and(|loot| {
+                            let (_, cargo_loot) =
+                                split_collector_medkits(human.inventory.medkits, loot);
+                            human.cargo.can_carry(cargo_loot)
+                        });
                         if let Some(loot) = fits
                             .then(|| {
                                 stage.try_take_county_cache(
@@ -1222,9 +1238,18 @@ impl Population {
                             .flatten()
                         {
                             *group.successes.entry(cache_id).or_default() += 1;
-                            // Keep the pickup in cargo until the collector reaches
-                            // home; equipment is distributed from stock on deposit.
-                            human.cargo.add_loot(loot);
+                            let (take_medkits, mut cargo_loot) =
+                                split_collector_medkits(human.inventory.medkits, loot);
+                            if take_medkits > 0 {
+                                let rem = human.inventory.accept_loot(CacheLoot {
+                                    medkits: take_medkits,
+                                    ..CacheLoot::default()
+                                });
+                                cargo_loot.medkits += rem.medkits;
+                            }
+                            // Keep remaining pickup in cargo until the collector reaches
+                            // home; equipment and surplus medkits are shared on deposit.
+                            human.cargo.add_loot(cargo_loot);
                         } else if preview.is_none() {
                             group.depleted.insert(cache_id);
                         }
@@ -1371,6 +1396,70 @@ impl Population {
             }
         }
     }
+}
+
+#[inline]
+fn split_collector_medkits(held_medkits: u8, loot: CacheLoot) -> (u8, CacheLoot) {
+    let take_medkits = loot
+        .medkits
+        .min(economy::SCAVENGER_MEDKIT_CAP.saturating_sub(held_medkits));
+    let mut cargo_loot = loot;
+    cargo_loot.medkits = loot.medkits - take_medkits;
+    (take_medkits, cargo_loot)
+}
+
+fn is_at_home(home: &SitePlan, human: &Human) -> bool {
+    let home_tile = home.shelter_slots[0];
+    let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+    home.shelter_slots.contains(&at)
+        || (human.pose.floor == home_tile.floor
+            && human.pose.position.distance(home_tile.center()) <= 8.0)
+}
+
+fn distribute_home_medkits(group: &mut Group) {
+    let home = &group.home;
+    let mut inventories: Vec<&mut Inventory> = group
+        .roster
+        .iter_mut()
+        .filter(|(_, human)| human.hp > 0 && human.fort_post.is_none() && is_at_home(home, human))
+        .map(|(_, human)| &mut human.inventory)
+        .collect();
+    group.stock.distribute_medkits(&mut inventories);
+}
+
+fn heal_offscreen_member(human: &mut Human) -> bool {
+    human.inventory.tick_timers(&mut Vec::new());
+    if human.hp > crate::action::SCAVENGER_HEAL_HP_THRESHOLD {
+        return false;
+    }
+    human.inventory.try_use_medkit_3d(
+        &mut human.hp,
+        6,
+        human.pose.position.extend(0.0),
+        human.pose.floor,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+}
+
+fn heal_offscreen_at_base(
+    group: &mut Group,
+    stage: &CountyStage,
+    detailed: &BTreeSet<GroupMemberId>,
+) -> bool {
+    let home = &group.home;
+    let mut any_healed = false;
+    group.roster.retain_mut(|id, human| {
+        let is_local = detailed.contains(&id)
+            && stage.contains_world_tile(
+                Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
+            );
+        if human.hp > 0 && human.fort_post.is_none() && !is_local && is_at_home(home, human) {
+            any_healed |= heal_offscreen_member(human);
+        }
+        true
+    });
+    any_healed
 }
 
 #[inline]

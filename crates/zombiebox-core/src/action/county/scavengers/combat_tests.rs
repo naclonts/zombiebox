@@ -1301,3 +1301,168 @@ fn fort_defenders_remain_detailed_and_fight_when_player_is_over_60_tiles_away() 
         "intruder must take damage from fort defenders while player is >60 tiles away"
     );
 }
+
+#[test]
+fn scavenger_retains_medkit_above_threshold_and_heals_at_or_below_three() {
+    let (mut game, id, pos, _) = setup();
+    game.monsters.clear();
+
+    for light_hp in [5_u8, 4] {
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!()
+        };
+        county.with_scavenger_state(id, |hp, inv| {
+            *hp = light_hp;
+            *inv = Inventory::new();
+            inv.medkits = 1;
+        });
+        game.events.clear();
+        game.noises.clear();
+        game.step_scavenger_combat();
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let person = county
+            .local_scavengers(pos)
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        assert_eq!(
+            person.hp, light_hp,
+            "scavenger at hp {light_hp} must not waste a medkit"
+        );
+        assert_eq!(person.inventory.medkits, 1);
+        assert!(!game.events.iter().any(|e| matches!(
+            e,
+            ActionEvent::ScavengerCue {
+                id: source,
+                kind: crate::action::ScavengerCueKind::Heal,
+                ..
+            } if *source == id
+        )));
+    }
+
+    let Stage::County(county) = &mut game.stage else {
+        unreachable!()
+    };
+    county.with_scavenger_state(id, |hp, inv| {
+        *hp = 3;
+        inv.medkits = 1;
+    });
+    game.events.clear();
+    game.step_scavenger_combat();
+    let Stage::County(county) = &game.stage else {
+        unreachable!()
+    };
+    let person = county
+        .local_scavengers(pos)
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(person.hp, 6);
+    assert_eq!(person.inventory.medkits, 0);
+    assert!(game.events.iter().any(|e| matches!(
+        e,
+        ActionEvent::ScavengerCue {
+            id: source,
+            kind: crate::action::ScavengerCueKind::Heal,
+            ..
+        } if *source == id
+    )));
+}
+
+#[test]
+fn county_scavengers_spawn_with_medkit_and_heal_quietly_offscreen_at_base() {
+    let mut game = ActionGame::county(42);
+    let (region, id, home) = {
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let (&region, group) = county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .iter()
+            .next()
+            .unwrap();
+        for (member_id, human) in group.roster.iter() {
+            assert_eq!(
+                human.inventory.medkits, 1,
+                "every county scavenger {member_id:?} must spawn with 1 medkit"
+            );
+        }
+        let (id, _) = group.roster.iter().next().unwrap();
+        (region, id, group.home.shelter_slots[0])
+    };
+
+    // Move the player far away so the group is offscreen and not detailed.
+    let far = Tile3D::new(home.x + 120, home.y, 0);
+    assert!(game.teleport(far).is_some());
+    {
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!()
+        };
+        county.with_scavenger_state(id, |hp, inv| {
+            *hp = 2;
+            inv.medkits = 1;
+            inv.medkit_cooldown = 0;
+        });
+        let pop = county.scavengers.as_mut().unwrap();
+        pop.detailed.remove(&id);
+        let group = pop.groups.get_mut(&region).unwrap();
+        let human = group.roster.get_mut(id).unwrap();
+        human.pose.position = home.center();
+        human.pose.floor = home.floor;
+    }
+
+    game.events.clear();
+    game.noises.clear();
+    game.step(crate::action::ActionInput::default());
+
+    let Stage::County(county) = &game.stage else {
+        unreachable!()
+    };
+    let human = county
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .get(&region)
+        .unwrap()
+        .roster
+        .iter()
+        .find(|(m, _)| *m == id)
+        .unwrap()
+        .1;
+    assert_eq!(human.hp, 5);
+    assert_eq!(human.inventory.medkits, 0);
+    assert!(!game.events.iter().any(|e| matches!(
+        e,
+        ActionEvent::ScavengerCue {
+            kind: crate::action::ScavengerCueKind::Heal,
+            ..
+        } | ActionEvent::Healed { .. }
+    )));
+    assert!(!game
+        .noises
+        .iter()
+        .any(|n| matches!(n.kind, crate::action::NoiseKind::MedkitUse)));
+}
+
+#[test]
+fn collector_loot_split_caps_personal_medkits_and_spills_excess_to_cargo() {
+    let loot = crate::action::CacheLoot {
+        medkits: 4,
+        pistol_ammo: 10,
+        ..Default::default()
+    };
+    let (take, cargo) = super::split_collector_medkits(1, loot);
+    assert_eq!(take, 1);
+    assert_eq!(cargo.medkits, 3);
+    assert_eq!(cargo.pistol_ammo, 10);
+
+    let (take_full, cargo_full) = super::split_collector_medkits(2, loot);
+    assert_eq!(take_full, 0);
+    assert_eq!(cargo_full.medkits, 4);
+}
