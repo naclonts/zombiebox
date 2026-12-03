@@ -580,6 +580,37 @@ impl MeshBuilder {
             .extend_from_slice(&[base, base + 1, base + 2]);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_colored_triangle(
+        &mut self,
+        p0: Vec3,
+        c0: [f32; 4],
+        p1: Vec3,
+        c1: [f32; 4],
+        p2: Vec3,
+        c2: [f32; 4],
+        meta: VertexMeta,
+    ) {
+        let cross = (p1 - p0).cross(p2 - p0);
+        if cross.length_squared() <= 1e-12 {
+            return;
+        }
+        let normal = cross.normalize();
+        let base = self.mesh.vertices.len() as u32;
+        self.mesh
+            .vertices
+            .push(WorldVertex::with_meta(p0, normal, c0, meta));
+        self.mesh
+            .vertices
+            .push(WorldVertex::with_meta(p1, normal, c1, meta));
+        self.mesh
+            .vertices
+            .push(WorldVertex::with_meta(p2, normal, c2, meta));
+        self.mesh
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
     pub fn push_quad(
         &mut self,
         p0: Vec3,
