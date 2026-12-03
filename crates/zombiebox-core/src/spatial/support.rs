@@ -2,24 +2,51 @@
 
 use super::query::{HitSurface, SupportSurface, SurfaceQuad};
 use super::{FLOOR_H, SupportId, Vec2, Vec3, sample_quad_00_11};
+use crate::action::StairSegment;
 use crate::{Material, Tile3D};
 
-/// Unified `3 × 3` vertex height patch representing straight or L-turn winder stairs
-/// from `z_low` (`tile.floor`) to `z_low + FLOOR_H` (`tile.floor + 1`).
+/// Unified `3 × 3` vertex height patch representing single-tile stairs, multi-tile ~41° straight
+/// ramp segments (`Lower`/`Upper`), or flat corner landings (`Landing`) in a `f -> f + 1` flight.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StairGeometry {
     pub tile: Tile3D,
-    /// Unit cardinal direction `(dx, dy)` toward the lower-floor (`tile.floor`) entry tile.
+    pub segment: StairSegment,
+    /// Unit cardinal direction `(dx, dy)` toward the lower-elevation neighbor (`low_dir` on entry).
     pub low_dir: (i8, i8),
-    /// Unit cardinal direction `(dx, dy)` toward the upper-floor (`tile.floor + 1`) exit tile.
+    /// Unit cardinal direction `(dx, dy)` toward the higher-elevation neighbor (`high_dir` on exit).
     pub high_dir: (i8, i8),
     /// `3 × 3` vertex elevations `[iv][iu]` at `ox = -0.5 + 0.5 * iu`, `oy = -0.5 + 0.5 * iv`.
     pub grid: [[f32; 3]; 3],
 }
 
 impl StairGeometry {
-    /// Builds a `3 × 3` stair patch from `z_low` to `z_low + FLOOR_H`.
+    /// Builds a full-story single-tile `3 × 3` stair patch from `z_low` to `z_low + FLOOR_H`.
     pub fn new(tile: Tile3D, z_low: f32, low_dir: (i8, i8), high_dir: (i8, i8)) -> Self {
+        Self::with_segment(tile, StairSegment::Single, z_low, low_dir, high_dir)
+    }
+
+    /// Builds a `3 × 3` stair patch for `segment` across `z_low + segment.elevation_span() * FLOOR_H`.
+    pub fn with_segment(
+        tile: Tile3D,
+        segment: StairSegment,
+        z_low: f32,
+        low_dir: (i8, i8),
+        high_dir: (i8, i8),
+    ) -> Self {
+        let (frac_start, frac_end) = segment.elevation_span();
+        Self::with_span(tile, segment, z_low, low_dir, high_dir, frac_start, frac_end)
+    }
+
+    /// Builds a `3 × 3` stair patch spanning normalized elevation fractions `[frac_start, frac_end]`.
+    pub fn with_span(
+        tile: Tile3D,
+        segment: StairSegment,
+        z_low: f32,
+        low_dir: (i8, i8),
+        high_dir: (i8, i8),
+        frac_start: f32,
+        frac_end: f32,
+    ) -> Self {
         let low_dir = if low_dir == (0, 0) { (-1, 0) } else { low_dir };
         let high_dir = if high_dir == (0, 0) || high_dir == low_dir {
             (-low_dir.0, -low_dir.1)
@@ -27,10 +54,12 @@ impl StairGeometry {
             high_dir
         };
 
-        let is_straight = high_dir == (-low_dir.0, -low_dir.1);
+        let is_straight = segment != StairSegment::Landing
+            && (segment != StairSegment::Single
+                || (high_dir.0 == -low_dir.0 && high_dir.1 == -low_dir.1));
         let mut grid = [[z_low; 3]; 3];
 
-        // Normalized elevation fractions for a 90-degree L-turn winder stair.
+        // Normalized elevation fractions for a 90-degree L-turn winder fallback stair.
         // `ia` progresses away from `low_dir` (`0` at low entry border -> `2` opposite).
         // `ib` progresses toward `high_dir` (`0` opposite exit -> `2` at high exit border).
         const WINDER_FRAC: [[f32; 3]; 3] = [
@@ -43,14 +72,22 @@ impl StairGeometry {
             let oy = -0.5 + 0.5 * iv as f32;
             for (iu, cell) in row.iter_mut().enumerate() {
                 let ox = -0.5 + 0.5 * iu as f32;
-                let frac = if is_straight {
-                    (ox * high_dir.0 as f32 + oy * high_dir.1 as f32) + 0.5
+                let frac = if segment == StairSegment::Landing {
+                    frac_start
+                } else if is_straight {
+                    let ramp_dir = if segment == StairSegment::Lower {
+                        (-low_dir.0, -low_dir.1)
+                    } else {
+                        high_dir
+                    };
+                    let t = (ox * ramp_dir.0 as f32 + oy * ramp_dir.1 as f32) + 0.5;
+                    frac_start + (frac_end - frac_start) * t
                 } else {
                     let a = -(ox * low_dir.0 as f32 + oy * low_dir.1 as f32);
                     let b = ox * high_dir.0 as f32 + oy * high_dir.1 as f32;
                     let ia = ((a + 0.5) * 2.0).round().clamp(0.0, 2.0) as usize;
                     let ib = ((b + 0.5) * 2.0).round().clamp(0.0, 2.0) as usize;
-                    WINDER_FRAC[ib][ia]
+                    frac_start + (frac_end - frac_start) * WINDER_FRAC[ib][ia]
                 };
                 *cell = z_low + frac * FLOOR_H;
             }
@@ -58,16 +95,24 @@ impl StairGeometry {
 
         Self {
             tile,
+            segment,
             low_dir,
             high_dir,
             grid,
         }
     }
 
-    /// True if `high_dir` is directly opposite `low_dir` (planar ramp).
+    /// True if the patch is a single planar ramp or flat landing (`1` quad).
     #[inline]
     pub const fn is_straight(&self) -> bool {
-        self.high_dir.0 == -self.low_dir.0 && self.high_dir.1 == -self.low_dir.1
+        !matches!(self.segment, StairSegment::Single)
+            || (self.high_dir.0 == -self.low_dir.0 && self.high_dir.1 == -self.low_dir.1)
+    }
+
+    /// True if this patch is a flat intermediate landing.
+    #[inline]
+    pub const fn is_landing(&self) -> bool {
+        matches!(self.segment, StairSegment::Landing)
     }
 
     /// Samples the exact `(z, unit_normal)` of the `00 -> 11` stair surface at `xy`.

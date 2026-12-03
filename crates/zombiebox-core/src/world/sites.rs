@@ -105,6 +105,15 @@ pub struct Room {
     pub floor: u8,
     pub kind: RoomKind,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildingStairFlight {
+    pub floor: u8,
+    pub lower: Position,
+    pub upper: Position,
+    pub lower_dir: (i8, i8),
+    pub upper_dir: (i8, i8),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Building {
     pub min: Position,
@@ -118,6 +127,7 @@ pub struct Building {
     pub layout: Vec<Room>,
     pub wings: Vec<crate::action::WingRect>,
     pub(crate) door_axes: Vec<(Position, u8, crate::action::DoorAxis)>,
+    pub(crate) stairs: Vec<BuildingStairFlight>,
     // Compact, row-major floor maps; ground level is also copied into tiles.
     features: Vec<Vec<Feature>>,
 }
@@ -139,6 +149,76 @@ impl Building {
             }
         }
         None
+    }
+
+    /// Returns `(tile_kind, stair_dir, stair_segment)` for a `Feature::Stairs` cell.
+    pub fn stair_cell_spec(
+        &self,
+        p: Position,
+        floor: u8,
+    ) -> (
+        crate::action::TileKind,
+        (i8, i8),
+        crate::action::StairSegment,
+    ) {
+        use crate::action::{StairSegment, TileKind};
+        if let Some(f) = self
+            .stairs
+            .iter()
+            .find(|f| f.floor == floor && f.lower == p)
+        {
+            if f.lower == f.upper {
+                let kind = if self.stairs.iter().any(|flight| {
+                    flight.floor + 1 == floor && flight.lower == p && flight.upper == p
+                }) {
+                    TileKind::StairsBoth
+                } else {
+                    TileKind::StairsUp
+                };
+                return (kind, f.lower_dir, StairSegment::Single);
+            }
+            return (TileKind::StairsUp, f.lower_dir, StairSegment::Lower);
+        }
+        if let Some(f) = self
+            .stairs
+            .iter()
+            .find(|f| f.floor + 1 == floor && f.upper == p)
+        {
+            let seg = if f.lower == f.upper {
+                StairSegment::Single
+            } else {
+                StairSegment::Upper
+            };
+            return (TileKind::StairsDown, f.upper_dir, seg);
+        }
+        if let Some(f) = self
+            .stairs
+            .iter()
+            .find(|f| f.floor == floor && f.upper == p)
+        {
+            return (TileKind::StairsUp, f.upper_dir, StairSegment::Upper);
+        }
+        if let Some(f) = self
+            .stairs
+            .iter()
+            .find(|f| f.floor + 1 == floor && f.lower == p)
+        {
+            return (TileKind::StairsDown, f.lower_dir, StairSegment::Lower);
+        }
+        let kind = match (floor, self.floors) {
+            (0, _) => TileKind::StairsUp,
+            (f, mf) if f > 0 && f + 1 < mf => TileKind::StairsBoth,
+            _ => TileKind::StairsDown,
+        };
+        (kind, (1, 0), StairSegment::Single)
+    }
+
+    pub fn is_stair_endpoint(&self, p: Position, floor: u8) -> bool {
+        self.stairs.is_empty()
+            || self
+                .stairs
+                .iter()
+                .any(|f| (f.floor == floor && f.lower == p) || (f.floor + 1 == floor && f.upper == p))
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,6 +629,45 @@ fn floorplan(
     let midx = min.x + split_x;
     let midy = min.y + split_y;
     let stair = Position::new(min.x + 1, min.y + 1);
+    let mut stairs = Vec::new();
+    let multi_stair_fits = floors > 1
+        && midx - min.x >= 5
+        && midy - min.y >= 4
+        && min.x + 4 < max.x
+        && min.y + 3 + i32::from(floors > 2) < max.y;
+    if floors > 1 {
+        if multi_stair_fits {
+            for f in 0..floors - 1 {
+                if f % 2 == 0 {
+                    stairs.push(BuildingStairFlight {
+                        floor: f,
+                        lower: Position::new(min.x + 2, min.y + 2),
+                        upper: Position::new(min.x + 3, min.y + 2),
+                        lower_dir: (-1, 0),
+                        upper_dir: (1, 0),
+                    });
+                } else {
+                    stairs.push(BuildingStairFlight {
+                        floor: f,
+                        lower: Position::new(min.x + 3, min.y + 3),
+                        upper: Position::new(min.x + 2, min.y + 3),
+                        lower_dir: (1, 0),
+                        upper_dir: (-1, 0),
+                    });
+                }
+            }
+        } else {
+            for f in 0..floors - 1 {
+                stairs.push(BuildingStairFlight {
+                    floor: f,
+                    lower: stair,
+                    upper: stair,
+                    lower_dir: (1, 0),
+                    upper_dir: (0, 1),
+                });
+            }
+        }
+    }
     for floor in 0..floors {
         // Upper stories keep the stair shaft and move partitions around it.
         let midx = (midx + i32::from(floor)).min(max.x - 3);
@@ -656,8 +775,11 @@ fn floorplan(
                 set(&mut map, min, w, other, Feature::Door);
             }
         }
-        if floors > 1 {
-            set(&mut map, min, w, stair, Feature::Stairs);
+        for flight in &stairs {
+            if flight.floor == floor || flight.floor + 1 == floor {
+                set(&mut map, min, w, flight.lower, Feature::Stairs);
+                set(&mut map, min, w, flight.upper, Feature::Stairs);
+            }
         }
         let rooms = room_kinds(k, floor);
         let boxes = [
@@ -691,7 +813,12 @@ fn floorplan(
                     if i % 2 == 0 { a.x } else { b.x },
                     if i < 2 { a.y } else { b.y },
                 );
-                if p != stair && p.distance(entry) > 3 && a != b {
+                let is_stair_area = stairs.iter().any(|flight| {
+                    p == flight.lower
+                        || p == flight.upper
+                        || (p == Position::new(flight.upper.x + flight.upper_dir.0 as i32, flight.upper.y + flight.upper_dir.1 as i32))
+                });
+                if !is_stair_area && p != stair && p.distance(entry) > 3 && a != b {
                     set(&mut map, min, w, p, Feature::Furniture);
                 }
             }
@@ -768,7 +895,21 @@ fn floorplan(
     )];
     let mut door_axes = Vec::new();
     for (floor, map) in features.iter_mut().enumerate() {
-        connect_floor(map, min, max, if floor == 0 { entry } else { stair });
+        let start = if floor == 0 {
+            entry
+        } else {
+            stairs
+                .iter()
+                .find(|s| usize::from(s.floor) + 1 == floor)
+                .map(|s| {
+                    Position::new(
+                        s.upper.x + i32::from(s.upper_dir.0),
+                        s.upper.y + i32::from(s.upper_dir.1),
+                    )
+                })
+                .unwrap_or(stair)
+        };
+        connect_floor(map, min, max, start);
         door_axes.extend(normalize_doors(map, min, max, floor as u8));
     }
     Building {
@@ -783,6 +924,7 @@ fn floorplan(
         layout,
         wings,
         door_axes,
+        stairs,
         features,
     }
 }
@@ -860,9 +1002,11 @@ fn populate(
             continue;
         }
         if building.feature_at(p, floor) == Some(Feature::Stairs) {
-            for next_floor in 0..building.floors {
-                if building.feature_at(p, next_floor) == Some(Feature::Stairs) {
-                    queue.push_back((p, next_floor));
+            for flight in &building.stairs {
+                if flight.floor == floor && flight.lower == p {
+                    queue.push_back((flight.upper, flight.floor + 1));
+                } else if flight.floor + 1 == floor && flight.upper == p {
+                    queue.push_back((flight.lower, flight.floor));
                 }
             }
         }
@@ -870,7 +1014,11 @@ fn populate(
             let q = Position::new(p.x + dx, p.y + dy);
             if building
                 .feature_at(q, floor)
-                .is_some_and(|f| f != Feature::Empty && f.walkable())
+                .is_some_and(|f| {
+                    f != Feature::Empty
+                        && f.walkable()
+                        && (f != Feature::Stairs || building.is_stair_endpoint(q, floor))
+                })
             {
                 queue.push_back((q, floor));
             }
@@ -1661,6 +1809,7 @@ pub(super) fn expansion_building(min: Position, district: District, foundation_z
         }],
         wings: vec![],
         door_axes: vec![(entry, 0, crate::action::DoorAxis::AlongX)],
+        stairs: Vec::new(),
         features: vec![cells],
     }
 }

@@ -419,11 +419,18 @@ fn reserve_circulation(blueprint: &BlueprintGrid) -> HashSet<LocalCell> {
     }
     for stair in &blueprint.stairs {
         for cell in [
-            stair.lower,
-            stair.upper,
-            stair.lower_landing,
-            stair.upper_landing,
-        ] {
+            Some(stair.lower),
+            Some(stair.upper),
+            Some(stair.lower_landing),
+            Some(stair.upper_landing),
+            stair.landing,
+            Some(LocalCell::new(stair.lower.u, stair.lower.v, stair.upper.floor)),
+            Some(LocalCell::new(stair.upper.u, stair.upper.v, stair.lower.floor)),
+            stair.landing.map(|m| LocalCell::new(m.u, m.v, stair.upper.floor)),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if blueprint
                 .cell(cell)
                 .is_some_and(|cell| cell.kind.walkable())

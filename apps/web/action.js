@@ -674,10 +674,6 @@
         return "[E] CLIMB";
       case 5:
         return `[E] DROP ${Math.max(1, floor)}F`;
-      case 6:
-        return `[E] STAIRS ${floor + 2}F`;
-      case 7:
-        return `[E] STAIRS ${Math.max(1, floor)}F`;
       case 8:
         return "[E] MOUNT MOTORCYCLE";
       case 9:

@@ -11,8 +11,10 @@ pub mod support;
 pub mod terrain;
 
 pub use action_adapter::{
-    ActionSpatialView, WorldSpatialView, resolve_actor_support, resolve_tile_support,
-    semantic_floor_for_body, support_normal_at,
+    ActionSpatialView, STAIR_RAILING_HEIGHT, STAIR_RAILING_THICKNESS, STAIR_SLAB_TRIM,
+    StairCellInfo, StairWallBox, WorldSpatialView, resolve_actor_support,
+    resolve_stair_geometry_with, resolve_tile_support, semantic_floor_for_body,
+    should_trim_stair_slab, stair_enclosure_boxes, stairwell_railing_boxes, support_normal_at,
 };
 pub use collision::{raycast_world, sphere_cast_world};
 pub use kinematics::{

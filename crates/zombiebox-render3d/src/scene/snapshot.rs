@@ -2,8 +2,8 @@ use zombiebox_core::{
     ActionEvent, ActionGame, ActionMode, ActionOutcome, BuildingId, BuildingInfo, BuildingStyle,
     CHUNK_SIZE, CHUNK_VERTICES, CacheView, District, FLOOR_H, Feature, Floor, Ground,
     LightSourceView, Material, MonsterId, MonsterView, Position, ProjectileView, PropKind, PropView,
-    Surface, SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility, VehicleId, VehicleView,
-    WallOrientation, World,
+    StairSegment, Surface, SurvivorView, Tile3D, TileKind, TileRenderInfo, TileVisibility,
+    VehicleId, VehicleView, WallOrientation, World,
 };
 
 use crate::coords::{ChunkCoord, RenderAabb, SimVec3};
@@ -129,6 +129,7 @@ pub struct FloorCellSnapshot {
     pub indoor: bool,
     pub orientation: WallOrientation,
     pub stair_dir: (i8, i8),
+    pub stair_segment: StairSegment,
     /// Latest visibility sampled at snapshot time (for dynamic updates use `LocalVisibilityGrid`).
     pub visibility: TileVisibility,
     /// Latest core tile light `0..=255` (excluded from `static_fingerprint`).
@@ -147,6 +148,7 @@ impl Default for FloorCellSnapshot {
             indoor: false,
             orientation: WallOrientation::AlongX,
             stair_dir: (0, 0),
+            stair_segment: StairSegment::Single,
             visibility: TileVisibility::Hidden,
             core_light: 0,
         }
@@ -178,6 +180,7 @@ impl FloorCellSnapshot {
             indoor: info.indoor,
             orientation: info.orientation,
             stair_dir: info.stair_dir,
+            stair_segment: info.stair_segment,
             visibility: info.visibility,
             core_light: info.light,
         }
@@ -744,6 +747,7 @@ fn hash_floor_cell(h: &mut Fnv1a64, cell: &FloorCellSnapshot) {
     h.write_u8(orientation_discriminant(cell.orientation));
     h.write_i8(cell.stair_dir.0);
     h.write_i8(cell.stair_dir.1);
+    h.write_u8(cell.stair_segment as u8);
 }
 
 #[inline]

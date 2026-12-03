@@ -88,6 +88,7 @@ enum ZbInteractKind {
     ZB_INTERACT_CLOSE_DOOR = 3,
     ZB_INTERACT_CLIMB_WINDOW = 4,
     ZB_INTERACT_DROP_WINDOW = 5,
+    /* Discriminants 6 and 7 are deprecated/unused (stairs are walk-only); 8..=14 preserved for ABI. */
     ZB_INTERACT_STAIRS_UP = 6,
     ZB_INTERACT_STAIRS_DOWN = 7,
     ZB_INTERACT_MOUNT = 8,

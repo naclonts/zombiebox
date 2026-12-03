@@ -73,7 +73,10 @@ fn legacy_site(b: &Building, wake: Position) -> Option<SitePlan> {
             for x in b.min.x..=b.max.x {
                 let pos = Position::new(x, y);
                 let tile = Tile3D::from_pos(pos, floor);
-                if b.feature_at(pos, floor).is_some_and(Feature::walkable) {
+                let walkable_cell = b.feature_at(pos, floor).is_some_and(|f| {
+                    f.walkable() && (f != Feature::Stairs || b.is_stair_endpoint(pos, floor))
+                });
+                if walkable_cell {
                     walkable.insert(tile);
                     if x > b.min.x
                         && x < b.max.x
@@ -84,16 +87,14 @@ fn legacy_site(b: &Building, wake: Position) -> Option<SitePlan> {
                         search_points.push(tile);
                     }
                 }
-                if floor + 1 < b.floors
-                    && b.feature_at(pos, floor) == Some(Feature::Stairs)
-                    && b.feature_at(pos, floor + 1) == Some(Feature::Stairs)
-                {
-                    let upper = Tile3D::from_pos(pos, floor + 1);
-                    stairs.insert((tile, upper));
-                    stairs.insert((upper, tile));
-                }
             }
         }
+    }
+    for flight in &b.stairs {
+        let lo = Tile3D::from_pos(flight.lower, flight.floor);
+        let hi = Tile3D::from_pos(flight.upper, flight.floor + 1);
+        stairs.insert((lo, hi));
+        stairs.insert((hi, lo));
     }
     search_points.sort_by_key(|p| {
         (
@@ -159,7 +160,24 @@ pub(crate) fn describe_region(world: &World, region: RegionKey) -> RegionPlan {
                 let mut walkable = BTreeSet::new();
                 let mut search_points = Vec::new();
                 for (local, pos, cell) in structure.world_cells() {
-                    if cell.kind.walkable() {
+                    let stair_walkable = match cell.kind {
+                        crate::world::blueprint::BlueprintKind::Stairs { up: true, down: false } => {
+                            matches!(
+                                cell.stair_segment,
+                                crate::action::StairSegment::Single
+                                    | crate::action::StairSegment::Lower
+                            )
+                        }
+                        crate::world::blueprint::BlueprintKind::Stairs { up: false, down: true } => {
+                            matches!(
+                                cell.stair_segment,
+                                crate::action::StairSegment::Single
+                                    | crate::action::StairSegment::Upper
+                            )
+                        }
+                        _ => cell.kind.walkable(),
+                    };
+                    if stair_walkable {
                         let tile = Tile3D::from_pos(pos, local.floor);
                         walkable.insert(tile);
                         if cell.indoor

@@ -15,9 +15,9 @@ use crate::{CHUNK_SIZE, House, Position, World};
 use super::types::{
     BLOCK_HEIGHT, BLOCK_WIDTH, BuildingId, BuildingInfo, BuildingStyle, BuildingUid, CacheId,
     CacheKind, CacheLoot, CacheView, CombatWorld, DamageKind, DoorAxis, DynamicFlashView, Floor,
-    LightKind, LightSourceView, Material, MonsterKind, NUM_FLOORS, PropKind, SpatialCell, Surface,
-    Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo, TileVisibility, Vec2,
-    WallOrientation, Weapon, mix64,
+    LightKind, LightSourceView, Material, MonsterKind, NUM_FLOORS, PropKind, SpatialCell,
+    StairSegment, Surface, Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo,
+    TileVisibility, Vec2, WallOrientation, Weapon, mix64,
 };
 
 pub(super) const OUTDOOR_AMBIENT: f32 = 92.0;
@@ -126,7 +126,7 @@ impl BirchContent {
                     floor.len() != house.height
                         || floor.iter().any(|row| {
                             row.len() != house.width
-                                || !row.bytes().all(|c| b"P#WODidUV.k,ctqsb".contains(&c))
+                                || !row.bytes().all(|c| b"P#WODidLRUV.k,ctqsb".contains(&c))
                         })
                 })
             {
@@ -134,15 +134,68 @@ impl BirchContent {
             }
             for y in 0..house.height {
                 for x in 0..house.width {
-                    let up = house.f0[y].as_bytes()[x] == b'U';
-                    let down = house.f1[y].as_bytes()[x] == b'V';
-                    if up != down
-                        || (up
-                            && (x == 0
-                                || !b".k,".contains(&house.f0[y].as_bytes()[x - 1])
-                                || !b".k,".contains(&house.f1[y].as_bytes()[x - 1])))
-                    {
+                    let f0c = house.f0[y].as_bytes()[x];
+                    let f1c = house.f1[y].as_bytes()[x];
+                    let is_f0_stair = matches!(f0c, b'L' | b'R' | b'U');
+                    let is_f1_stair = f1c == b'V';
+                    if is_f0_stair != is_f1_stair {
                         return Err(format!("invalid stairs in house {}", house.id));
+                    }
+                    if f0c == b'U' {
+                        let ortho = |bx: usize, by: usize| -> [(usize, usize); 4] {
+                            [
+                                (bx.wrapping_sub(1), by),
+                                (bx + 1, by),
+                                (bx, by.wrapping_sub(1)),
+                                (bx, by + 1),
+                            ]
+                        };
+                        let at = |floor: &[String], bx: usize, by: usize| -> Option<u8> {
+                            (bx < house.width && by < house.height)
+                                .then(|| floor[by].as_bytes()[bx])
+                        };
+                        let adj_r = ortho(x, y)
+                            .into_iter()
+                            .find(|&(nx, ny)| at(&house.f0, nx, ny) == Some(b'R'));
+                        let adj_l = ortho(x, y)
+                            .into_iter()
+                            .find(|&(nx, ny)| at(&house.f0, nx, ny) == Some(b'L'));
+                        if let Some((rx, ry)) = adj_r {
+                            let Some((lx, ly)) = ortho(rx, ry)
+                                .into_iter()
+                                .find(|&(nx, ny)| (nx, ny) != (x, y) && at(&house.f0, nx, ny) == Some(b'L'))
+                            else {
+                                return Err(format!("invalid L-landing stairs in house {}", house.id));
+                            };
+                            let (ax, ay) = (lx as isize + (lx as isize - rx as isize), ly as isize + (ly as isize - ry as isize));
+                            let (ex, ey) = (x as isize + (x as isize - rx as isize), y as isize + (y as isize - ry as isize));
+                            if ax < 0
+                                || ay < 0
+                                || ex < 0
+                                || ey < 0
+                                || !at(&house.f0, ax as usize, ay as usize).is_some_and(|c| b".k,".contains(&c))
+                                || !at(&house.f1, ex as usize, ey as usize).is_some_and(|c| b".k,".contains(&c))
+                            {
+                                return Err(format!("blocked L-landing stair approach/exit in house {}", house.id));
+                            }
+                        } else if let Some((lx, ly)) = adj_l {
+                            let (ax, ay) = (lx as isize + (lx as isize - x as isize), ly as isize + (ly as isize - y as isize));
+                            let (ex, ey) = (x as isize + (x as isize - lx as isize), y as isize + (y as isize - ly as isize));
+                            if ax < 0
+                                || ay < 0
+                                || ex < 0
+                                || ey < 0
+                                || !at(&house.f0, ax as usize, ay as usize).is_some_and(|c| b".k,".contains(&c))
+                                || !at(&house.f1, ex as usize, ey as usize).is_some_and(|c| b".k,".contains(&c))
+                            {
+                                return Err(format!("blocked 2-tile stair approach/exit in house {}", house.id));
+                            }
+                        } else if x == 0
+                            || !b".k,".contains(&house.f0[y].as_bytes()[x - 1])
+                            || !b".k,".contains(&house.f1[y].as_bytes()[x - 1])
+                        {
+                            return Err(format!("invalid stairs in house {}", house.id));
+                        }
                     }
                 }
             }
@@ -361,6 +414,7 @@ pub(super) struct Cell {
     pub(super) visibility: TileVisibility,
     pub(super) door_axis: Option<DoorAxis>,
     pub(super) stair_dir: (i8, i8),
+    pub(super) stair_segment: StairSegment,
 }
 
 impl Cell {
@@ -379,6 +433,7 @@ impl Cell {
             visibility: TileVisibility::Hidden,
             door_axis: None,
             stair_dir: (0, 0),
+            stair_segment: StairSegment::Single,
         }
     }
 
@@ -525,6 +580,7 @@ impl ResidentialBlock {
             building_id: cell.building_id,
             orientation: self.wall_orientation(lx, ly, fl),
             stair_dir: cell.stair_dir,
+            stair_segment: cell.stair_segment,
         })
     }
 
@@ -597,6 +653,7 @@ impl ResidentialBlock {
             visibility: cell.visibility,
             orientation,
             stair_dir: cell.stair_dir,
+            stair_segment: cell.stair_segment,
         })
     }
 
@@ -1079,7 +1136,7 @@ impl ResidentialBlock {
                                 false,
                                 (0, 0),
                             ),
-                            b'U' => (
+                            b'L' | b'R' | b'U' => (
                                 Surface::WoodFloor,
                                 TileKind::StairsUp,
                                 Material::None,
@@ -1159,6 +1216,68 @@ impl ResidentialBlock {
                         cell.indoor = !on_perimeter;
                         cell.load_bearing = load_bearing;
                         cell.stair_dir = stair_dir;
+                        cell.stair_segment = match ch {
+                            b'L' => StairSegment::Lower,
+                            b'R' => StairSegment::Landing,
+                            _ => StairSegment::Single,
+                        };
+                    }
+                }
+            }
+
+            // Resolve multi-tile stair segment & directional links (`Lower -> [Landing ->] Upper`).
+            for by in 0..bp.height {
+                for bx in 0..bp.width {
+                    if bp.f0[by].as_bytes()[bx] != b'U' {
+                        continue;
+                    }
+                    let u_lx = bp.x + bx;
+                    let u_ly = bp.y + by;
+                    let find_adj = |tx: usize, ty: usize, byte: u8| -> Option<(usize, usize)> {
+                        [
+                            (tx.wrapping_sub(1), ty),
+                            (tx + 1, ty),
+                            (tx, ty.wrapping_sub(1)),
+                            (tx, ty + 1),
+                        ]
+                        .into_iter()
+                        .find(|&(nx, ny)| {
+                            nx < bp.width && ny < bp.height && bp.f0[ny].as_bytes()[nx] == byte
+                        })
+                    };
+                    if let Some((rx, ry)) = find_adj(bx, by, b'R') {
+                        if let Some((lx_b, ly_b)) = find_adj(rx, ry, b'L') {
+                            let low_dir = ((lx_b as i32 - rx as i32) as i8, (ly_b as i32 - ry as i32) as i8);
+                            let high_dir = ((bx as i32 - rx as i32) as i8, (by as i32 - ry as i32) as i8);
+                            let l_lx = bp.x + lx_b;
+                            let l_ly = bp.y + ly_b;
+                            let r_lx = bp.x + rx;
+                            let r_ly = bp.y + ry;
+                            for fl in 0..NUM_FLOORS {
+                                let lc = self.cell_mut(l_lx, l_ly, fl);
+                                lc.stair_segment = StairSegment::Lower;
+                                lc.stair_dir = low_dir;
+                                let rc = self.cell_mut(r_lx, r_ly, fl);
+                                rc.stair_segment = StairSegment::Landing;
+                                rc.stair_dir = if fl == 0 { low_dir } else { high_dir };
+                                let uc = self.cell_mut(u_lx, u_ly, fl);
+                                uc.stair_segment = StairSegment::Upper;
+                                uc.stair_dir = high_dir;
+                            }
+                        }
+                    } else if let Some((lx_b, ly_b)) = find_adj(bx, by, b'L') {
+                        let high_dir = ((bx as i32 - lx_b as i32) as i8, (by as i32 - ly_b as i32) as i8);
+                        let low_dir = (-high_dir.0, -high_dir.1);
+                        let l_lx = bp.x + lx_b;
+                        let l_ly = bp.y + ly_b;
+                        for fl in 0..NUM_FLOORS {
+                            let lc = self.cell_mut(l_lx, l_ly, fl);
+                            lc.stair_segment = StairSegment::Lower;
+                            lc.stair_dir = low_dir;
+                            let uc = self.cell_mut(u_lx, u_ly, fl);
+                            uc.stair_segment = StairSegment::Upper;
+                            uc.stair_dir = high_dir;
+                        }
                     }
                 }
             }
@@ -1901,13 +2020,25 @@ impl CombatWorld for ResidentialBlock {
     }
 
     fn is_walkable(&self, tile: Tile3D, can_vault_window: bool) -> bool {
-        if !self.has_floor(tile) {
+        let Some((lx, ly, fl)) = self.world_to_local(tile) else {
+            return false;
+        };
+        let cell = self.cell_at(lx, ly, fl);
+        if cell.surface == Surface::Air {
             return false;
         }
-        match self.obstruction(tile) {
-            TileObstruction::Open => true,
-            TileObstruction::BrokenWindow => can_vault_window && tile.floor == 0,
-            _ => false,
+        match cell.kind {
+            TileKind::StairsUp => {
+                matches!(cell.stair_segment, StairSegment::Single | StairSegment::Lower)
+            }
+            TileKind::StairsDown => {
+                matches!(cell.stair_segment, StairSegment::Single | StairSegment::Upper)
+            }
+            _ => match self.obstruction(tile) {
+                TileObstruction::Open => true,
+                TileObstruction::BrokenWindow => can_vault_window && tile.floor == 0,
+                _ => false,
+            },
         }
     }
 
@@ -1919,12 +2050,57 @@ impl CombatWorld for ResidentialBlock {
     fn stair_link(&self, tile: Tile3D) -> Option<(Tile3D, (i8, i8))> {
         let (lx, ly, fl) = self.world_to_local(tile)?;
         let cell = self.cell_at(lx, ly, fl);
-        match (fl, cell.kind) {
-            (0, TileKind::StairsUp) if self.cell_at(lx, ly, 1).kind == TileKind::StairsDown => {
+        match (fl, cell.kind, cell.stair_segment) {
+            (0, TileKind::StairsUp, StairSegment::Single)
+                if self.cell_at(lx, ly, 1).kind == TileKind::StairsDown =>
+            {
                 Some((Tile3D::new(tile.x, tile.y, 1), cell.stair_dir))
             }
-            (1, TileKind::StairsDown) if self.cell_at(lx, ly, 0).kind == TileKind::StairsUp => {
+            (1, TileKind::StairsDown, StairSegment::Single)
+                if self.cell_at(lx, ly, 0).kind == TileKind::StairsUp =>
+            {
                 Some((Tile3D::new(tile.x, tile.y, 0), cell.stair_dir))
+            }
+            (0, TileKind::StairsUp, StairSegment::Lower) => {
+                let mut cx = tile.x - i32::from(cell.stair_dir.0);
+                let mut cy = tile.y - i32::from(cell.stair_dir.1);
+                if let Some((nlx, nly, _)) = self.world_to_local(Tile3D::new(cx, cy, 0)) {
+                    let mid = self.cell_at(nlx, nly, 0);
+                    if mid.building_id == cell.building_id
+                        && mid.kind == TileKind::StairsUp
+                        && mid.stair_segment == StairSegment::Landing
+                    {
+                        let out_dir = self.cell_at(nlx, nly, 1).stair_dir;
+                        cx += i32::from(out_dir.0);
+                        cy += i32::from(out_dir.1);
+                    }
+                }
+                let (ulx, uly, _) = self.world_to_local(Tile3D::new(cx, cy, 1))?;
+                let upper = self.cell_at(ulx, uly, 1);
+                (upper.building_id == cell.building_id
+                    && upper.kind == TileKind::StairsDown
+                    && upper.stair_segment == StairSegment::Upper)
+                    .then_some((Tile3D::new(cx, cy, 1), upper.stair_dir))
+            }
+            (1, TileKind::StairsDown, StairSegment::Upper) => {
+                let mut cx = tile.x - i32::from(cell.stair_dir.0);
+                let mut cy = tile.y - i32::from(cell.stair_dir.1);
+                if let Some((nlx, nly, _)) = self.world_to_local(Tile3D::new(cx, cy, 0)) {
+                    let mid = self.cell_at(nlx, nly, 0);
+                    if mid.building_id == cell.building_id
+                        && mid.kind == TileKind::StairsUp
+                        && mid.stair_segment == StairSegment::Landing
+                    {
+                        cx += i32::from(mid.stair_dir.0);
+                        cy += i32::from(mid.stair_dir.1);
+                    }
+                }
+                let (llx, lly, _) = self.world_to_local(Tile3D::new(cx, cy, 0))?;
+                let lower = self.cell_at(llx, lly, 0);
+                (lower.building_id == cell.building_id
+                    && lower.kind == TileKind::StairsUp
+                    && lower.stair_segment == StairSegment::Lower)
+                    .then_some((Tile3D::new(cx, cy, 0), lower.stair_dir))
             }
             _ => None,
         }
@@ -2534,32 +2710,48 @@ mod tests {
                             TileKind::StairsUp => {
                                 assert_eq!(fl, 0);
                                 stairs_up_count += 1;
-                                let (paired, dir) = block
-                                    .stair_link(tile)
-                                    .expect("StairsUp must link to StairsDown");
-                                assert_eq!(paired, Tile3D::new(tile.x, tile.y, 1));
-                                assert_eq!(dir, (-1, 0));
-                                let landing_f0 =
-                                    Tile3D::new(tile.x + dir.0 as i32, tile.y + dir.1 as i32, 0);
-                                let landing_f1 =
-                                    Tile3D::new(tile.x + dir.0 as i32, tile.y + dir.1 as i32, 1);
-                                assert!(
-                                    block.is_walkable(landing_f0, false),
-                                    "F0 stair landing blocked"
-                                );
-                                assert!(
-                                    block.is_walkable(landing_f1, false),
-                                    "F1 stair landing blocked"
-                                );
+                                let info = block.tile_render_info(tile.pos(), fl).unwrap();
+                                if matches!(
+                                    info.stair_segment,
+                                    StairSegment::Single | StairSegment::Lower
+                                ) {
+                                    let (paired, dir) = block
+                                        .stair_link(tile)
+                                        .expect("StairsUp Lower/Single must link to StairsDown");
+                                    assert_eq!(paired.floor, 1);
+                                    let landing_f0 = Tile3D::new(
+                                        tile.x + info.stair_dir.0 as i32,
+                                        tile.y + info.stair_dir.1 as i32,
+                                        0,
+                                    );
+                                    let landing_f1 = Tile3D::new(
+                                        paired.x + dir.0 as i32,
+                                        paired.y + dir.1 as i32,
+                                        1,
+                                    );
+                                    assert!(
+                                        block.is_walkable(landing_f0, false),
+                                        "F0 stair landing blocked"
+                                    );
+                                    assert!(
+                                        block.is_walkable(landing_f1, false),
+                                        "F1 stair landing blocked"
+                                    );
+                                }
                             }
                             TileKind::StairsDown => {
                                 assert_eq!(fl, 1);
                                 stairs_down_count += 1;
-                                let (paired, dir) = block
-                                    .stair_link(tile)
-                                    .expect("StairsDown must link to StairsUp");
-                                assert_eq!(paired, Tile3D::new(tile.x, tile.y, 0));
-                                assert_eq!(dir, (-1, 0));
+                                let info = block.tile_render_info(tile.pos(), fl).unwrap();
+                                if matches!(
+                                    info.stair_segment,
+                                    StairSegment::Single | StairSegment::Upper
+                                ) {
+                                    let (paired, _) = block
+                                        .stair_link(tile)
+                                        .expect("StairsDown Upper/Single must link to StairsUp");
+                                    assert_eq!(paired.floor, 0);
+                                }
                             }
                             TileKind::Door { .. } => {
                                 let info = block.tile_render_info(tile.pos(), fl).unwrap();
@@ -2659,8 +2851,8 @@ mod tests {
                 }
             }
 
-            assert_eq!(stairs_up_count, 3);
-            assert_eq!(stairs_down_count, 3);
+            assert_eq!(stairs_up_count, 8);
+            assert_eq!(stairs_down_count, 8);
             assert!(f0_windows >= 15);
             assert!(f1_windows >= 15);
         }

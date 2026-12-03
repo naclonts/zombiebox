@@ -80,7 +80,7 @@ impl ActionGame {
     pub fn rain_trial(seed: u64) -> Result<(Self, RainTrial), &'static str> {
         use super::{
             BuildingInfo, BuildingStyle, BuildingUid, CellAttachment, CustomCellSpec, Material,
-            PropAnchor, PropFacing, PropId, PropSpan, TileKind, Weapon,
+            PropAnchor, PropFacing, PropId, PropSpan, StairSegment, TileKind, Weapon,
         };
         use crate::Position;
 
@@ -150,6 +150,7 @@ impl ActionGame {
                     load_bearing: bearing,
                     door_axis: None,
                     stair_dir: (0, 0),
+                    stair_segment: StairSegment::Single,
                 });
             }
         }

@@ -792,25 +792,25 @@ fn birch_street_stairs_window_drop_and_collapse_fall() {
     let shape = BodyShape::new(0.23, 1.05);
     let params = MoveParams::default();
 
-    // 1. Stair ascent and descent in House 1: (11, 21) -> (12, 21) -> (12, 20) on 2F, then back down.
+    // 1. Stair ascent and descent in House 1: (10, 22) -> (12, 22) -> (12, 20) on 2F, then back down.
     let mut game = ActionGame::residential(42);
     let origin = game.block().unwrap().origin();
     let spatial = game.spatial();
 
-    let landing_f0 = Vec2::new((origin.x + 11) as f32, (origin.y + 21) as f32);
-    let stair_xy = Vec2::new((origin.x + 12) as f32, (origin.y + 21) as f32);
+    let landing_f0 = Vec2::new((origin.x + 10) as f32, (origin.y + 22) as f32);
+    let stair_xy = Vec2::new((origin.x + 12) as f32, (origin.y + 22) as f32);
     let exit_f1 = Vec2::new((origin.x + 12) as f32, (origin.y + 20) as f32);
 
     let mut state = BodyState::grounded(
         landing_f0.extend(0.0),
         0.0,
-        SupportId::Floor(Tile3D::new(origin.x + 11, origin.y + 21, 0)),
+        SupportId::Floor(Tile3D::new(origin.x + 10, origin.y + 22, 0)),
     );
     let mut saw_stair = false;
     let mut max_z = 0.0_f32;
 
     // Walk East onto stair centerline.
-    for _ in 0..45 {
+    for _ in 0..60 {
         let res = move_kinematic_with_horizontal_vel(
             &spatial,
             shape,
@@ -833,7 +833,7 @@ fn birch_street_stairs_window_drop_and_collapse_fall() {
     assert!(saw_stair, "must engage SupportId::Stair");
 
     // Turn North onto 2F landing (12, 20).
-    for _ in 0..45 {
+    for _ in 0..60 {
         let res = move_kinematic_with_horizontal_vel(
             &spatial,
             shape,
@@ -860,7 +860,7 @@ fn birch_street_stairs_window_drop_and_collapse_fall() {
     );
 
     // Walk back down to F0 landing.
-    for _ in 0..45 {
+    for _ in 0..60 {
         let res = move_kinematic_with_horizontal_vel(
             &spatial,
             shape,
@@ -875,7 +875,7 @@ fn birch_street_stairs_window_drop_and_collapse_fall() {
             break;
         }
     }
-    for _ in 0..45 {
+    for _ in 0..60 {
         let res = move_kinematic_with_horizontal_vel(
             &spatial,
             shape,
@@ -890,12 +890,12 @@ fn birch_street_stairs_window_drop_and_collapse_fall() {
             break;
         }
     }
-    assert!(state.position.z.abs() < 1e-3);
+    assert!(state.position.z.abs() < 1e-3, "{state:?}");
     assert_eq!(
         state.motion,
         MotionState::Grounded(SupportId::Floor(Tile3D::new(
-            origin.x + 11,
-            origin.y + 21,
+            origin.x + 10,
+            origin.y + 22,
             0
         )))
     );
@@ -1270,246 +1270,54 @@ fn county_seed_42_bridge_underpass_and_3story_apartments() {
         .iter()
         .find(|b| b.floors >= 3)
         .expect("Seed 42 has a 3-story Apartments building");
-    let stair_pos = Position::new(apt.min.x + 1, apt.min.y + 1);
-    game.teleport(Tile3D::from_pos(apt.entry, 0))
-        .expect("teleport near 3-story apartments");
-
+    let at = |x, y, floor| Tile3D::new(apt.min.x + x, apt.min.y + y, floor);
+    let first_bottom = at(1, 2, 0);
+    let first_top = at(4, 2, 1);
+    let second_bottom = at(4, 3, 1);
+    let second_top = at(1, 3, 2);
+    game.teleport(first_bottom)
+        .expect("teleport near the first flight");
     let apt_spatial = game.spatial();
     let fz = apt.foundation_z;
-
-    // Start on F0 East of stair (min.x + 2, min.y + 1), walk West onto stair, then South onto F1 (min.x + 1, min.y + 2).
-    let mut apt_state = BodyState::grounded(
-        Vec3::new((stair_pos.x + 1) as f32, stair_pos.y as f32, fz),
+    let mut state = BodyState::grounded(
+        first_bottom.center().extend(fz),
         0.0,
-        SupportId::Floor(Tile3D::new(stair_pos.x + 1, stair_pos.y, 0)),
+        SupportId::Floor(first_bottom),
     );
-
-    // Walk West into (min.x + 1, min.y + 1) on F0 -> F1.
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(-2.5, 0.0),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if (apt_state.position.x - stair_pos.x as f32).abs() < 0.05 {
-            break;
+    for arrival in [
+        first_top,
+        second_bottom,
+        second_top,
+        second_bottom,
+        first_top,
+        first_bottom,
+    ] {
+        for _ in 0..90 {
+            let delta = arrival.center() - state.position.xy();
+            if delta.length() < 0.05 {
+                break;
+            }
+            state = move_kinematic_with_horizontal_vel(
+                &apt_spatial,
+                shape,
+                state,
+                delta.normalized() * 2.5,
+                DT,
+                &params,
+            )
+            .state;
+            assert!(state.motion.is_grounded(), "{state:?}");
         }
-    }
-    assert_eq!(
-        apt_state.motion,
-        MotionState::Grounded(SupportId::Stair(Tile3D::from_pos(stair_pos, 0)))
-    );
-
-    // Turn South onto F1 (min.x + 1, min.y + 2).
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, 2.5),
-            DT,
-            &params,
+        assert!(
+            state.position.xy().distance(arrival.center()) < 0.05,
+            "{state:?} could not reach {arrival:?}"
         );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if apt_state.position.y >= (stair_pos.y + 1) as f32 - 0.05 {
-            break;
-        }
-    }
-    assert!(
-        (apt_state.position.z - floor_elevation(fz, 1)).abs() < 1e-3,
-        "expected F1 elevation {}, got {}",
-        floor_elevation(fz, 1),
-        apt_state.position.z
-    );
-
-    // Walk onto F1 landing (min.x + 2, min.y + 1) then West onto StairsBoth (1 -> 2) and South onto F2!
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(2.5, 0.0),
-            DT,
-            &params,
+        assert!((state.position.z - floor_elevation(fz, arrival.floor)).abs() < 1e-3);
+        assert_eq!(
+            state.motion,
+            MotionState::Grounded(SupportId::Floor(arrival))
         );
-        apt_state = res.state;
-        if apt_state.position.x >= (stair_pos.x + 1) as f32 - 0.05 {
-            break;
-        }
     }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, -2.5),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        if (apt_state.position.y - stair_pos.y as f32).abs() < 0.05 {
-            break;
-        }
-    }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(-2.5, 0.0),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if (apt_state.position.x - stair_pos.x as f32).abs() < 0.05 {
-            break;
-        }
-    }
-    assert_eq!(
-        apt_state.motion,
-        MotionState::Grounded(SupportId::Stair(Tile3D::from_pos(stair_pos, 1)))
-    );
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, 2.5),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if apt_state.position.y >= (stair_pos.y + 1) as f32 - 0.05 {
-            break;
-        }
-    }
-    assert!(
-        (apt_state.position.z - floor_elevation(fz, 2)).abs() < 1e-3,
-        "expected F2 elevation {}, got {}",
-        floor_elevation(fz, 2),
-        apt_state.position.z
-    );
-    assert_eq!(
-        apt_state.motion,
-        MotionState::Grounded(SupportId::Floor(Tile3D::new(
-            stair_pos.x,
-            stair_pos.y + 1,
-            2
-        )))
-    );
-
-    // Descend F2 -> F1 -> F0 via StairsBoth and StairsUp.
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, -2.5),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if (apt_state.position.y - stair_pos.y as f32).abs() < 0.05 {
-            break;
-        }
-    }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(2.5, 0.0),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if apt_state.position.x >= (stair_pos.x + 1) as f32 - 0.05 {
-            break;
-        }
-    }
-    assert!((apt_state.position.z - floor_elevation(fz, 1)).abs() < 1e-3);
-
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, 2.5),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        if apt_state.position.y >= (stair_pos.y + 1) as f32 - 0.05 {
-            break;
-        }
-    }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(-2.5, 0.0),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        if (apt_state.position.x - stair_pos.x as f32).abs() < 0.05 {
-            break;
-        }
-    }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(0.0, -2.5),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if (apt_state.position.y - stair_pos.y as f32).abs() < 0.05 {
-            break;
-        }
-    }
-    for _ in 0..45 {
-        let res = move_kinematic_with_horizontal_vel(
-            &apt_spatial,
-            shape,
-            apt_state,
-            Vec2::new(2.5, 0.0),
-            DT,
-            &params,
-        );
-        apt_state = res.state;
-        assert!(apt_state.motion.is_grounded());
-        if apt_state.position.x >= (stair_pos.x + 1) as f32 - 0.05 {
-            break;
-        }
-    }
-    assert!(
-        (apt_state.position.z - fz).abs() < 1e-3,
-        "expected F0 elevation {fz}, got {}",
-        apt_state.position.z
-    );
-    assert_eq!(
-        apt_state.motion,
-        MotionState::Grounded(SupportId::Floor(Tile3D::new(
-            stair_pos.x + 1,
-            stair_pos.y,
-            0
-        )))
-    );
 }
 
 #[test]

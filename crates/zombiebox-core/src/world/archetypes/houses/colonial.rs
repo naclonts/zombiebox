@@ -161,31 +161,38 @@ pub(super) fn colonial_blueprint(
             }
         }
     }
-    let (stair_u, stair_v) = if side_stair {
-        (left + 1, 4)
+    let (stair_u, lower_v, upper_v, lower_land_v, upper_land_v) = if side_stair {
+        (left + 1, 5, 4, 6, 3)
     } else {
-        (hall, d - 5)
+        (hall, d - 4, d - 5, d - 3, d - 6)
     };
-    for floor in 0..2 {
-        let mut cell = BlueprintCell::new(
-            Stairs {
-                up: floor == 0,
-                down: floor == 1,
-            },
-            Material::WoodLight,
-            Surface::WoodFloor,
-        )
-        .with_room(if floor == 0 { HALL } else { UPSTAIRS_HALL })
-        .indoor()
-        .with_roof();
-        cell.stair_dir = if floor == 0 { (0, 1) } else { (0, -1) };
-        bp.set_cell(LocalCell::new(stair_u, stair_v, floor), cell);
+    for (v, segment, dir) in [
+        (lower_v, crate::action::StairSegment::Lower, (0_i8, 1_i8)),
+        (upper_v, crate::action::StairSegment::Upper, (0_i8, -1_i8)),
+    ] {
+        for floor in 0..2 {
+            let mut cell = BlueprintCell::new(
+                Stairs {
+                    up: floor == 0,
+                    down: floor == 1,
+                },
+                Material::WoodLight,
+                Surface::WoodFloor,
+            )
+            .with_room(if floor == 0 { HALL } else { UPSTAIRS_HALL })
+            .indoor()
+            .with_roof();
+            cell.stair_dir = dir;
+            cell.stair_segment = segment;
+            bp.set_cell(LocalCell::new(stair_u, v, floor), cell);
+        }
     }
     bp.stairs.push(StairLink {
-        lower: LocalCell::new(stair_u, stair_v, 0),
-        upper: LocalCell::new(stair_u, stair_v, 1),
-        lower_landing: LocalCell::new(stair_u, stair_v + 1, 0),
-        upper_landing: LocalCell::new(stair_u, stair_v - 1, 1),
+        lower: LocalCell::new(stair_u, lower_v, 0),
+        landing: None,
+        upper: LocalCell::new(stair_u, upper_v, 1),
+        lower_landing: LocalCell::new(stair_u, lower_land_v, 0),
+        upper_landing: LocalCell::new(stair_u, upper_land_v, 1),
     });
     let entry = LocalCell::new(hall, 0, 0);
     bp.add_door(DoorIntent {

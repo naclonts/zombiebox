@@ -228,6 +228,54 @@ fn has_headroom_at(
     true
 }
 
+fn headroom_block_normal(
+    pos: Vec3,
+    prev_xy: Vec2,
+    shape: BodyShape,
+    colliders: &[Collider],
+    params: &MoveParams,
+) -> Option<Vec2> {
+    let z0 = pos.z + 1e-3;
+    let z1 = pos.z + shape.height - 1e-3;
+    if z1 <= z0 {
+        return None;
+    }
+    let r = (shape.radius - 1e-4).max(0.0);
+    for c in colliders {
+        if !collider_blocks_body(c, colliders, params) {
+            continue;
+        }
+        if c.bounds.max.z <= z0 || c.bounds.min.z >= z1 {
+            continue;
+        }
+        let bmin = c.bounds.min.xy();
+        let bmax = c.bounds.max.xy();
+        if !circle_overlaps_rect_2d(pos.xy(), r, bmin, bmax) {
+            continue;
+        }
+        let closest = Vec2::new(prev_xy.x.clamp(bmin.x, bmax.x), prev_xy.y.clamp(bmin.y, bmax.y));
+        let away = prev_xy - closest;
+        if away.length_squared() > 1e-8 {
+            return Some(away.normalized());
+        }
+        let dl = (prev_xy.x - bmin.x).abs();
+        let dr = (bmax.x - prev_xy.x).abs();
+        let db = (prev_xy.y - bmin.y).abs();
+        let dt = (bmax.y - prev_xy.y).abs();
+        let m = dl.min(dr).min(db).min(dt);
+        return Some(if m == dl {
+            Vec2::new(-1.0, 0.0)
+        } else if m == dr {
+            Vec2::new(1.0, 0.0)
+        } else if m == db {
+            Vec2::new(0.0, -1.0)
+        } else {
+            Vec2::new(0.0, 1.0)
+        });
+    }
+    None
+}
+
 fn depenetrate_xy(
     pos: Vec3,
     shape: BodyShape,
@@ -467,10 +515,34 @@ fn step_kinematic_body_with_obstacles(
         match state.motion {
             MotionState::Grounded(cur_sup) => {
                 let step_delta = state.velocity.xy() * dt_sub;
+                // When climbing on or onto a stair, expand the horizontal sweep height band up to
+                // the projected target elevation so overhead stairwell edges/railings deflect
+                // laterally instead of causing a mid-stair headroom dead-stop.
+                let projected_climb_z = if step_delta.length_squared() > 1e-12 {
+                    world.supports_at(state.position.xy() + step_delta, &mut supports);
+                    select_grounded_support(
+                        &supports,
+                        state.position.z,
+                        Some(cur_sup),
+                        params.max_step_up,
+                        params.max_step_down,
+                        params.max_walkable_slope,
+                        params.avoid_water,
+                    )
+                    .filter(|s| {
+                        (s.is_stair || matches!(cur_sup, SupportId::Stair(_)))
+                            && s.z > state.position.z
+                    })
+                    .map_or(state.position.z, |s| s.z)
+                } else {
+                    state.position.z
+                };
+                let sweep_top_z = state.position.z.max(projected_climb_z);
                 let query_aabb = shape
                     .swept_aabb(
                         state.position,
-                        state.position + step_delta.extend(params.max_step_up),
+                        (state.position.xy() + step_delta)
+                            .extend((state.position.z + params.max_step_up).max(sweep_top_z)),
                     )
                     .expand(0.25);
                 world.colliders_in(query_aabb, &mut colliders);
@@ -485,7 +557,7 @@ fn step_kinematic_body_with_obstacles(
                         break;
                     }
                     let z0 = state.position.z + 1e-3;
-                    let z1 = state.position.z + shape.height - 1e-3;
+                    let z1 = sweep_top_z + shape.height - 1e-3;
                     let mut earliest = first_body_contact(
                         obstacles,
                         cur_xy.extend(state.position.z),
@@ -665,8 +737,17 @@ fn step_kinematic_body_with_obstacles(
                             .max(-params.terminal_velocity);
                         continue;
                     }
+                    let blocked_target_z = obs.z.max(min_collider_step_z).max(bridge_edge_z);
                     let n_slope = if !obs.is_stair && obs.slope() > params.max_walkable_slope {
                         obs.normal.xy().normalized()
+                    } else if let Some(block_n) = headroom_block_normal(
+                        cand_xy.extend(blocked_target_z),
+                        state.position.xy(),
+                        shape,
+                        &colliders,
+                        params,
+                    ) {
+                        block_n
                     } else {
                         (state.position.xy() - cand_xy).normalized()
                     };

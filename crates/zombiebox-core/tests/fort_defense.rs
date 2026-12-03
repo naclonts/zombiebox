@@ -298,7 +298,7 @@ fn multi_seed_fort_placement_doorway_sweeps_stairs_courtyard_and_spot_disabled()
             "seed {seed}"
         );
         let bottom_approach = Tile3D::new(ox + 7, oy + 8, 0);
-        let top_landing = Tile3D::new(ox + 9, oy + 8, 1);
+        let top_landing = Tile3D::new(ox + 10, oy + 8, 1);
         assert_eq!(
             game.tile_render_info(bottom_approach.pos(), 0)
                 .unwrap()
@@ -550,11 +550,22 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
     loot_at(&mut game, Tile3D::new(ox + 10, oy + 8, 0)); // Assault Rifle
     loot_at(&mut game, Tile3D::new(ox + 7, oy + 11, 0)); // Keep F0 Mixed
 
-    // Walk out North Keep door (starts open) to Courtyard N cache, then back into Keep
-    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 9, 0), 200);
-    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 6, 0), 200);
+    // Use the west aisle to reach the north door past the stair enclosure.
+    let north_door = Tile3D::new(ox + 9, oy + 6, 0);
+    let west_aisle = [
+        Tile3D::new(ox + 7, oy + 9, 0),
+        Tile3D::new(ox + 7, oy + 7, 0),
+        Tile3D::new(ox + 9, oy + 7, 0),
+    ];
+    for target in west_aisle {
+        walk_to_tile(&mut game, target, 200);
+    }
+    walk_to_tile(&mut game, north_door, 200);
     loot_at(&mut game, Tile3D::new(ox + 9, oy + 3, 0)); // Courtyard N Mixed
-    walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 6, 0), 200);
+    walk_to_tile(&mut game, north_door, 200);
+    for target in west_aisle.into_iter().rev() {
+        walk_to_tile(&mut game, target, 200);
+    }
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 10, 0), 200);
 
     // Walk out South Keep door (starts open) to Courtyard S cache and the courtyard racks.
@@ -588,53 +599,22 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 10, 0), 200);
     walk_to_tile(&mut game, Tile3D::new(ox + 7, oy + 9, 0), 250);
 
-    // Climb Keep interior stairs from West approach (ox+7, oy+8, 0) East onto F1 (ox+9, oy+8, 1).
+    // Climb Keep interior stairs from West approach (ox+7, oy+8, 0) East onto F1 (ox+10, oy+8, 1).
     let bottom_approach = Tile3D::new(ox + 7, oy + 8, 0);
-    let top_landing = Tile3D::new(ox + 9, oy + 8, 1);
+    let top_landing = Tile3D::new(ox + 10, oy + 8, 1);
     walk_to_tile(&mut game, bottom_approach, 300);
-    for _ in 0..240 {
-        if game.player_pose().floor == 1 {
-            break;
-        }
-        let delta = top_landing.center() - game.player_pose().position;
-        game.step(ActionInput {
-            movement: delta.normalized(),
-            ..ActionInput::default()
-        });
-    }
-    assert_eq!(
-        game.player_pose().floor,
-        1,
-        "player must be able to climb Keep stairs from F0 to F1 on foot (ended at {:?})",
-        game.player_body().position
-    );
+    walk_to_tile(&mut game, top_landing, 240);
 
-    // Loot all 3 Keep F1 caches on foot
-    walk_to_tile(&mut game, Tile3D::new(ox + 10, oy + 8, 1), 300);
+    // Loot all 3 Keep F1 caches on foot.
     loot_at(&mut game, Tile3D::new(ox + 11, oy + 7, 1)); // Flamethrower
     walk_to_tile(&mut game, Tile3D::new(ox + 10, oy + 10, 1), 300);
     loot_at(&mut game, Tile3D::new(ox + 11, oy + 11, 1)); // Keep F1 Mixed
     walk_to_tile(&mut game, Tile3D::new(ox + 9, oy + 10, 1), 300);
     loot_at(&mut game, Tile3D::new(ox + 7, oy + 11, 1)); // Rocket Launcher
 
-    // Walk back down stairs from East top landing (ox+9, oy+8, 1) West to F0
+    // Walk back down stairs from East top landing (ox+10, oy+8, 1) West to F0
     walk_to_tile(&mut game, top_landing, 300);
-    for _ in 0..240 {
-        if game.player_pose().floor == 0 {
-            break;
-        }
-        let delta = bottom_approach.center() - game.player_pose().position;
-        game.step(ActionInput {
-            movement: delta.normalized(),
-            ..ActionInput::default()
-        });
-    }
-    assert_eq!(
-        game.player_pose().floor,
-        0,
-        "player must be able to descend Keep stairs from F1 back to F0 on foot (ended at {:?})",
-        game.player_body().position
-    );
+    walk_to_tile(&mut game, bottom_approach, 240);
 
     // Verify all caches were opened and the player acquired all six weapons, ammo, and medkits.
     let hud = game.hud();

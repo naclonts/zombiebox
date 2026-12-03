@@ -639,7 +639,7 @@ fn actor_meta(floor: u8) -> [u32; 2] {
 mod tests {
     use super::*;
     use crate::scene::SceneManager;
-    use zombiebox_core::ActionGame;
+    use zombiebox_core::{ActionGame, TileVisibility};
 
     fn zombie_skeletons() -> Vec<(zombie::ZombieArchetype, zombie::ZombieSkeleton)> {
         crate::mesh::zombie_skeletons::all_zombie_skeletons()

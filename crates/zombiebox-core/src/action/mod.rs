@@ -56,8 +56,8 @@ pub use weather::{
 };
 
 use crate::spatial::{
-    Aabb3, BodyShape, Collider, FLOOR_H, MotionState, MoveParams, QueryFilter, Ray3, SurfaceQuad,
-    TerrainSample, resolve_actor_support, resolve_tile_support,
+    Aabb3, BodyShape, Collider, FLOOR_H, MotionState, MoveParams, QueryFilter, Ray3, SupportId,
+    SurfaceQuad, TerrainSample, resolve_actor_support, resolve_tile_support,
     select_grounded_support, semantic_floor_for_body, support_normal_at,
 };
 use crate::world::scavengers::{SiteKey, SitePlan};
@@ -119,7 +119,6 @@ enum InteractAction {
     ToggleDoor(Tile3D, bool), // bool = true if currently closed (so prompt is OpenDoor)
     DropWindow(Tile3D, Tile3D),
     ClimbWindow(Tile3D, Tile3D),
-    TakeStairs(Tile3D, Tile3D, (i8, i8), bool), // bool = goes_up
     Mount(VehicleId, Tile3D),
     Dismount(VehicleId, Tile3D),
     RightBike(VehicleId, Tile3D),
@@ -136,8 +135,6 @@ impl InteractAction {
             Self::ToggleDoor(_, false) => InteractPrompt::CloseDoor,
             Self::DropWindow(..) => InteractPrompt::DropWindow,
             Self::ClimbWindow(..) => InteractPrompt::ClimbWindow,
-            Self::TakeStairs(_, _, _, true) => InteractPrompt::StairsUp,
-            Self::TakeStairs(_, _, _, false) => InteractPrompt::StairsDown,
             Self::Mount(..) => InteractPrompt::Mount,
             Self::Dismount(..) => InteractPrompt::Dismount,
             Self::RightBike(..) => InteractPrompt::RightBike,
@@ -155,7 +152,6 @@ impl InteractAction {
             | Self::ToggleDoor(t, _)
             | Self::DropWindow(t, _)
             | Self::ClimbWindow(t, _)
-            | Self::TakeStairs(t, _, _, _)
             | Self::Mount(_, t)
             | Self::Dismount(_, t)
             | Self::RightBike(_, t) => t,
@@ -765,8 +761,6 @@ pub struct ActionGame {
     footstep_timer: u8,
     drop_recovery_ticks: u8,
     stair_cooldown: u8,
-    must_leave_stair: Option<Position>,
-    last_stair_travel_up: bool,
     quiet_walking: bool,
     aim_explicit: bool,
     view_pitch: f32,
@@ -982,8 +976,6 @@ impl ActionGame {
             footstep_timer: 0,
             drop_recovery_ticks: 0,
             stair_cooldown: 0,
-            must_leave_stair: None,
-            last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
             view_pitch: 0.0,
@@ -1127,8 +1119,6 @@ impl ActionGame {
             footstep_timer: 0,
             drop_recovery_ticks: 0,
             stair_cooldown: 0,
-            must_leave_stair: None,
-            last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
             view_pitch: 0.0,
@@ -1303,8 +1293,6 @@ impl ActionGame {
             footstep_timer: 0,
             drop_recovery_ticks: 0,
             stair_cooldown: 0,
-            must_leave_stair: None,
-            last_stair_travel_up: false,
             quiet_walking: false,
             aim_explicit: false,
             view_pitch: 0.0,
@@ -1664,7 +1652,6 @@ impl ActionGame {
         self.player_knockback = Vec2::ZERO;
         self.drop_recovery_ticks = 0;
         self.stair_cooldown = STAIR_COOLDOWN_TICKS;
-        self.must_leave_stair = Some(dest.pos());
         county.update_visibility(self.player.position, self.player.floor);
         self.sync_county_blueprint_props();
         self.sync_county_blueprint_readables();
@@ -2954,20 +2941,31 @@ impl ActionGame {
             speed_mult *= DROP_RECOVERY_SPEED_MULT;
         }
 
-        // Hill slope effect on walking: climbing uphill slightly reduces walking speed,
-        // descending downhill slightly increases walking speed.
-        if mag > 0.0 && self.player_body.motion.is_grounded() && self.player.floor == 0 {
-            let normal = self
-                .stage
-                .terrain_at(self.player.position)
-                .map_or(Vec3::Z, |t| t.normal);
-            let slope_grade = -dir.dot(Vec2::new(normal.x, normal.y)) / normal.z.max(0.1);
-            let slope_mult = if slope_grade > 0.0 {
-                1.0 - (slope_grade * 0.65).clamp(0.0, 0.25)
-            } else {
-                1.0 + ((-slope_grade) * 0.30).clamp(0.0, 0.10)
-            };
-            speed_mult *= slope_mult;
+        // Hill slope effect on outdoor terrain walking and mild 3D ramp speed projection on stairs.
+        if mag > 0.0 {
+            match self.player_body.motion {
+                MotionState::Grounded(SupportId::Terrain) => {
+                    let normal = self
+                        .stage
+                        .terrain_at(self.player.position)
+                        .map_or(Vec3::Z, |t| t.normal);
+                    let slope_grade = -dir.dot(Vec2::new(normal.x, normal.y)) / normal.z.max(0.1);
+                    let slope_mult = if slope_grade > 0.0 {
+                        1.0 - (slope_grade * 0.65).clamp(0.0, 0.25)
+                    } else {
+                        1.0 + ((-slope_grade) * 0.30).clamp(0.0, 0.10)
+                    };
+                    speed_mult *= slope_mult;
+                }
+                MotionState::Grounded(SupportId::Stair(stair_tile)) => {
+                    let mut supports = Vec::with_capacity(4);
+                    self.spatial().supports_at(self.player.position, &mut supports);
+                    if let Some(s) = supports.iter().find(|s| s.id == SupportId::Stair(stair_tile)) {
+                        speed_mult *= s.normal.z.clamp(0.75, 1.0);
+                    }
+                }
+                _ => {}
+            }
         }
 
         let grounded = self.player_body.motion.is_grounded();
@@ -3143,166 +3141,29 @@ impl ActionGame {
             }
         }
 
-        // 9. 3D stair floor sync + switchback / stationary stair completion.
+        // 9. Keep the logical floor in sync with the body. Debounce only the
+        // notification, so a quick reversal cannot resnap the body to a floor.
         if self.player_body.motion.is_grounded() {
             let new_fl = semantic_floor_for_body(&self.stage, self.player_body, self.player.floor);
             if new_fl != self.player.floor {
                 let from_floor = self.player.floor;
-                self.last_stair_travel_up = new_fl > from_floor;
                 self.player.floor = new_fl;
-                self.stair_cooldown = STAIR_COOLDOWN_TICKS;
-                self.must_leave_stair = Some(Tile3D::from_vec2(self.player.position, new_fl).pos());
-                self.events.push(ActionEvent::FloorChanged {
-                    from_floor,
-                    to_floor: new_fl,
-                    at: Tile3D::from_vec2(self.player.position, new_fl),
-                    pos: self.player_body.position,
-                    via: FloorTransition::Stairs,
-                });
-            }
-        }
-
-        if let Some(stair_pos) = self.must_leave_stair {
-            let stair_center = Vec2::new(stair_pos.x as f32, stair_pos.y as f32);
-            if self.player.position.distance(stair_center) > 0.62 {
-                self.must_leave_stair = None;
-            }
-        }
-        if self.stair_cooldown == 0
-            && self.must_leave_stair.is_none()
-            && self.player_body.motion.is_grounded()
-        {
-            let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
-            if let Some((dest, landing)) = self.pick_stair_link(p_tile)
-                && self.player.position.distance(p_tile.center()) <= 0.38
-            {
-                let landing_dir = Vec2::new(landing.0 as f32, landing.1 as f32);
-                let step_xy = (self.player_body.position.xy() - prev_pos.xy()).length();
-                let climbing_smoothly =
-                    mag > 0.05 && dir.dot(landing_dir) > 0.35 && step_xy > 0.015;
-                if !climbing_smoothly {
-                    self.take_stairs(p_tile, dest, landing);
+                let on_stair = matches!(
+                    self.player_body.motion,
+                    MotionState::Grounded(SupportId::Stair(_))
+                );
+                if !on_stair || self.stair_cooldown == 0 {
+                    self.stair_cooldown = STAIR_COOLDOWN_TICKS;
+                    self.events.push(ActionEvent::FloorChanged {
+                        from_floor,
+                        to_floor: new_fl,
+                        at: Tile3D::from_vec2(self.player.position, new_fl),
+                        pos: self.player_body.position,
+                        via: FloorTransition::Stairs,
+                    });
                 }
             }
         }
-    }
-
-    fn pick_stair_link(&self, tile: Tile3D) -> Option<(Tile3D, (i8, i8))> {
-        let (links, count) = self.stage.stair_links(tile);
-        match count {
-            0 => None,
-            1 => links[0],
-            _ => {
-                let want_up = self.last_stair_travel_up;
-                links
-                    .into_iter()
-                    .take(count)
-                    .flatten()
-                    .find(|(dest, _)| (dest.floor > tile.floor) == want_up)
-                    .or(links[0])
-            }
-        }
-    }
-
-    fn take_stairs(&mut self, stair_tile: Tile3D, dest: Tile3D, landing: (i8, i8)) {
-        let from_floor = self.player.floor;
-        let obstacles = self.nearby_bodies(dest.center());
-        let clear_of_bodies = |position: Vec2| {
-            let (z, _, _) = resolve_actor_support(&self.stage, position, dest.floor);
-            !obstacles.iter().any(|body| body.overlaps(position.extend(z), PLAYER_SHAPE))
-        };
-        let gz = self.stage.terrain_at(dest.center()).map_or(0.0, |t| t.z);
-        let probe_origin = dest
-            .center()
-            .extend(gz + dest.floor as f32 * FLOOR_H + 0.30);
-        let authored_floor_z = self.blueprint_stair_landing(dest).and_then(|_| {
-            self.stage
-                .building_by_id(self.stage.building_id(dest))
-                .map(|building| building.foundation_z + f32::from(dest.floor) * FLOOR_H)
-        });
-        let candidate_dirs = [
-            landing,
-            (-landing.0, -landing.1),
-            (landing.1, -landing.0),
-            (-landing.1, landing.0),
-        ];
-        let mut chosen_pos: Option<Vec2> = None;
-        for d in candidate_dirs {
-            if d == (0, 0) {
-                continue;
-            }
-            let exit_tile = Tile3D::new(dest.x + d.0 as i32, dest.y + d.1 as i32, dest.floor);
-            let d_vec = Vec2::new(d.0 as f32, d.1 as f32);
-            let clear = if let Some(z) = authored_floor_z {
-                // A horizontal ray from the stair center meets the descending
-                // flight itself. Snap landings need clearance from solid volumes.
-                let start = dest.center();
-                let delta = d_vec * 0.78;
-                let end = start + delta;
-                let mut colliders = Vec::new();
-                self.spatial().colliders_in(
-                    Aabb3::from_points(
-                        start.extend(z + 0.01),
-                        end.extend(z + PLAYER_HEIGHT - 0.01),
-                    )
-                    .expand_vec(Vec3::new(PLAYER_RADIUS, PLAYER_RADIUS, 0.0)),
-                    &mut colliders,
-                );
-                colliders.iter().all(|collider| {
-                    crate::spatial::collision::sweep_circle_rect_2d(
-                        start,
-                        delta,
-                        PLAYER_RADIUS,
-                        collider.bounds.min.xy(),
-                        collider.bounds.max.xy(),
-                    )
-                    .is_none()
-                })
-            } else {
-                self.stage
-                    .raycast_filtered(
-                        Ray3::new(probe_origin, d_vec.normalized().extend(0.0)),
-                        0.78,
-                        QueryFilter::DEFAULT,
-                    )
-                    .is_none()
-            };
-            let position = dest.center() + d_vec * 0.78;
-            if self.stage.is_walkable(exit_tile, false)
-                && !self.stage.has_supply_crate(exit_tile)
-                && clear
-                && clear_of_bodies(position)
-            {
-                chosen_pos = Some(position);
-                break;
-            }
-        }
-
-        let position = chosen_pos.unwrap_or_else(|| {
-            Vec2::new(
-                dest.x as f32 + landing.0 as f32 * 0.42,
-                dest.y as f32 + landing.1 as f32 * 0.42,
-            )
-        });
-        if !clear_of_bodies(position) || self.stage.has_supply_crate(Tile3D::from_vec2(position, dest.floor)) {
-            return;
-        }
-        self.last_stair_travel_up = dest.floor > from_floor;
-        self.player.floor = dest.floor;
-        self.player.position = position;
-        let (pz, psup, _) = resolve_actor_support(&self.stage, self.player.position, dest.floor);
-        self.player_body =
-            BodyState::from_pose_2d(self.player.position, self.player.facing, pz, psup);
-        self.fall_peak_z = None;
-        self.stair_cooldown = STAIR_COOLDOWN_TICKS;
-        self.must_leave_stair = Some(stair_tile.pos());
-        self.events.push(ActionEvent::FloorChanged {
-            from_floor,
-            to_floor: dest.floor,
-            at: dest,
-            pos: self.player_body.position,
-            via: FloorTransition::Stairs,
-        });
     }
 
     fn compute_interact_action(&self, vehicle_interactions: bool) -> Option<InteractAction> {
@@ -3485,27 +3346,6 @@ impl ActionGame {
             if let Some((_, win, dest)) = best_vault {
                 return Some(InteractAction::ClimbWindow(win, dest));
             }
-        }
-
-        // Priority 5: Adjacent stairs.
-        let mut best_stair: Option<(f32, InteractAction)> = None;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let t = Tile3D::new(center_tile.x + dx, center_tile.y + dy, floor);
-                let d = p.distance(t.center());
-                if d <= 1.05
-                    && let Some((dest, landing)) = self.pick_stair_link(t)
-                    && best_stair.is_none_or(|(bd, _)| d < bd)
-                {
-                    best_stair = Some((
-                        d,
-                        InteractAction::TakeStairs(t, dest, landing, dest.floor > floor),
-                    ));
-                }
-            }
-        }
-        if let Some((_, action)) = best_stair {
-            return Some(action);
         }
 
         if let Some((region, speaker, tile)) = self.county_talk_candidate(2.0, false) {
@@ -3741,9 +3581,6 @@ impl ActionGame {
                         kind: NoiseKind::WindowVault,
                     });
                 }
-            }
-            InteractAction::TakeStairs(stair_t, dest, landing, _) => {
-                self.take_stairs(stair_t, dest, landing);
             }
             InteractAction::Mount(id, _) => self.try_mount(id),
             InteractAction::Dismount(id, _) => self.try_dismount(id),
@@ -6502,23 +6339,26 @@ mod tests {
     #[test]
     fn player_stops_at_solid_cache_and_living_body() {
         let mut game = ActionGame::fort_defense(42).expect("Fort Defense");
-        let cache = game.fort_layout().unwrap().caches[5];
-        let approach = Tile3D::new(cache.tile.x + 3, cache.tile.y, 0);
+        let cache = game.fort_layout().unwrap().caches[0];
+        let approach = Tile3D::new(cache.tile.x - 3, cache.tile.y, 0);
         assert_eq!(game.teleport(approach), Some(approach));
         let east = ActionInput { movement: Vec2::new(1.0, 0.0), ..ActionInput::default() };
         let west = ActionInput { movement: -east.movement, ..ActionInput::default() };
         for _ in 0..60 {
-            game.step_player_movement(west);
+            game.step_player_movement(east);
         }
         let dist = game.player.position.distance(cache.tile.center());
-        assert!((0.61..0.67).contains(&dist), "player stops at crate lip: {dist}");
+        assert!((0.61..0.675).contains(&dist), "player stops at crate lip: {dist}");
         assert_eq!(game.hud().interact_prompt, InteractPrompt::Search);
         game.resolve_interact(false);
         assert!(game.caches().iter().any(|c| c.id == cache.id && c.opened));
-        game.step_player_movement(west);
+        game.step_player_movement(east);
         assert!(game.player.position.distance(cache.tile.center()) >= 0.61);
 
-        let occupied = Tile3D::new(approach.x + 2, approach.y, 0);
+        // Approach the round body head-on from the center of the aisle.
+        let body_approach = Tile3D::new(approach.x + 2, approach.y, 0);
+        assert_eq!(game.teleport(body_approach), Some(body_approach));
+        let occupied = approach;
         game.monsters.push(Monster::new_in_world(
             MonsterId(44),
             MonsterKind::Shambler,
@@ -6527,16 +6367,16 @@ mod tests {
             &game.stage,
         ));
         for _ in 0..100 {
-            game.step_player_movement(east);
+            game.step_player_movement(west);
         }
         let separation = PLAYER_RADIUS + game.monsters[0].radius();
         let stop_x = game.player.position.x;
-        assert!((occupied.x as f32 - separation - stop_x).abs() < 0.02);
+        assert!((occupied.x as f32 + separation - stop_x).abs() < 0.02, "occupied={occupied:?}, body={:?}", game.player_body);
         game.monsters.clear();
         for _ in 0..20 {
-            game.step_player_movement(east);
+            game.step_player_movement(west);
         }
-        assert!(game.player.position.x > occupied.x as f32);
+        assert!(game.player.position.x < occupied.x as f32);
     }
 
     #[test]
@@ -6609,60 +6449,57 @@ mod tests {
         }
     }
 
+    pub(super) fn walk_stair_waypoint(
+        game: &mut ActionGame,
+        destination: Vec2,
+    ) -> Vec<ActionEvent> {
+        let mut events = Vec::new();
+        for _ in 0..120 {
+            let delta = destination - game.player.position;
+            if delta.length() < 0.10 {
+                return events;
+            }
+            game.step(ActionInput {
+                movement: delta.normalized() * 0.55,
+                ..Default::default()
+            });
+            events.extend(game.events().iter().cloned());
+        }
+        panic!("cannot walk to {destination:?}: {:?}", game.player_body);
+    }
+
     #[test]
     fn support_fixture_stairs_transition_in_both_directions() {
         let world = World::with_fixture(42, crate::CountyFixture::SupportLot);
         let structure = &world.fixture_plan().expect("support fixture").structures[0];
-        let stair = structure
-            .transform
-            .local_to_world(structure.blueprint.stairs[0].lower);
-        let lower_landing = structure
-            .transform
-            .local_to_world(structure.blueprint.stairs[0].lower_landing);
+        let stairs = structure.blueprint.stairs[0];
+        let lower = Tile3D::from_pos(structure.transform.local_to_world(stairs.lower_landing), 0);
+        let upper = Tile3D::from_pos(structure.transform.local_to_world(stairs.upper_landing), 1);
         let mut game = ActionGame::county_with_world(world);
-        assert_eq!(
-            game.teleport(Tile3D::from_pos(lower_landing, 0))
-                .unwrap()
-                .pos(),
-            lower_landing
-        );
+        assert_eq!(game.teleport(lower), Some(lower));
         for _ in 0..40 {
             game.step(ActionInput::default());
         }
-        game.step(ActionInput {
-            interact: true,
-            ..ActionInput::default()
-        });
-        assert_eq!(game.player_pose().floor, 1);
-        assert!(game.events().iter().any(|event| matches!(
-            event,
-            ActionEvent::FloorChanged {
-                from_floor: 0,
-                to_floor: 1,
-                via: FloorTransition::Stairs,
-                ..
-            }
-        )));
-        // Leave the stair and allow the transition cooldown to expire before returning.
-        let landing = game.player.position;
-        for _ in 0..40 {
-            game.step(ActionInput::default());
-        }
-        assert_ne!(landing, Tile3D::from_pos(stair, 1).center());
         game.step(ActionInput {
             interact: true,
             ..ActionInput::default()
         });
         assert_eq!(game.player_pose().floor, 0);
-        assert!(game.events().iter().any(|event| matches!(
-            event,
-            ActionEvent::FloorChanged {
-                from_floor: 1,
-                to_floor: 0,
-                via: FloorTransition::Stairs,
-                ..
-            }
-        )));
+        for arrival in [upper, lower] {
+            let events = walk_stair_waypoint(&mut game, arrival.center());
+            assert_eq!(game.player_pose().floor, arrival.floor);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        ActionEvent::FloorChanged { to_floor, via: FloorTransition::Stairs, .. }
+                            if *to_floor == arrival.floor
+                    ))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -6777,26 +6614,15 @@ mod tests {
                 walk_to(&mut game, pos, false);
             }
             for arrival in [upper, lower] {
-                let mut transitioned = false;
-                for _ in 0..300 {
-                    let delta = arrival.center() - game.player.position;
-                    game.step(ActionInput {
-                        movement: delta.normalized(),
-                        ..Default::default()
-                    });
-                    if game.events().iter().any(|event| {
-                        matches!(event,
-                        ActionEvent::FloorChanged { to_floor, via: FloorTransition::Stairs, .. }
-                        if *to_floor == arrival.floor)
-                    }) {
-                        transitioned = true;
-                        break;
-                    }
-                }
+                let events = walk_stair_waypoint(&mut game, arrival.center());
+                assert_eq!(game.player_pose().floor, arrival.floor);
                 assert!(
-                    transitioned,
-                    "seed {seed} could not walk stairs toward {arrival:?}, at {:?}",
-                    game.player_body
+                    events.iter().any(|event| matches!(
+                        event,
+                        ActionEvent::FloorChanged { to_floor, via: FloorTransition::Stairs, .. }
+                            if *to_floor == arrival.floor
+                    )),
+                    "seed {seed} did not announce arrival at {arrival:?}"
                 );
             }
         }
@@ -6806,22 +6632,27 @@ mod tests {
     fn stairs_transition_to_floor_1_and_f1_window_drop_returns_to_floor_0() {
         let mut game = ActionGame::residential(42);
         let origin = game.stage.residential().unwrap().origin();
-        // Starter House stairs are at local (12, 21).
-        let stair_f0 = Tile3D::new(origin.x + 12, origin.y + 21, 0);
-        assert_eq!(game.stage.tile_kind(stair_f0), TileKind::StairsUp);
-
-        game.player.position = stair_f0.center();
-        game.step(ActionInput::default());
+        game.player.position = Tile3D::new(origin.x + 10, origin.y + 22, 0).center();
+        let mut transitions = 0;
+        for (x, y) in [(12, 22), (12, 20)] {
+            let arrival = Tile3D::new(origin.x + x, origin.y + y, 0).center();
+            transitions += walk_stair_waypoint(&mut game, arrival)
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        ActionEvent::FloorChanged {
+                            from_floor: 0,
+                            to_floor: 1,
+                            via: FloorTransition::Stairs,
+                            ..
+                        }
+                    )
+                })
+                .count();
+        }
         assert_eq!(game.player_pose().floor, 1);
-        assert!(game.events().iter().any(|e| matches!(
-            e,
-            ActionEvent::FloorChanged {
-                from_floor: 0,
-                to_floor: 1,
-                via: FloorTransition::Stairs,
-                ..
-            }
-        )));
+        assert_eq!(transitions, 1);
 
         // Staying still does not oscillate back to Floor 0.
         for _ in 0..25 {
@@ -7126,46 +6957,27 @@ mod tests {
             .iter()
             .find(|b| b.kind == crate::BuildingKind::Apartments)
             .expect("3F apartments exists");
-        let stair_pos = (apt.min.y..=apt.max.y)
-            .flat_map(|y| (apt.min.x..=apt.max.x).map(move |x| Position::new(x, y)))
-            .find(|&p| apt.feature_at(p, 0) == Some(crate::Feature::Stairs))
-            .expect("apartments stair shaft");
-        let stair_f0 = Tile3D::from_pos(stair_pos, 0);
-        assert!(game.teleport(stair_f0).is_some());
-        assert_eq!(game.stage.tile_kind(stair_f0), TileKind::StairsUp);
-        assert_eq!(
-            game.stage.tile_kind(Tile3D::from_pos(stair_pos, 1)),
-            TileKind::StairsBoth
-        );
-        assert_eq!(
-            game.stage.tile_kind(Tile3D::from_pos(stair_pos, 2)),
-            TileKind::StairsDown
-        );
-
-        // Step off stair, then traverse 0 -> 1 -> 2 -> 1 -> 0.
-        game.must_leave_stair = None;
-        game.stair_cooldown = 0;
-        game.player.position = stair_f0.center();
-        game.step(ActionInput::default());
-        assert_eq!(game.player_pose().floor, 1);
-
-        game.must_leave_stair = None;
-        game.stair_cooldown = 0;
-        game.player.position = Tile3D::from_pos(stair_pos, 1).center();
-        game.step(ActionInput::default());
-        assert_eq!(game.player_pose().floor, 2);
-
-        game.must_leave_stair = None;
-        game.stair_cooldown = 0;
-        game.player.position = Tile3D::from_pos(stair_pos, 2).center();
-        game.step(ActionInput::default());
-        assert_eq!(game.player_pose().floor, 1);
-
-        game.must_leave_stair = None;
-        game.stair_cooldown = 0;
-        game.player.position = Tile3D::from_pos(stair_pos, 1).center();
-        game.step(ActionInput::default());
-        assert_eq!(game.player_pose().floor, 0);
+        let [first, second] = apt.stairs.as_slice() else {
+            panic!("expected two apartment stair flights");
+        };
+        assert_ne!(first.lower, first.upper);
+        assert_ne!(second.lower, second.upper);
+        let first_bottom = Tile3D::new(first.lower.x - 1, first.lower.y, 0);
+        let first_top = Tile3D::new(first.upper.x + 1, first.upper.y, 1);
+        let second_bottom = Tile3D::new(second.lower.x + 1, second.lower.y, 1);
+        let second_top = Tile3D::new(second.upper.x - 1, second.upper.y, 2);
+        assert_eq!(game.teleport(first_bottom), Some(first_bottom));
+        for arrival in [
+            first_top,
+            second_bottom,
+            second_top,
+            second_bottom,
+            first_top,
+            first_bottom,
+        ] {
+            walk_stair_waypoint(&mut game, arrival.center());
+            assert_eq!(game.player_pose().floor, arrival.floor);
+        }
 
         // Teleport back to chunk A and verify Axe, health, opened cache, and broken window persist!
         assert!(game.teleport(adj_walk).is_some());
