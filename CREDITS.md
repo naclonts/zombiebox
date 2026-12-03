@@ -87,12 +87,12 @@ Other candidate assets mentioned in the prop asset catalog are not credited as i
 
 ## Sound effects — CC BY 3.0
 
-Michel Baradari created [Chaingun, pistol, rifle & shotgun shots](https://opengameart.org/content/chaingun-pistol-rifle-shotgun-shots) and [2 high quality explosions](https://opengameart.org/content/2-high-quality-explosions), licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) (`CC-BY-3.0`). Zombiebox converts these recordings to mono, 22,050 Hz, 16-bit PCM WAV. The weapon reports and rocket launch are also trimmed and faded.
+Michel Baradari created [Chaingun, pistol, rifle & shotgun shots](https://opengameart.org/content/chaingun-pistol-rifle-shotgun-shots) and [2 high quality explosions](https://opengameart.org/content/2-high-quality-explosions), licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) (`CC-BY-3.0`). Zombiebox converts these recordings to mono, 22,050 Hz, 16-bit PCM WAV, and modifies them by equalization and mastering (plus trimming and fading on the weapon reports and rocket launch).
 
 - Weapon recordings: `assets/audio/pistol.wav`, `shotgun.wav`, and `rifle.wav`.
 - Explosion recordings: `assets/audio/rocket-launch.wav`, `rocket.wav`, and `fuel-pump.wav`.
 
-The first-party `assets/audio/flame.wav` is synthesized filtered noise. See the [sound bank notes](assets/audio/README.md) for detailed attribution.
+The first-party `assets/audio/flame.wav` is synthesized filtered noise, equalized and mastered. See the [sound bank notes](assets/audio/README.md) for detailed attribution.
 
 ## Spot robot dog
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::action::{ActionEvent, ActionGame, MonsterId, MonsterKind, Stage};
+use crate::action::{ActionEvent, ActionGame, CacheKind, MonsterId, MonsterKind, Stage, Surface};
 use crate::spatial::{BodyState, Ray3, SpatialWorld, Vec3};
 
 fn setup() -> (ActionGame, GroupMemberId, Vec2, f32) {
@@ -694,6 +694,18 @@ fn isolate_empty_fort_defender(game: &mut ActionGame, caches: Vec<CacheId>) -> G
     let Stage::County(county) = &mut game.stage else {
         panic!("county");
     };
+    // Exhaust the reserves outside the test's selected crates.
+    let others: Vec<_> = county
+        .caches()
+        .iter()
+        .filter(|cache| {
+            !caches.contains(&cache.id) && !county.protected_cache_ids.contains(&cache.id)
+        })
+        .map(|cache| cache.id)
+        .collect();
+    for id in others {
+        county.take_cache(id);
+    }
     let group = county
         .scavengers
         .as_mut()
@@ -714,6 +726,124 @@ fn isolate_empty_fort_defender(game: &mut ActionGame, caches: Vec<CacheId>) -> G
         member == id
     });
     id
+}
+
+fn add_pistol_drop(county: &mut CountyStage, tile: Tile3D) -> CacheId {
+    let seed = 42;
+    let id = (0..1000)
+        .map(MonsterId)
+        .find(|&id| {
+            super::super::roll_infected_ammo_drop(seed, id).is_some_and(|loot| loot.pistol_ammo > 0)
+        })
+        .unwrap();
+    let monster = Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, county);
+    county.drop_infected_ammo(seed, &monster, |_| false);
+    let drop = county
+        .ammo_drops()
+        .find(|drop| drop.pos == tile)
+        .expect("pistol ammo drop");
+    drop.id
+}
+
+#[test]
+fn county_scavenger_diverts_for_nearby_crate_and_drop_only_on_critical_ammo() {
+    let (mut game, id, origin, _) = setup();
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    let at = Tile3D::from_vec2(origin, 0);
+    let crate_tile = Tile3D::new(at.x + 2, at.y, 0);
+    let drop_tile = Tile3D::new(at.x + 5, at.y, 0);
+    county.clear_outdoor_rect(
+        &game.world,
+        at.pos(),
+        drop_tile.pos(),
+        Some(Surface::Gravel),
+    );
+    let crate_id = 0x8002_0000_0000_0010;
+    county.add_custom_cache(
+        crate_id,
+        crate_tile,
+        CacheKind::Ammo,
+        CacheLoot {
+            pistol_ammo: 20,
+            ..CacheLoot::default()
+        },
+        false,
+    );
+    let drop_id = add_pistol_drop(county, drop_tile);
+    let population = county.scavengers.as_mut().unwrap();
+    population.auto_activate_regions = false;
+    for group in population.groups.values_mut() {
+        group.roster.retain_mut(|member, human| {
+            human.inventory.owned_mask = Weapon::Pistol.bit();
+            human.inventory.mag.fill(0);
+            human.inventory.reserve[Weapon::Pistol.slot()] = 3;
+            member == id
+        });
+    }
+    for tick in 1..=60 {
+        county.step_scavengers(&game.world, at.pos(), tick);
+    }
+    assert!(county.preview_scavenger_cache(crate_id).is_some());
+    assert!(county.ammo_drop_by_id(drop_id).is_some());
+
+    county.with_scavenger_state(id, |_, inventory| {
+        inventory.reserve[Weapon::Pistol.slot()] = 2;
+    });
+    for tick in 61..=180 {
+        county.step_scavengers(&game.world, at.pos(), tick);
+    }
+    assert!(county.opened_cache_ids.contains(&crate_id));
+    assert!(county.ammo_drop_by_id(drop_id).is_some());
+    let defender = county.local_scavengers(origin).remove(0);
+    assert_eq!(defender.inventory.reserve[Weapon::Pistol.slot()], 22);
+
+    county.with_scavenger_state(id, |_, inventory| {
+        inventory.reserve[Weapon::Pistol.slot()] = 0;
+    });
+    for tick in 181..=300 {
+        county.step_scavengers(&game.world, at.pos(), tick);
+    }
+    let defender = county.local_scavengers(origin).remove(0);
+    assert_eq!(defender.inventory.reserve[Weapon::Pistol.slot()], 20);
+    assert!(county.take_cache(drop_id).is_none());
+    assert!(!county.opened_cache_ids.contains(&drop_id));
+}
+
+#[test]
+fn empty_fort_defender_collects_drop_outside_open_gate_then_returns() {
+    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
+    let layout = game.fort_layout().unwrap().clone();
+    let id = isolate_empty_fort_defender(&mut game, Vec::new());
+    let post = layout.defender_posts[0].tile;
+    let gate = layout.gates[0].door;
+    let tile = Tile3D::new(gate.x, gate.y - 2, 0);
+    assert!(!layout.contains(tile.pos()));
+    let Stage::County(county) = &mut game.stage else {
+        panic!("county");
+    };
+    county.clear_outdoor_rect(
+        &game.world,
+        tile.pos(),
+        Position::new(gate.x, gate.y - 1),
+        Some(Surface::Gravel),
+    );
+    let drop_id = add_pistol_drop(county, tile);
+    for tick in 1..=60 {
+        county.step_scavengers(&game.world, layout.center, tick);
+    }
+    assert_eq!(county.obstruction(gate), TileObstruction::DoorClosed);
+    assert!(county.ammo_drop_by_id(drop_id).is_some());
+    assert_eq!(county.toggle_door(gate), Some(true));
+    for tick in 61..=420 {
+        county.step_scavengers(&game.world, layout.center, tick);
+    }
+    let defender = county.local_scavengers(post.center()).remove(0);
+    assert_eq!(defender.id, id);
+    assert_eq!(defender.inventory.reserve[Weapon::Pistol.slot()], 20);
+    assert!(county.ammo_drop_by_id(drop_id).is_none());
+    assert!(defender.pose.position.distance(post.center()) < 0.5);
 }
 
 #[test]
@@ -1170,4 +1300,169 @@ fn fort_defenders_remain_detailed_and_fight_when_player_is_over_60_tiles_away() 
         game.monsters.is_empty() || game.monsters[0].hp < 10,
         "intruder must take damage from fort defenders while player is >60 tiles away"
     );
+}
+
+#[test]
+fn scavenger_retains_medkit_above_threshold_and_heals_at_or_below_three() {
+    let (mut game, id, pos, _) = setup();
+    game.monsters.clear();
+
+    for light_hp in [5_u8, 4] {
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!()
+        };
+        county.with_scavenger_state(id, |hp, inv| {
+            *hp = light_hp;
+            *inv = Inventory::new();
+            inv.medkits = 1;
+        });
+        game.events.clear();
+        game.noises.clear();
+        game.step_scavenger_combat();
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let person = county
+            .local_scavengers(pos)
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        assert_eq!(
+            person.hp, light_hp,
+            "scavenger at hp {light_hp} must not waste a medkit"
+        );
+        assert_eq!(person.inventory.medkits, 1);
+        assert!(!game.events.iter().any(|e| matches!(
+            e,
+            ActionEvent::ScavengerCue {
+                id: source,
+                kind: crate::action::ScavengerCueKind::Heal,
+                ..
+            } if *source == id
+        )));
+    }
+
+    let Stage::County(county) = &mut game.stage else {
+        unreachable!()
+    };
+    county.with_scavenger_state(id, |hp, inv| {
+        *hp = 3;
+        inv.medkits = 1;
+    });
+    game.events.clear();
+    game.step_scavenger_combat();
+    let Stage::County(county) = &game.stage else {
+        unreachable!()
+    };
+    let person = county
+        .local_scavengers(pos)
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(person.hp, 6);
+    assert_eq!(person.inventory.medkits, 0);
+    assert!(game.events.iter().any(|e| matches!(
+        e,
+        ActionEvent::ScavengerCue {
+            id: source,
+            kind: crate::action::ScavengerCueKind::Heal,
+            ..
+        } if *source == id
+    )));
+}
+
+#[test]
+fn county_scavengers_spawn_with_medkit_and_heal_quietly_offscreen_at_base() {
+    let mut game = ActionGame::county(42);
+    let (region, id, home) = {
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let (&region, group) = county
+            .scavengers
+            .as_ref()
+            .unwrap()
+            .groups
+            .iter()
+            .next()
+            .unwrap();
+        for (member_id, human) in group.roster.iter() {
+            assert_eq!(
+                human.inventory.medkits, 1,
+                "every county scavenger {member_id:?} must spawn with 1 medkit"
+            );
+        }
+        let (id, _) = group.roster.iter().next().unwrap();
+        (region, id, group.home.shelter_slots[0])
+    };
+
+    // Move the player far away so the group is offscreen and not detailed.
+    let far = Tile3D::new(home.x + 120, home.y, 0);
+    assert!(game.teleport(far).is_some());
+    {
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!()
+        };
+        county.with_scavenger_state(id, |hp, inv| {
+            *hp = 2;
+            inv.medkits = 1;
+            inv.medkit_cooldown = 0;
+        });
+        let pop = county.scavengers.as_mut().unwrap();
+        pop.detailed.remove(&id);
+        let group = pop.groups.get_mut(&region).unwrap();
+        let human = group.roster.get_mut(id).unwrap();
+        human.pose.position = home.center();
+        human.pose.floor = home.floor;
+    }
+
+    game.events.clear();
+    game.noises.clear();
+    game.step(crate::action::ActionInput::default());
+
+    let Stage::County(county) = &game.stage else {
+        unreachable!()
+    };
+    let human = county
+        .scavengers
+        .as_ref()
+        .unwrap()
+        .groups
+        .get(&region)
+        .unwrap()
+        .roster
+        .iter()
+        .find(|(m, _)| *m == id)
+        .unwrap()
+        .1;
+    assert_eq!(human.hp, 5);
+    assert_eq!(human.inventory.medkits, 0);
+    assert!(!game.events.iter().any(|e| matches!(
+        e,
+        ActionEvent::ScavengerCue {
+            kind: crate::action::ScavengerCueKind::Heal,
+            ..
+        } | ActionEvent::Healed { .. }
+    )));
+    assert!(!game
+        .noises
+        .iter()
+        .any(|n| matches!(n.kind, crate::action::NoiseKind::MedkitUse)));
+}
+
+#[test]
+fn collector_loot_split_caps_personal_medkits_and_spills_excess_to_cargo() {
+    let loot = crate::action::CacheLoot {
+        medkits: 4,
+        pistol_ammo: 10,
+        ..Default::default()
+    };
+    let (take, cargo) = super::split_collector_medkits(1, loot);
+    assert_eq!(take, 1);
+    assert_eq!(cargo.medkits, 3);
+    assert_eq!(cargo.pistol_ammo, 10);
+
+    let (take_full, cargo_full) = super::split_collector_medkits(2, loot);
+    assert_eq!(take_full, 0);
+    assert_eq!(cargo_full.medkits, 4);
 }

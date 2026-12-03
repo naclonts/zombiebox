@@ -276,11 +276,12 @@ internal object RetroSynth {
         }
     }
 
-    // 3: Pistol fire — sharp Genesis crack + tight punch body.
+    // 3: Pistol fire — warm crack + punchy low-mid body.
     private fun synthPistolFire(): ShortArray = makeBuffer(165) { buf ->
         val rng = XorShift32(0x104)
         val hp = OnePoleHp(480f)
-        val lp = OnePoleLp(3600f)
+        val crackLp = OnePoleLp(2200f)
+        val lp = OnePoleLp(2600f)
         var ph = 0f
         var mPh = 0f
         val n = buf.size
@@ -290,10 +291,10 @@ internal object RetroSynth {
             val bodyFreq = expSweep(260f, 58f, u)
             ph += TWO_PI * bodyFreq / SAMPLE_RATE
             mPh += TWO_PI * (bodyFreq * 1.7f) / SAMPLE_RATE
-            val crack = hp.process(rng.nextFloat()) * exp(-t * 46f)
+            val crack = crackLp.process(hp.process(rng.nextFloat())) * exp(-t * 46f)
             val tail = lp.process(rng.nextFloat()) * exp(-t * 18f)
             val body = fm2(ph, mPh, 1.8f * exp(-t * 30f)) * exp(-t * 26f)
-            buf[i] = crack * 0.95f + body * 0.8f + tail * 0.35f
+            buf[i] = crack * 0.55f + body * 1.15f + tail * 0.35f
         }
     }
 
@@ -367,30 +368,33 @@ internal object RetroSynth {
         }
     }
 
-    // 7: Dry fire — crisp metallic pin click.
+    // 7: Dry fire — damped mechanical pin click.
     private fun synthDryFire(): ShortArray = makeBuffer(55) { buf ->
         val rng = XorShift32(0x108)
-        val hp = OnePoleHp(1800f)
+        val hp = OnePoleHp(800f)
+        val lp = OnePoleLp(1800f)
         var ph = 0f
-        for (i in buf.indices) {
+        val n = buf.size
+        for (i in 0 until n) {
             val t = i.toFloat() / SAMPLE_RATE
-            ph += TWO_PI * 2450f / SAMPLE_RATE
-            val ping = square(ph) * exp(-t * 110f)
-            val click = hp.process(rng.nextFloat()) * exp(-t * 140f)
-            buf[i] = ping * 0.55f + click * 0.85f
+            val u = i.toFloat() / n
+            ph += TWO_PI * expSweep(580f, 240f, u) / SAMPLE_RATE
+            val ping = tri(ph) * exp(-t * 105f)
+            val click = lp.process(hp.process(rng.nextFloat())) * exp(-t * 130f)
+            buf[i] = ping * 0.6f + click * 0.65f
         }
     }
 
-    // 8: Reload start — two quick mechanical clicks.
+    // 8: Reload start — two warm mechanical clicks.
     private fun synthReloadStart(): ShortArray = makeBuffer(130) { buf ->
         val rng = XorShift32(0x109)
-        val bp = SvfBandpass(1850f, 3.0f)
+        val bp = SvfBandpass(920f, 1.4f)
         for (i in buf.indices) {
             val t = i.toFloat() / SAMPLE_RATE
-            val c1 = exp(-t * 95f) * sin(TWO_PI * 1250f * t)
+            val c1 = exp(-t * 95f) * sin(TWO_PI * 720f * t)
             val c2 = if (t >= 0.055f) {
                 val dt = t - 0.055f
-                exp(-dt * 85f) * sin(TWO_PI * 1650f * dt) * 0.9f
+                exp(-dt * 85f) * sin(TWO_PI * 980f * dt) * 0.9f
             } else 0f
             val slide = bp.process(rng.nextFloat()) * exp(-t * 24f) * 0.45f
             buf[i] = c1 * 0.7f + c2 + slide
@@ -400,24 +404,25 @@ internal object RetroSynth {
     // 9: Reload finish — decisive two-stage bolt rack / slide lock.
     private fun synthReloadFinish(): ShortArray = makeBuffer(160) { buf ->
         val rng = XorShift32(0x10A)
-        val bp = SvfBandpass(2100f, 3.2f)
+        val bp = SvfBandpass(1050f, 1.4f)
         for (i in buf.indices) {
             val t = i.toFloat() / SAMPLE_RATE
-            val s1 = exp(-t * 65f) * (sin(TWO_PI * 980f * t) + 0.4f * square(TWO_PI * 1960f * t))
+            val s1 = exp(-t * 65f) * (sin(TWO_PI * 680f * t) + 0.3f * tri(TWO_PI * 340f * t))
             val s2 = if (t >= 0.068f) {
                 val dt = t - 0.068f
-                exp(-dt * 70f) * (sin(TWO_PI * 1480f * dt) + 0.5f * sin(TWO_PI * 2920f * dt))
+                exp(-dt * 70f) * (sin(TWO_PI * 980f * dt) + 0.35f * sin(TWO_PI * 490f * dt))
             } else 0f
             val grit = bp.process(rng.nextFloat()) * exp(-t * 28f) * 0.35f
             buf[i] = s1 * 0.6f + s2 * 0.85f + grit
         }
     }
 
-    // 10: Glass shatter — inharmonic shimmering high pings + sparkling HP noise.
+    // 10: Glass shatter — inharmonic shimmering mid-high pings + band-limited sparkle.
     private fun synthGlassShatter(): ShortArray = makeBuffer(300) { buf ->
         val rng = XorShift32(0x10B)
-        val hp = OnePoleHp(2400f)
-        val freqs = floatArrayOf(2620f, 3390f, 4180f, 5210f, 6190f)
+        val bp = SvfBandpass(2100f, 1.1f)
+        val lp = OnePoleLp(3000f)
+        val freqs = floatArrayOf(1380f, 1790f, 2240f, 2680f, 2980f)
         val delays = floatArrayOf(0f, 0.014f, 0.032f, 0.058f, 0.095f)
         val phases = FloatArray(freqs.size)
         for (i in buf.indices) {
@@ -430,8 +435,8 @@ internal object RetroSynth {
                     shards += sin(phases[k]) * exp(-dt * (22f + k * 5f))
                 }
             }
-            val sparkle = hp.process(rng.nextFloat()) * (exp(-t * 18f) + 0.4f * exp(-abs(t - 0.07f) * 45f))
-            buf[i] = shards * 0.32f + sparkle * 0.85f
+            val sparkle = lp.process(bp.process(rng.nextFloat())) * (exp(-t * 18f) + 0.4f * exp(-abs(t - 0.07f) * 45f))
+            buf[i] = shards * 0.42f + sparkle * 0.55f
         }
     }
 
@@ -474,10 +479,12 @@ internal object RetroSynth {
         }
     }
 
-    // 13: Streetlight break — metallic hollow pole clang + arc buzz + glass pop.
+    // 13: Streetlight break — metallic hollow pole clang + warm arc buzz + glass pop.
     private fun synthStreetlightBreak(): ShortArray = makeBuffer(360) { buf ->
         val rng = XorShift32(0x10E)
-        val hp = OnePoleHp(2200f)
+        val hp = OnePoleHp(1200f)
+        val popLp = OnePoleLp(2600f)
+        val buzzLp = OnePoleLp(950f)
         var cPh = 0f
         var mPh = 0f
         var buzzPh = 0f
@@ -486,13 +493,13 @@ internal object RetroSynth {
             cPh += TWO_PI * 640f / SAMPLE_RATE
             mPh += TWO_PI * 1742f / SAMPLE_RATE
             buzzPh += TWO_PI * 120f / SAMPLE_RATE
-            val clang = fm2(cPh, mPh, 3.8f * exp(-t * 8f)) * exp(-t * 7.5f)
-            val pop = hp.process(rng.nextFloat()) * exp(-t * 38f)
+            val clang = fm2(cPh, mPh, 1.8f * exp(-t * 8f)) * exp(-t * 7.5f)
+            val pop = popLp.process(hp.process(rng.nextFloat())) * exp(-t * 38f)
             val buzz = if (t in 0.04f..0.24f) {
                 val bt = t - 0.04f
-                square(buzzPh) * (0.4f + 0.6f * abs(rng.nextFloat())) * exp(-bt * 11f) * 0.45f
+                buzzLp.process(square(buzzPh)) * (0.4f + 0.6f * abs(rng.nextFloat())) * exp(-bt * 11f) * 0.45f
             } else 0f
-            buf[i] = clang * 0.75f + pop * 0.7f + buzz
+            buf[i] = clang * 0.75f + pop * 0.55f + buzz
         }
     }
 
@@ -591,17 +598,17 @@ internal object RetroSynth {
         }
     }
 
-    // 19: Weapon switch — crisp tactical holster/metal snap.
+    // 19: Weapon switch — warm tactical holster/metal snap.
     private fun synthWeaponSwitch(): ShortArray = makeBuffer(80) { buf ->
         val rng = XorShift32(0x112)
-        val bp = SvfBandpass(1600f, 2.6f)
+        val bp = SvfBandpass(880f, 1.4f)
         for (i in buf.indices) {
             val t = i.toFloat() / SAMPLE_RATE
             val snap = bp.process(rng.nextFloat()) * exp(-t * 58f)
-            val click = sin(TWO_PI * 1380f * t) * exp(-t * 85f)
+            val click = sin(TWO_PI * 760f * t) * exp(-t * 85f)
             val tick2 = if (t >= 0.028f) {
                 val dt = t - 0.028f
-                sin(TWO_PI * 1920f * dt) * exp(-dt * 90f) * 0.7f
+                sin(TWO_PI * 1120f * dt) * exp(-dt * 90f) * 0.7f
             } else 0f
             buf[i] = snap * 0.5f + click * 0.65f + tick2
         }
@@ -665,11 +672,12 @@ internal object RetroSynth {
         }
     }
 
-    // 23: Bloater burst — pressurized wet rupture + caustic hiss.
+    // 23: Bloater burst — pressurized wet rupture + band-limited caustic hiss.
     private fun synthBloaterBurst(): ShortArray = makeBuffer(360) { buf ->
         val rng = XorShift32(0x116)
         val lp = OnePoleLp(1400f)
-        val hp = OnePoleHp(1600f)
+        val hp = OnePoleHp(1200f)
+        val sizzleLp = OnePoleLp(2500f)
         var ph = 0f
         val n = buf.size
         for (i in 0 until n) {
@@ -679,27 +687,28 @@ internal object RetroSynth {
             val pop = sin(ph) * exp(-t * 14f)
             val noise = rng.nextFloat()
             val splat = lp.process(noise) * exp(-t * 10f)
-            val sizzle = hp.process(noise) * min(1f, t / 0.03f) * exp(-t * 6.5f)
-            buf[i] = pop * 0.9f + splat * 0.7f + sizzle * 0.55f
+            val sizzle = sizzleLp.process(hp.process(noise)) * min(1f, t / 0.03f) * exp(-t * 6.5f)
+            buf[i] = pop * 0.9f + splat * 0.7f + sizzle * 0.35f
         }
     }
 
-    // 24: Shooter fire — sharp venomous descending FM zip.
+    // 24: Shooter fire — venomous descending FM zip + band-limited spit.
     private fun synthShooterFire(): ShortArray = makeBuffer(175) { buf ->
         val rng = XorShift32(0x117)
-        val hp = OnePoleHp(1200f)
+        val hp = OnePoleHp(900f)
+        val spitLp = OnePoleLp(2400f)
         var cPh = 0f
         var mPh = 0f
         val n = buf.size
         for (i in 0 until n) {
             val t = i.toFloat() / SAMPLE_RATE
             val u = i.toFloat() / n
-            val f = expSweep(1450f, 340f, u)
+            val f = expSweep(950f, 280f, u)
             cPh += TWO_PI * f / SAMPLE_RATE
             mPh += TWO_PI * (f * 2.1f) / SAMPLE_RATE
-            val zip = fm2(cPh, mPh, 2.4f) * exp(-t * 15f)
-            val spit = hp.process(rng.nextFloat()) * exp(-t * 36f)
-            buf[i] = zip * 0.8f + spit * 0.5f
+            val zip = fm2(cPh, mPh, 1.35f) * exp(-t * 15f)
+            val spit = spitLp.process(hp.process(rng.nextFloat())) * exp(-t * 36f)
+            buf[i] = zip * 0.8f + spit * 0.45f
         }
     }
 
@@ -781,15 +790,16 @@ internal object RetroSynth {
         }
     }
 
-    // 29: UI click — crisp 28ms tactile retro blip.
+    // 29: UI click — warm 28ms tactile retro blip.
     private fun synthUiClick(): ShortArray = makeBuffer(28) { buf ->
         val rng = XorShift32(0x11A)
-        val hp = OnePoleHp(1500f)
+        val hp = OnePoleHp(900f)
+        val lp = OnePoleLp(2400f)
         for (i in buf.indices) {
             val t = i.toFloat() / SAMPLE_RATE
-            val tone = fm2(TWO_PI * 1680f * t, TWO_PI * 3360f * t, 0.9f) * exp(-t * 135f)
-            val tick = hp.process(rng.nextFloat()) * exp(-t * 180f)
-            buf[i] = tone * 0.78f + tick * 0.35f
+            val tone = fm2(TWO_PI * 920f * t, TWO_PI * 1840f * t, 0.45f) * exp(-t * 135f)
+            val tick = lp.process(hp.process(rng.nextFloat())) * exp(-t * 180f)
+            buf[i] = tone * 0.80f + tick * 0.22f
         }
     }
 }

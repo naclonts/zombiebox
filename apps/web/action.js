@@ -180,14 +180,18 @@
 
   // --- Audio Synthesis ---
   let audioCtx = null;
+  let masterComp = null;
   let noiseBuffer = null;
   let engineOsc = null;
+  let engineFilter = null;
   let engineGain = null;
   const sampleNames = {
     3: "pistol", 4: "shotgun", 5: "rocket-launch", 6: "rocket",
     20: "zombie-alert", 21: "zombie-hurt", 22: "zombie-death",
     33: "rifle", 34: "fuel-pump", 35: "flame",
   };
+  const sampleCooldownMs = { pistol: 55, rifle: 45, flame: 90 };
+  const lastSampleAt = new Map();
   const sampleBuffers = new Map();
   const activeSamples = new Set();
   const sampleLoads = new Map();
@@ -202,6 +206,7 @@
 
   function stopSamples() {
     audioGeneration++;
+    lastSampleAt.clear();
     for (const source of activeSamples) {
       try { source.stop(); } catch {}
     }
@@ -215,6 +220,10 @@
         .catch((error) => { console.warn("Could not decode sound", name, error); return null; });
       sampleLoads.set(name, load);
     }
+  }
+
+  function masterOut(ac) {
+    return masterComp || ac.destination;
   }
 
   function connectSpatial(ac, node, pan, cutoff) {
@@ -232,10 +241,19 @@
       node.connect(panner);
       node = panner;
     }
-    node.connect(ac.destination);
+    node.connect(masterOut(ac));
   }
 
   function playSample(ac, name, volume = 1, pan = null, cutoff = 0) {
+    if (pan === null) {
+      const cooldown = sampleCooldownMs[name] || 0;
+      if (cooldown > 0) {
+        const now = performance.now();
+        const prev = lastSampleAt.get(name) ?? -Infinity;
+        if (now - prev < cooldown) return;
+        lastSampleAt.set(name, now);
+      }
+    }
     const generation = audioGeneration;
     const requestedAt = performance.now();
     const start = (buffer) => {
@@ -244,6 +262,7 @@
       const source = ac.createBufferSource();
       const gain = ac.createGain();
       source.buffer = buffer;
+      source.playbackRate.value = 0.95 + Math.random() * 0.1;
       gain.gain.value = 0.55 * volume;
       source.connect(gain);
       connectSpatial(ac, gain, pan, cutoff);
@@ -271,6 +290,15 @@
         audioCtx = null;
         return null;
       }
+    }
+    if (typeof audioCtx.createDynamicsCompressor === "function") {
+      masterComp = audioCtx.createDynamicsCompressor();
+      masterComp.threshold.value = -10;
+      masterComp.knee.value = 12;
+      masterComp.ratio.value = 4;
+      masterComp.attack.value = 0.002;
+      masterComp.release.value = 0.12;
+      masterComp.connect(audioCtx.destination);
     }
     loadSamples(audioCtx);
     const length = Math.floor(audioCtx.sampleRate * 0.5);
@@ -311,7 +339,7 @@
     osc.stop(t0 + dur + 0.01);
   }
 
-  function playNoise(ac, { filterType = "bandpass", freq, q = 1, dur, gain = 0.14, delay = 0 }) {
+  function playNoise(ac, { filterType = "bandpass", freq, q = 1, dur, gain = 0.14, delay = 0, pan = null, cutoff = 0 }) {
     if (!noiseBuffer) return;
     const t0 = ac.currentTime + delay;
     const src = ac.createBufferSource();
@@ -322,8 +350,9 @@
     filter.Q.setValueAtTime(q, t0);
     const g = ac.createGain();
     g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    src.connect(filter).connect(g).connect(ac.destination);
+    g.gain.exponentialRampToValueAtTime(Math.min(gain * 0.1, 0.001), t0 + dur);
+    src.connect(filter).connect(g);
+    connectSpatial(ac, g, pan, cutoff);
     src.start(t0);
     src.stop(t0 + dur + 0.01);
   }
@@ -338,10 +367,22 @@
       const cutoff = cues.getUint8(i + 3) * 10;
       if (sampleNames[id]) {
         playSample(ac, sampleNames[id], volume, pan, cutoff);
+      } else if (id === 0) {
+        playTone(ac, { type: "triangle", f0: 290, f1: 95, dur: 0.08, gain: 0.09 * volume, pan, cutoff });
+        playNoise(ac, { filterType: "bandpass", freq: 900, q: 1.2, dur: 0.07, gain: 0.07 * volume, pan, cutoff });
+      } else if (id === 8) {
+        playTone(ac, { type: "triangle", f0: 420, f1: 620, dur: 0.055, gain: 0.08 * volume, pan, cutoff });
+      } else if (id === 9) {
+        playTone(ac, { type: "triangle", f0: 520, f1: 560, dur: 0.045, gain: 0.08 * volume, pan, cutoff });
+        playTone(ac, { type: "triangle", f0: 760, f1: 820, dur: 0.06, gain: 0.09 * volume, delay: 0.045, pan, cutoff });
+      } else if (id === 18) {
+        playTone(ac, { type: "sine", f0: 392, f1: 392, dur: 0.07, gain: 0.09 * volume, pan, cutoff });
+        playTone(ac, { type: "sine", f0: 523, f1: 523, dur: 0.07, gain: 0.09 * volume, delay: 0.06, pan, cutoff });
+        playTone(ac, { type: "sine", f0: 659, f1: 659, dur: 0.11, gain: 0.1 * volume, delay: 0.12, pan, cutoff });
       } else if (id === 24) {
         playTone(ac, { type: "triangle", f0: 1080, f1: 180, dur: 0.13, gain: 0.22 * volume, pan, cutoff });
       } else if (id === 23) {
-        playTone(ac, { type: "sawtooth", f0: 145, f1: 38, dur: 0.2, gain: 0.22 * volume, pan, cutoff });
+        playTone(ac, { type: "sawtooth", f0: 145, f1: 38, dur: 0.2, gain: 0.22 * volume, pan, cutoff: cutoff ? Math.min(cutoff, 850) : 850 });
       }
     }
   }
@@ -360,11 +401,12 @@
       playNoise(ac, { filterType: "bandpass", freq: 900, q: 1.2, dur: 0.07, gain: 0.07 });
     }
     if (has(1)) {
-      playTone(ac, { type: "sawtooth", f0: 150, f1: 52, dur: 0.09, gain: 0.12 });
+      playTone(ac, { type: "sawtooth", f0: 150, f1: 52, dur: 0.09, gain: 0.12, cutoff: 850 });
       playNoise(ac, { filterType: "lowpass", freq: 700, dur: 0.07, gain: 0.1 });
     }
     if (has(7)) {
-      playTone(ac, { type: "square", f0: 880, f1: 420, dur: 0.03, gain: 0.07 });
+      playTone(ac, { type: "triangle", f0: 600, f1: 260, dur: 0.032, gain: 0.075, cutoff: 1200 });
+      playNoise(ac, { filterType: "bandpass", freq: 1100, q: 1.2, dur: 0.02, gain: 0.04 });
     }
     if (has(8)) {
       playTone(ac, { type: "triangle", f0: 420, f1: 620, dur: 0.055, gain: 0.08 });
@@ -374,8 +416,8 @@
       playTone(ac, { type: "triangle", f0: 760, f1: 820, dur: 0.06, gain: 0.09, delay: 0.045 });
     }
     if (has(10)) {
-      playNoise(ac, { filterType: "highpass", freq: 2400, dur: 0.14, gain: 0.13 });
-      playTone(ac, { type: "sine", f0: 1900, f1: 2500, dur: 0.06, gain: 0.06 });
+      playNoise(ac, { filterType: "bandpass", freq: 2100, q: 1.0, dur: 0.14, gain: 0.1 });
+      playTone(ac, { type: "sine", f0: 1900, f1: 2500, dur: 0.06, gain: 0.05 });
     }
     if (has(14)) {
       playTone(ac, { type: "triangle", f0: 185, f1: 118, dur: 0.075, gain: 0.08 });
@@ -393,7 +435,7 @@
       playTone(ac, { type: "sine", f0: 659, f1: 659, dur: 0.11, gain: 0.1, delay: 0.12 });
     }
     if (has(25)) {
-      playTone(ac, { type: "sawtooth", f0: 165, f1: 58, dur: 0.16, gain: 0.15 });
+      playTone(ac, { type: "sawtooth", f0: 165, f1: 58, dur: 0.16, gain: 0.15, cutoff: 900 });
       playNoise(ac, { filterType: "lowpass", freq: 650, dur: 0.11, gain: 0.11 });
     }
     if (has(26)) {
@@ -403,12 +445,12 @@
     }
     if (has(27)) {
       [260, 196, 130].forEach((f, idx) => {
-        playTone(ac, { type: "sawtooth", f0: f, f1: f * 0.9, dur: 0.18, gain: 0.1, delay: idx * 0.14 });
+        playTone(ac, { type: "sawtooth", f0: f, f1: f * 0.9, dur: 0.18, gain: 0.1, delay: idx * 0.14, cutoff: 950 });
       });
     }
     if (has(29)) {
       playNoise(ac, { filterType: "lowpass", freq: 520, dur: 0.28, gain: 0.25 });
-      playTone(ac, { type: "sawtooth", f0: 120, f1: 34, dur: 0.3, gain: 0.2 });
+      playTone(ac, { type: "sawtooth", f0: 120, f1: 34, dur: 0.3, gain: 0.2, cutoff: 780 });
     }
     if (has(30)) {
       playNoise(ac, { filterType: "lowpass", freq: 1100, dur: 0.12, gain: 0.18 });
@@ -428,21 +470,33 @@
       }
       if (engineOsc) {
         const old = engineOsc;
+        const oldFilter = engineFilter;
+        const oldGain = engineGain;
         engineOsc = null;
-        setTimeout(() => { try { old.stop(); old.disconnect(); } catch {} }, 180);
+        setTimeout(() => {
+          try { old.stop(); old.disconnect(); } catch {}
+          try { oldFilter?.disconnect(); } catch {}
+          try { oldGain?.disconnect(); } catch {}
+        }, 180);
       }
+      engineFilter = null;
       engineGain = null;
       return;
     }
     if (!engineOsc) {
       engineOsc = audioCtx.createOscillator();
+      engineFilter = audioCtx.createBiquadFilter();
       engineGain = audioCtx.createGain();
       engineOsc.type = "sawtooth";
+      engineFilter.type = "lowpass";
+      engineFilter.frequency.value = 390;
+      engineFilter.Q.value = 0.7;
       engineGain.gain.value = 0;
-      engineOsc.connect(engineGain).connect(audioCtx.destination);
+      engineOsc.connect(engineFilter).connect(engineGain).connect(masterOut(audioCtx));
       engineOsc.start();
     }
     engineOsc.frequency.setTargetAtTime(42 + hud.speedMphX10 * 0.16 + hud.engineLoad * 0.42, audioCtx.currentTime, 0.08);
+    engineFilter.frequency.setTargetAtTime(360 + Math.min(90, hud.engineLoad * 0.9), audioCtx.currentTime, 0.08);
     engineGain.gain.setTargetAtTime(0.012 + hud.engineLoad * 0.00022, audioCtx.currentTime, 0.08);
   }
 
@@ -1109,11 +1163,12 @@
       canvas.width = fw;
       canvas.height = fh;
     }
+    const controlKind = isV3 ? view.getUint8(64) : 0;
     const pixels = new Uint8ClampedArray(buf, headerSize, fw * fh * 4);
     if (drawImage) {
       const imageData = new ImageData(pixels, fw, fh);
       ctx.putImageData(imageData, 0, 0);
-      if (state.playing && isLookCamera()) {
+      if (state.playing && isLookCamera() && (isV3 ? controlKind === 0 : state.controlMode === 0)) {
         const x = fw * 0.5;
         const y = fh * 0.5;
         ctx.save();
@@ -1175,7 +1230,7 @@
       objectiveKind: view.getUint8(61),
       district: view.getUint8(62),
       mode: view.getUint8(63),
-      controlKind: isV3 ? view.getUint8(64) : 0,
+      controlKind,
       gripUse: isV3 ? view.getUint8(65) : 0,
       speedMphX10: isV3 ? view.getUint16(66, true) : 0,
       engineLoad: isV3 ? view.getUint8(68) : 0,

@@ -25,6 +25,7 @@ mod weather;
 
 pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
+pub use block::VISIBILITY_RANGE;
 pub use elements::{
     ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE,
     ROCKET_HEAT_PULSE, ThermalProfile,
@@ -86,6 +87,7 @@ pub const PLAYER_HEIGHT: f32 = 1.05;
 pub const PLAYER_EYE_HEIGHT: f32 = 0.92;
 pub const PLAYER_SHAPE: BodyShape = BodyShape::new(PLAYER_RADIUS, PLAYER_HEIGHT);
 pub const PLAYER_HURT_IFRAMES: u8 = 24;
+pub(crate) const SCAVENGER_HEAL_HP_THRESHOLD: u8 = 3;
 const FOOTSTEP_INTERVAL_TICKS: u8 = 18;
 const KNOCKBACK_DECAY: f32 = 0.82;
 /// Quake's `sv_friction`: exponential grounded velocity decay rate, per second.
@@ -769,6 +771,7 @@ pub struct ActionGame {
     aim_explicit: bool,
     view_pitch: f32,
     view_direct: bool,
+    view_aim_origin_offset: Vec2,
     inventory: Inventory,
     monsters: Vec<Monster>,
     zombies_total: usize,
@@ -985,6 +988,7 @@ impl ActionGame {
             aim_explicit: false,
             view_pitch: 0.0,
             view_direct: false,
+            view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
@@ -1129,6 +1133,7 @@ impl ActionGame {
             aim_explicit: false,
             view_pitch: 0.0,
             view_direct: false,
+            view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory,
             monsters: Vec::new(),
             zombies_total: siege.active_wave_total(),
@@ -1304,6 +1309,7 @@ impl ActionGame {
             aim_explicit: false,
             view_pitch: 0.0,
             view_direct: false,
+            view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory: Inventory::for_new_run(),
             monsters,
             zombies_total,
@@ -1755,10 +1761,18 @@ impl ActionGame {
         if start_mode == ControlMode::OnFoot {
             self.view_direct = input.look.is_some();
             if let Some(look) = input.look {
+                self.view_aim_origin_offset = look
+                    .aim_origin_offset
+                    .filter(|offset| offset.x.is_finite() && offset.y.is_finite())
+                    .unwrap_or(Vec2::new(0.0, PLAYER_EYE_HEIGHT));
+                let (min_pitch, max_pitch) = look
+                    .pitch_limits
+                    .filter(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
+                    .unwrap_or((-1.35, 1.35));
                 let delta = look.delta + look.stick * (2.5 * DT);
                 if delta.x.is_finite() && delta.y.is_finite() {
                     self.player_body.heading += delta.x;
-                    self.view_pitch = (self.view_pitch + delta.y).clamp(-1.5, 1.5);
+                    self.view_pitch = (self.view_pitch + delta.y).clamp(min_pitch, max_pitch);
                     self.player.facing = Vec2::new(
                         self.player_body.heading.cos(),
                         self.player_body.heading.sin(),
@@ -1875,6 +1889,7 @@ impl ActionGame {
             && self.control_mode() == ControlMode::OnFoot
             && input.fire
         {
+            let direct_aim = self.direct_aim();
             let mut combat = StageWithProps {
                 stage: &mut self.stage,
                 anchors: &self.prop_anchors,
@@ -1887,7 +1902,7 @@ impl ActionGame {
                 &mut self.inventory,
                 self.player,
                 self.player_body,
-                self.view_direct.then_some(self.view_pitch),
+                direct_aim,
                 &mut self.monsters,
                 &mut self.projectiles,
                 &mut self.next_proj_id,
@@ -2094,21 +2109,18 @@ impl ActionGame {
         }
 
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
-        let county_siege = self.county_forts.siege_for_drops();
         if let Stage::County(county) = &mut self.stage {
             county.record_road_pack_losses(&self.monsters);
-            if self.fort_layout.is_some() || county_siege.is_some() {
-                for monster in self.monsters.iter().filter(|monster| {
-                    !monster.is_alive() && !monster.is_swelling()
-                        && county_siege.is_none_or(|siege| siege.contains_member(monster.id))
-                })
-                {
-                    county.drop_fort_ammo(self.seed, monster, |tile| {
-                        self.prop_tile_index
-                            .get(&tile)
-                            .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
-                    });
-                }
+            for monster in self
+                .monsters
+                .iter()
+                .filter(|monster| !monster.is_alive() && !monster.is_swelling())
+            {
+                county.drop_infected_ammo(self.seed, monster, |tile| {
+                    self.prop_tile_index
+                        .get(&tile)
+                        .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
+                });
             }
         }
         self.monsters.retain(|m| m.is_alive() || m.is_swelling());
@@ -2186,14 +2198,16 @@ impl ActionGame {
             let mut hp = person.hp;
             let mut local_events = Vec::new();
             inventory.tick_timers(&mut local_events);
-            inventory.try_use_medkit_3d(
-                &mut hp,
-                6,
-                person.pose.position.extend(person.base_z),
-                person.pose.floor,
-                &mut local_events,
-                &mut self.noises,
-            );
+            if hp <= SCAVENGER_HEAL_HP_THRESHOLD {
+                inventory.try_use_medkit_3d(
+                    &mut hp,
+                    6,
+                    person.pose.position.extend(person.base_z),
+                    person.pose.floor,
+                    &mut local_events,
+                    &mut self.noises,
+                );
+            }
             weapons::append_scavenger_events(
                 person.id,
                 person.pose.position.extend(person.base_z),
@@ -3939,6 +3953,13 @@ impl ActionGame {
         self.stage.dynamic_flashes()
     }
 
+    fn direct_aim(&self) -> Option<weapons::DirectAim> {
+        self.view_direct.then_some(weapons::DirectAim {
+            pitch: self.view_pitch,
+            origin_offset: self.view_aim_origin_offset,
+        })
+    }
+
     pub fn view_angles(&self) -> (f32, f32) {
         (self.player_body.heading, self.view_pitch)
     }
@@ -3947,13 +3968,15 @@ impl ActionGame {
         let interact = self.compute_interact_action(true);
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
         let range = player_weapon_range(self.inventory.equipped.unwrap_or(Weapon::Axe));
-        let (muzzle_pos, aim_dir) = if self.view_direct {
+        let direct_aim = self.direct_aim();
+        let (muzzle_pos, aim_dir) = if let Some(direct) = direct_aim {
             direct_player_aim_3d(
                 &self.stage,
                 self.player_body,
                 self.player.facing,
-                self.view_pitch,
+                direct,
                 range,
+                &self.monsters,
             )
         } else {
             compute_player_aim_3d(
@@ -3996,7 +4019,7 @@ impl ActionGame {
                     self.player,
                     self.player_body,
                     &self.monsters,
-                    self.view_direct.then_some(self.view_pitch),
+                    direct_aim,
                 ),
         }
     }
@@ -4543,7 +4566,7 @@ impl ActionGame {
                     self.player,
                     self.player_body,
                     &self.monsters,
-                    self.view_direct.then_some(self.view_pitch),
+                    self.direct_aim(),
                 ),
             indoors: self.stage.is_indoor(p_tile),
             outcome: self.outcome,
@@ -4728,6 +4751,129 @@ mod tests {
             })
             .expect("shot fired");
         assert!((dir.z - 0.4_f32.sin()).abs() < 0.05);
+    }
+
+    #[test]
+    fn ots_chase_aim_converges_onto_monster_under_offset_crosshair() {
+        let mut game = super::ActionGame::residential(42);
+        game.monsters.clear();
+        game.robot_enabled = false;
+        let (min, _) = game.block_bounds().unwrap();
+        let start_tile = super::Tile3D::new(min.x + 8, min.y + 27, 0);
+        let (pz, psup, _) = crate::spatial::resolve_tile_support(&game.stage, start_tile);
+        game.player.position = start_tile.center();
+        game.player.facing = Vec2::new(1.0, 0.0);
+        game.player_body = BodyState::from_pose_2d(game.player.position, game.player.facing, pz, psup);
+        game.inventory.equipped = Some(Weapon::Pistol);
+        game.inventory.mag[Weapon::Pistol.slot()] = 8;
+
+        // Place a Shambler 5m ahead and 0.44m to the player's RIGHT (+y when facing East):
+        // directly under the OTS right-shoulder crosshair, outside the body-center line of fire.
+        let mut zombie = Monster::new_in_world(
+            MonsterId(777),
+            MonsterKind::Shambler,
+            0,
+            super::Tile3D::new(min.x + 13, min.y + 27, 0),
+            &game.stage,
+        );
+        zombie.pos = game.player.position + Vec2::new(5.0, 0.44);
+        zombie.body.position.x = zombie.pos.x;
+        zombie.body.position.y = zombie.pos.y;
+        game.monsters.push(zombie);
+
+        let ots_look = super::LookInput {
+            aim_origin_offset: Some(Vec2::new(0.44, 0.94)),
+            pitch_limits: Some((-1.25, 1.15)),
+            ..Default::default()
+        };
+
+        // First tick with look only: player_render_state().aim_dir must converge toward the zombie.
+        game.step(super::ActionInput {
+            look: Some(ots_look),
+            ..Default::default()
+        });
+        let render_aim = game.player_render_state().aim_dir;
+        assert!(
+            render_aim.y > 0.05,
+            "expected OTS render aim to converge rightward onto zombie, got {render_aim:?}"
+        );
+
+        // Next tick fires: the converged shot from the muzzle hits the zombie under the crosshair.
+        game.step(super::ActionInput {
+            look: Some(ots_look),
+            fire: true,
+            ..Default::default()
+        });
+        let hit_target = game.events.iter().any(|ev| {
+            matches!(ev, ActionEvent::MonsterHit { id, .. } if *id == MonsterId(777))
+        });
+        assert!(hit_target, "expected OTS converged pistol shot to hit zombie under crosshair");
+    }
+
+    #[test]
+    fn ots_chase_pitch_limits_sync_and_close_range_guard_prevents_backward_bend() {
+        let mut game = super::ActionGame::residential(42);
+        game.monsters.clear();
+        game.robot_enabled = false;
+        let (min, _) = game.block_bounds().unwrap();
+        let start_tile = super::Tile3D::new(min.x + 8, min.y + 27, 0);
+        let (pz, psup, _) = crate::spatial::resolve_tile_support(&game.stage, start_tile);
+        game.player.position = start_tile.center();
+        game.player.facing = Vec2::new(1.0, 0.0);
+        game.player_body = BodyState::from_pose_2d(game.player.position, game.player.facing, pz, psup);
+        game.inventory.equipped = Some(Weapon::Pistol);
+        game.inventory.mag[Weapon::Pistol.slot()] = 8;
+
+        // Synced Chase pitch limits prevent view_pitch dead-zone drift above +1.15 or below -1.25.
+        game.step(super::ActionInput {
+            look: Some(super::LookInput {
+                delta: Vec2::new(0.0, 2.0),
+                aim_origin_offset: Some(Vec2::new(0.44, 0.94)),
+                pitch_limits: Some((-1.25, 1.15)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!((game.view_angles().1 - 1.15).abs() < 1e-5);
+        game.step(super::ActionInput {
+            look: Some(super::LookInput {
+                delta: Vec2::new(0.0, -4.0),
+                aim_origin_offset: Some(Vec2::new(0.44, 0.94)),
+                pitch_limits: Some((-1.25, 1.15)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!((game.view_angles().1 - (-1.25)).abs() < 1e-5);
+
+        // Reset pitch level and place a monster right beside the right shoulder (0.05m ahead):
+        // close-range guard must keep the shot aimed forward instead of bending sideways/backward.
+        game.view_pitch = 0.0;
+        let mut close_zombie = Monster::new_in_world(
+            MonsterId(888),
+            MonsterKind::Shambler,
+            0,
+            start_tile,
+            &game.stage,
+        );
+        close_zombie.pos = game.player.position + Vec2::new(0.05, 0.44);
+        close_zombie.body.position.x = close_zombie.pos.x;
+        close_zombie.body.position.y = close_zombie.pos.y;
+        game.monsters.push(close_zombie);
+
+        game.step(super::ActionInput {
+            look: Some(super::LookInput {
+                aim_origin_offset: Some(Vec2::new(0.44, 0.94)),
+                pitch_limits: Some((-1.25, 1.15)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let aim_dir = game.player_render_state().aim_dir;
+        assert!(
+            aim_dir.x > 0.99 && aim_dir.y.abs() < 0.05,
+            "close-range guard should keep shot forward along aim_dir, got {aim_dir:?}"
+        );
     }
 
     use super::*;

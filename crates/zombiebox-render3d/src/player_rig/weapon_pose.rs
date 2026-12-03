@@ -3,6 +3,8 @@ use crate::mesh::actors::ActorPart;
 use crate::mesh::weapons::{WeaponModel, weapon_nodes};
 use glam::{Mat4, Quat, Vec3};
 
+const RIFLE_SUPPORT: Vec3 = Vec3::new(0.0, 0.06, 0.275);
+
 pub(super) fn shoulder_turn(weapon: Option<ActorPart>, action: CombatPose) -> f32 {
     match (weapon, action) {
         (
@@ -43,25 +45,39 @@ pub(super) fn weapon_stance(
         arms[1] = solve_arm(right, position, hand_rotation, right.pole());
         (1.0, rotation)
     } else {
-        let (model, grip, scale, recoil_pitch, recoil_travel) = match part {
+        let (grip, support_point, scale, recoil_pitch, recoil_travel) = match part {
             ActorPart::Pistol => (
-                WeaponModel::Pistol,
-                Vec3::new(-0.035, 0.160, 0.239),
-                1.0,
+                Vec3::new(-0.035, 0.135, 0.239),
+                support_socket(WeaponModel::Pistol),
+                0.90,
                 0.16,
                 0.025,
             ),
-            ActorPart::Shotgun | ActorPart::Flamethrower | ActorPart::AssaultRifle => (
-                WeaponModel::Shotgun,
-                Vec3::new(-0.087, 0.169, 0.150),
-                0.85,
+            ActorPart::Shotgun => (
+                Vec3::new(-0.126, 0.128, 0.225),
+                support_socket(WeaponModel::Shotgun),
+                0.66,
+                0.10,
+                0.036,
+            ),
+            ActorPart::Flamethrower => (
+                Vec3::new(-0.075, 0.115, 0.185),
+                Vec3::new(0.0, 0.0, 0.314),
+                0.68,
+                0.10,
+                0.036,
+            ),
+            ActorPart::AssaultRifle => (
+                Vec3::new(-0.126, 0.105, 0.220),
+                RIFLE_SUPPORT,
+                0.55,
                 0.10,
                 0.036,
             ),
             ActorPart::RocketLauncher => (
-                WeaponModel::RocketLauncher,
-                Vec3::new(-0.125, 0.193, 0.100),
-                0.9,
+                Vec3::new(-0.105, 0.140, 0.150),
+                support_socket(WeaponModel::RocketLauncher),
+                0.75,
                 0.035,
                 0.016,
             ),
@@ -79,14 +95,6 @@ pub(super) fn weapon_stance(
             * Quat::from_rotation_x(-pitch * (1.0 - lower) - kick * recoil_pitch + lower * 0.48);
         let right_hand = rotation * Quat::from_rotation_x(-1.19);
         let left_hand = rotation * Quat::from_rotation_y(-0.28) * Quat::from_rotation_x(-1.36);
-        let support_point = if part == ActorPart::Flamethrower {
-            // Socket from the supplied flamethrower rig.
-            Vec3::new(0.0, 0.0, 0.314)
-        } else if part == ActorPart::AssaultRifle {
-            Vec3::new(0.0, 0.06, 0.343)
-        } else {
-            support_socket(model)
-        };
         let support = rotation * (support_point * scale + Vec3::X * 0.021);
         grip = left.limit_grip(grip + support, left_hand) - support;
         grip = right.limit_grip(grip, right_hand);
@@ -173,11 +181,15 @@ mod tests {
 
     #[test]
     fn firearm_meshes_remain_upright_on_aim_and_both_hands_reach_their_grips() {
-        for (part, model) in [
-            (ActorPart::Pistol, WeaponModel::Pistol),
-            (ActorPart::Shotgun, WeaponModel::Shotgun),
-            (ActorPart::Flamethrower, WeaponModel::Shotgun),
-            (ActorPart::RocketLauncher, WeaponModel::RocketLauncher),
+        for (part, support) in [
+            (ActorPart::Pistol, support_socket(WeaponModel::Pistol)),
+            (ActorPart::Shotgun, support_socket(WeaponModel::Shotgun)),
+            (ActorPart::Flamethrower, Vec3::new(0.0, 0.0, 0.314)),
+            (ActorPart::AssaultRifle, RIFLE_SUPPORT),
+            (
+                ActorPart::RocketLauncher,
+                support_socket(WeaponModel::RocketLauncher),
+            ),
         ] {
             for pitch in [-0.5, 0.0, 0.5] {
                 let aim = Quat::from_rotation_y(0.39);
@@ -203,17 +215,37 @@ mod tests {
                         .distance(weapon.w_axis.truncate())
                         < 1e-5
                 );
-                let support = if part == ActorPart::Flamethrower {
-                    Vec3::new(0.0, 0.0, 0.314)
-                } else {
-                    support_socket(model)
-                };
                 let left_grip = weapon.transform_point3(support) + aimed * (Vec3::X * 0.021);
                 assert!(
                     arms[0].grip(ArmSide::Left).distance(left_grip) < 1e-4,
                     "{part:?} {pitch}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn long_gun_stocks_sit_at_the_front_of_the_shoulder() {
+        for (part, stock) in [
+            (ActorPart::Shotgun, Vec3::new(0.0, 0.027, -0.276)),
+            (ActorPart::AssaultRifle, Vec3::new(0.0, 0.084, -0.308)),
+        ] {
+            let aim = Quat::from_rotation_y(-shoulder_turn(Some(part), CombatPose::Ready));
+            let mut arms = ready_arms(0.0, CombatPose::Ready);
+            let weapon = weapon_stance(
+                part,
+                CombatPose::Ready,
+                aim,
+                0.0,
+                0.0,
+                InteractionPose::default(),
+                &mut arms,
+            )
+            .unwrap();
+            let stock = weapon.transform_point3(stock) - ArmSide::Right.bind()[0];
+            assert!(stock.x.abs() < 0.06, "{part:?} {stock}");
+            assert!((-0.11..-0.04).contains(&stock.y), "{part:?} {stock}");
+            assert!((0.0..0.06).contains(&stock.z), "{part:?} {stock}");
         }
     }
 }

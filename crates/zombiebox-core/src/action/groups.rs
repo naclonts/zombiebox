@@ -22,6 +22,10 @@ impl RegionKey {
             y: cy.div_euclid(REGION_SIDE_CHUNKS),
         }
     }
+
+    pub(crate) fn scavenger_seed(self, world_seed: u64) -> u64 {
+        super::mix64(world_seed ^ ((self.x as u32 as u64) << 32 | self.y as u32 as u64))
+    }
 }
 
 /// A seed-local identity whose domain distinguishes different group types.
@@ -91,6 +95,24 @@ impl<M> GroupRoster<M> {
                     (
                         GroupMemberId {
                             group: self.group,
+                            slot: slot as u8,
+                        },
+                        member,
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (GroupMemberId, &mut M)> {
+        let group = self.group;
+        self.members
+            .iter_mut()
+            .enumerate()
+            .filter_map(move |(slot, member)| {
+                member.as_mut().map(|member| {
+                    (
+                        GroupMemberId {
+                            group,
                             slot: slot as u8,
                         },
                         member,

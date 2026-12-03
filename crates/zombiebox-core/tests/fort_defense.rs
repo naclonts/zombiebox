@@ -736,7 +736,7 @@ fn scavenger_defense_2f_combat_breach_response_and_breather_resupply() {
             .into_iter()
             .find(|s| s.id == north_defender_id)
         {
-            if s.hp <= 4 {
+            if s.hp <= 3 {
                 damaged_once = true;
                 break;
             }

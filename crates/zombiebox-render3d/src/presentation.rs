@@ -5,7 +5,7 @@ use zombiebox_core::{ActionEvent, ActionGame, FLOOR_H, SpatialWorld, TileKind};
 
 use crate::animation::ActorAnimator;
 use crate::animation::zombie::{ZombieArchetype, ZombieDrawRecord, ZombieSkeleton};
-use crate::coords::render_to_sim_point;
+use crate::coords::{render_to_sim_point, render_to_sim_vec};
 use crate::effects::Effects;
 use crate::gpu::{
     FrameStats, GpuContext, GpuError, GpuRenderer, InstanceBatch, InstanceRaw, PrototypeMeshId,
@@ -33,20 +33,43 @@ use crate::{
 use std::collections::BTreeMap;
 use zombiebox_core::VehicleView;
 
-fn chase_clearance(world: &impl SpatialWorld, rig: &CameraRig, frame: &CameraFrame) -> f32 {
+fn chase_sweep_radius(rig: &CameraRig) -> f32 {
     let config = rig.config();
     let aspect = rig.internal_size().x as f32 / rig.internal_size().y as f32;
     let half_height = config.perspective_near * (config.chase_fov_y * 0.5).tan();
-    let radius = (config.perspective_near.powi(2) + half_height.powi(2) * (1.0 + aspect * aspect))
-        .sqrt()
-        + 0.04;
-    world
-        .sphere_cast(
-            render_to_sim_point(frame.focus),
-            render_to_sim_point(frame.eye),
-            radius,
-        )
-        .map_or(config.chase_distance, |hit| (hit.distance - 0.04).max(0.0))
+    (config.perspective_near.powi(2) + half_height.powi(2) * (1.0 + aspect * aspect)).sqrt() + 0.04
+}
+
+/// Two-stage indoor obstruction solver for Chase:
+/// Stage 1 sweeps laterally from `anchor_center` to the desired right-shoulder focus;
+/// Stage 2 sweeps backward along the boom from the clamped shoulder focus to the eye.
+fn resolve_chase_obstruction(
+    world: &impl SpatialWorld,
+    rig: &mut CameraRig,
+    unobstructed: &CameraFrame,
+    dt: f32,
+) -> CameraFrame {
+    let radius = chase_sweep_radius(rig);
+    let anchor_center = render_to_sim_point(rig.chase_anchor_center());
+    let right = render_to_sim_vec(unobstructed.right);
+    let desired_shoulder = rig.chase_desired_shoulder_offset();
+    let shoulder_limit = if desired_shoulder > 1e-5 {
+        world
+            .sphere_cast(anchor_center, anchor_center + right * desired_shoulder, radius)
+            .map_or(desired_shoulder, |hit| (hit.distance - 0.04).max(0.0))
+    } else {
+        0.0
+    };
+    let eff_shoulder = rig.update_chase_shoulder_obstruction(shoulder_limit, dt);
+
+    let clamped_focus = anchor_center + right * eff_shoulder;
+    let forward = render_to_sim_vec(unobstructed.forward);
+    let desired_boom = rig.chase_desired_distance();
+    let boom_limit = world
+        .sphere_cast(clamped_focus, clamped_focus - forward * desired_boom, radius)
+        .map_or(desired_boom, |hit| (hit.distance - 0.04).max(0.0));
+    rig.update_chase_obstruction(boom_limit, dt);
+    rig.current_frame()
 }
 
 /// Shared camera, scene, and rendering state for a single action run.
@@ -432,6 +455,7 @@ impl Presentation {
             },
         };
         camera.set_obstruction_distance(None);
+        camera.set_shoulder_obstruction_distance(None);
         if mounted_view.is_some() {
             camera.update_mounted(target, dt)
         } else {
@@ -454,10 +478,9 @@ impl Presentation {
         let mut camera = Self::update_camera(&mut self.camera, game, dt);
         match camera.mode {
             CameraMode::Chase => {
-                // Enclose the near-plane corners so walls and ceilings stay clear of the lens.
-                let distance = chase_clearance(&game.spatial(), &self.camera, &camera);
-                self.camera.update_chase_obstruction(distance, dt);
-                camera = self.camera.current_frame();
+                // Two-stage sweep (lateral shoulder + boom) enclosing the near-plane corners
+                // so walls, door jambs, and ceilings stay clear of the lens.
+                camera = resolve_chase_obstruction(&game.spatial(), &mut self.camera, &camera, dt);
             }
             CameraMode::Orbit => {
                 let start = render_to_sim_point(camera.focus);
@@ -533,7 +556,11 @@ impl Presentation {
         // Keep the view clear when the boom puts the lens close to the survivor.
         let survivor_opacity =
             if camera.mode == CameraMode::Chase && game.mounted_vehicle().is_none() {
-                let distance = camera.eye.distance(camera.focus);
+                let anchor_center = self.camera.chase_anchor_center();
+                let distance = camera
+                    .eye
+                    .distance(anchor_center)
+                    .min(camera.eye.distance(camera.focus));
                 (255.0 * ((distance - 0.55) / 0.70).clamp(0.0, 1.0)).round() as u8
             } else {
                 255
@@ -568,7 +595,7 @@ impl Presentation {
         self.last_zombie_lod_counts = [0; 4];
         for record in self
             .actors
-            .prepare_zombie_records(&frame.dynamic, &self.zombie_skeletons)
+            .prepare_zombie_records(&frame.dynamic, &self.zombie_skeletons, game)
         {
             let archetype_index = zombie_archetype_index(record.archetype);
             let local_bounds = self.zombie_bounds[archetype_index];
@@ -990,7 +1017,7 @@ mod tests {
             Aabb3, Collider, ColliderKind, Material, SupportSurface, TerrainSample,
             Vec2 as SimVec2, Vec3 as SimVec3,
         };
-        struct BoxWorld(Collider);
+        struct BoxWorld(Option<Collider>);
         impl SpatialWorld for BoxWorld {
             fn terrain_at(&self, _: SimVec2) -> Option<TerrainSample> {
                 None
@@ -1000,14 +1027,16 @@ mod tests {
             }
             fn colliders_in(&self, _: Aabb3, out: &mut Vec<Collider>) {
                 out.clear();
-                out.push(self.0);
+                if let Some(collider) = self.0 {
+                    out.push(collider);
+                }
             }
         }
         let mut rig = CameraRig::new(1280, 720);
         rig.set_mode(CameraMode::Chase);
-        let frame = rig.update(CameraTarget::default(), 0.016);
-        let start = render_to_sim_point(frame.focus);
-        let end = render_to_sim_point(frame.eye);
+        let unobstructed = rig.update(CameraTarget::default(), 0.016);
+        let start = render_to_sim_point(unobstructed.focus);
+        let end = render_to_sim_point(unobstructed.eye);
         let middle = start + (end - start) * 0.5;
         let wall = ColliderKind::Wall {
             tile: Tile3D::new(0, 0, 0),
@@ -1022,17 +1051,47 @@ mod tests {
             (slab, middle, SimVec3::new(1.0, 1.0, 0.1)),
             (
                 wall,
-                middle + SimVec3::new(0.0, 0.16, 0.0),
-                SimVec3::new(0.05, 0.02, 0.05),
+                middle + SimVec3::new(0.16, 0.0, 0.0),
+                SimVec3::new(0.02, 0.05, 0.05),
             ),
         ] {
-            let world = BoxWorld(Collider {
+            let world = BoxWorld(Some(Collider {
                 bounds: Aabb3::from_center_half_extents(center, half),
                 kind,
                 material: Material::None,
-            });
-            assert!(chase_clearance(&world, &rig, &frame) < rig.config().chase_distance);
+            }));
+            let mut test_rig = rig.clone();
+            let resolved = resolve_chase_obstruction(&world, &mut test_rig, &unobstructed, 0.016);
+            assert!(resolved.eye.distance(resolved.focus) < test_rig.config().chase_distance);
         }
+
+        // Stage 1: a wall beside the right shoulder retracts the lateral offset immediately
+        // and eases back out once space returns.
+        let anchor_center = render_to_sim_point(rig.chase_anchor_center());
+        let right = render_to_sim_vec(unobstructed.right);
+        let shoulder_wall = BoxWorld(Some(Collider {
+            bounds: Aabb3::from_center_half_extents(
+                anchor_center + right * 0.35,
+                SimVec3::new(0.05, 1.0, 1.0),
+            ),
+            kind: wall,
+            material: Material::None,
+        }));
+        let retracted = resolve_chase_obstruction(&shoulder_wall, &mut rig, &unobstructed, 0.016);
+        let retracted_offset = retracted.focus.distance(rig.chase_anchor_center());
+        assert!(
+            retracted_offset < rig.config().chase_shoulder_offset * 0.5,
+            "expected right-side wall to retract shoulder offset, got {retracted_offset}"
+        );
+        assert!((rig.direct_aim_origin_offset().x - retracted_offset).abs() < 1e-5);
+
+        let clear = BoxWorld(None);
+        let easing = resolve_chase_obstruction(&clear, &mut rig, &unobstructed, 0.016);
+        let easing_offset = easing.focus.distance(rig.chase_anchor_center());
+        assert!(
+            easing_offset > retracted_offset && easing_offset < rig.config().chase_shoulder_offset,
+            "expected shoulder offset to ease out smoothly: {retracted_offset} -> {easing_offset}"
+        );
     }
 
     fn make_test_game() -> ActionGame {
