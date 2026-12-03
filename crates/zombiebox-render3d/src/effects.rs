@@ -8,13 +8,14 @@ use crate::{
 };
 use glam::Vec3;
 use zombiebox_core::{
-    ActionEvent, ActionGame, Floor, MotorcyclePhase, ProjectileKind, TileVisibility, Vec3 as SimVec3,
-    VehicleView,
+    ActionEvent, ActionGame, Floor, MotorcyclePhase, ProjectileKind, ScavengerCueKind,
+    TileVisibility, Vec3 as SimVec3, VehicleView,
 };
 
 #[derive(Clone, Copy)]
 struct Spark {
     at: SimVec3,
+    vel: SimVec3,
     floor: Floor,
     color: [f32; 4],
     life: f32,
@@ -81,7 +82,8 @@ impl Effects {
             0.0
         };
         for s in &mut self.sparks {
-            s.life -= dt
+            s.life -= dt;
+            s.at += s.vel * dt;
         }
         self.sparks.retain(|s| s.life > 0.0);
         for f in &mut self.flames {
@@ -187,6 +189,49 @@ impl Effects {
                 }
                 ActionEvent::MonsterDown { at, floor, .. } => {
                     self.add(at, floor, [0.50, 0.07, 0.06, 1.0], 0.35, 0.17)
+                }
+                ActionEvent::ScavengerCue {
+                    id,
+                    at,
+                    kind: ScavengerCueKind::Heal,
+                } => {
+                    let floor = id
+                        .view_id()
+                        .and_then(|vid| {
+                            frame
+                                .dynamic
+                                .survivors
+                                .iter()
+                                .find(|s| s.id == vid)
+                                .map(|s| s.pose.floor)
+                        })
+                        .unwrap_or(frame.dynamic.active_floor);
+                    const HEAL_SPARK_COUNT: usize = 6;
+                    let center = at + SimVec3::Z * 0.65;
+                    for i in 0..HEAL_SPARK_COUNT {
+                        let angle = i as f32 * std::f32::consts::TAU / HEAL_SPARK_COUNT as f32;
+                        let radial = 0.16 + (i % 2) as f32 * 0.08;
+                        let z_off = (i as f32 - 2.5) * 0.05;
+                        let offset = SimVec3::new(angle.cos() * radial, angle.sin() * radial, z_off);
+                        let color = if i % 2 == 0 {
+                            [0.18, 0.96, 0.45, 1.0]
+                        } else {
+                            [0.45, 1.0, 0.62, 1.0]
+                        };
+                        self.sparks.push(Spark {
+                            at: center + offset,
+                            vel: SimVec3::new(
+                                angle.cos() * 0.08,
+                                angle.sin() * 0.08,
+                                0.75 + (i % 3) as f32 * 0.15,
+                            ),
+                            floor,
+                            color,
+                            life: 0.45,
+                            duration: 0.45,
+                            size: 0.042,
+                        });
+                    }
                 }
                 ActionEvent::RocketBlast { at, floor, radius }
                 | ActionEvent::FuelPumpBlast { at, floor, radius } => self.blasts.push(Blast {
@@ -406,6 +451,7 @@ impl Effects {
     fn add(&mut self, at: SimVec3, floor: Floor, color: [f32; 4], duration: f32, size: f32) {
         self.sparks.push(Spark {
             at,
+            vel: SimVec3::ZERO,
             floor,
             color,
             life: duration,
@@ -982,5 +1028,56 @@ mod tests {
             effects.prepare(&frame, 0.0).is_empty(),
             "projectile without 3D LOS is culled even when floor tiles are visible"
         );
+    }
+
+    #[test]
+    fn heal_cue_spawns_rising_green_sparks_and_respects_visibility() {
+        use zombiebox_core::{GroupId, GroupMemberId, RegionKey};
+
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        let p = frame.dynamic.player.foot_pos;
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(RegionKey { x: 0, y: 0 }),
+            slot: 0,
+        };
+        frame.events = vec![ActionEvent::ScavengerCue {
+            id,
+            at: p,
+            kind: ScavengerCueKind::Heal,
+        }];
+        let mut effects = Effects::new();
+        let mesh = effects.prepare(&frame, 0.0);
+        assert!(!mesh.is_empty());
+        mesh.validate().unwrap();
+        assert_eq!(effects.sparks.len(), 6);
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|v| v.color[1] > v.color[0] && v.color[1] > v.color[2]));
+        let z0 = effects.sparks[0].at.z;
+
+        frame.events.clear();
+        let risen = effects.prepare(&frame, 0.1);
+        assert!(!risen.is_empty());
+        assert!(effects.sparks[0].at.z > z0);
+
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Hidden;
+        }
+        assert!(effects.prepare(&frame, 0.05).is_empty());
+
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        for _ in 0..3 {
+            effects.prepare(&frame, 0.1);
+        }
+        assert!(effects.prepare(&frame, 0.05).is_empty());
+        assert!(effects.sparks.is_empty());
     }
 }

@@ -86,6 +86,7 @@ pub const PLAYER_HEIGHT: f32 = 1.05;
 pub const PLAYER_EYE_HEIGHT: f32 = 0.92;
 pub const PLAYER_SHAPE: BodyShape = BodyShape::new(PLAYER_RADIUS, PLAYER_HEIGHT);
 pub const PLAYER_HURT_IFRAMES: u8 = 24;
+pub(crate) const SCAVENGER_HEAL_HP_THRESHOLD: u8 = 3;
 const FOOTSTEP_INTERVAL_TICKS: u8 = 18;
 const KNOCKBACK_DECAY: f32 = 0.82;
 /// Quake's `sv_friction`: exponential grounded velocity decay rate, per second.
@@ -2183,14 +2184,16 @@ impl ActionGame {
             let mut hp = person.hp;
             let mut local_events = Vec::new();
             inventory.tick_timers(&mut local_events);
-            inventory.try_use_medkit_3d(
-                &mut hp,
-                6,
-                person.pose.position.extend(person.base_z),
-                person.pose.floor,
-                &mut local_events,
-                &mut self.noises,
-            );
+            if hp <= SCAVENGER_HEAL_HP_THRESHOLD {
+                inventory.try_use_medkit_3d(
+                    &mut hp,
+                    6,
+                    person.pose.position.extend(person.base_z),
+                    person.pose.floor,
+                    &mut local_events,
+                    &mut self.noises,
+                );
+            }
             weapons::append_scavenger_events(
                 person.id,
                 person.pose.position.extend(person.base_z),

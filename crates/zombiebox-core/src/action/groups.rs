@@ -103,6 +103,24 @@ impl<M> GroupRoster<M> {
             })
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (GroupMemberId, &mut M)> {
+        let group = self.group;
+        self.members
+            .iter_mut()
+            .enumerate()
+            .filter_map(move |(slot, member)| {
+                member.as_mut().map(|member| {
+                    (
+                        GroupMemberId {
+                            group,
+                            slot: slot as u8,
+                        },
+                        member,
+                    )
+                })
+            })
+    }
+
     pub(crate) fn get_mut(&mut self, id: GroupMemberId) -> Option<&mut M> {
         (id.group == self.group)
             .then(|| self.members.get_mut(id.slot as usize))
