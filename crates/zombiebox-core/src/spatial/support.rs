@@ -207,7 +207,9 @@ pub fn select_grounded_support(
 }
 
 /// Sweeps a downward vertical motion `[z_from, z_to]` against candidate supports,
-/// returning the highest encountered surface in `[z_to, z_from]`.
+/// returning the highest encountered surface. Terrain at the destination is
+/// solid below its surface, including when horizontal movement has put the foot
+/// below it already.
 pub fn sweep_airborne_support(
     candidates: &[SupportSurface],
     z_from: f32,
@@ -221,7 +223,7 @@ pub fn sweep_airborne_support(
 
     let mut best: Option<AirborneSupportHit> = None;
     for &s in candidates {
-        if s.z > z_from + 0.04 || s.z < z_to - 1e-4 {
+        if (s.id != SupportId::Terrain && s.z > z_from + 0.04) || s.z < z_to - 1e-4 {
             continue;
         }
         let can_land = is_surface_standable(&s, max_walkable_slope, avoid_water);

@@ -2,7 +2,9 @@
 
 use super::collision::sweep_circle_rect_2d;
 use super::query::{Collider, ColliderKind, SpatialWorld, SupportSurface};
-use super::support::{select_grounded_support, sweep_airborne_support};
+use super::support::{
+    AirborneSupportHit, is_surface_standable, select_grounded_support, sweep_airborne_support,
+};
 use super::{BodyShape, BodyState, MotionState, SupportId, Vec2, Vec3, WINDOW_LINTEL_Z};
 
 /// A living actor's movement-only cylindrical obstacle.
@@ -374,6 +376,17 @@ fn find_blocking_obstacle(
         }
     }
     None
+}
+
+fn land_or_slide(state: &mut BodyState, hit: AirborneSupportHit, landed_impact_speed: &mut f32) {
+    state.position.z = hit.surface.z;
+    if hit.can_land {
+        *landed_impact_speed = landed_impact_speed.max((-state.velocity.z).max(0.0));
+        state.velocity.z = 0.0;
+        state.motion = MotionState::Grounded(hit.surface.id);
+    } else if state.velocity.dot(hit.surface.normal) < 0.0 {
+        state.velocity = state.velocity.project_onto_plane(hit.surface.normal);
+    }
 }
 
 /// Steps a cylindrical body forward over `dt` seconds with continuous collision detection,
@@ -832,6 +845,26 @@ fn step_kinematic_body_with_obstacles(
                     } else {
                         state.position.z += dz;
                     }
+
+                    // A hillside can rise faster than an ascending jump. Only
+                    // terrain is solid down to its base. Floors and decks can
+                    // have open space below them.
+                    world.supports_at(cur_xy, &mut supports);
+                    if let Some(&surface) = supports
+                        .iter()
+                        .find(|s| s.id == SupportId::Terrain && s.z > state.position.z + 1e-4)
+                    {
+                        let can_land = is_surface_standable(
+                            &surface,
+                            params.max_walkable_slope,
+                            params.avoid_water,
+                        );
+                        land_or_slide(
+                            &mut state,
+                            AirborneSupportHit { surface, can_land },
+                            &mut landed_impact_speed,
+                        );
+                    }
                 } else {
                     let z_next = state.position.z + dz;
                     world.supports_at(cur_xy, &mut supports);
@@ -889,19 +922,7 @@ fn step_kinematic_body_with_obstacles(
                     } else if let Some(sh) = support_hit
                         && best_collider_top.is_none_or(|ct| sh.surface.z >= ct - 1e-4)
                     {
-                        if sh.can_land {
-                            landed_impact_speed =
-                                landed_impact_speed.max((-state.velocity.z).max(0.0));
-                            state.position.z = sh.surface.z;
-                            state.velocity.z = 0.0;
-                            state.motion = MotionState::Grounded(sh.surface.id);
-                        } else {
-                            state.position.z = sh.surface.z;
-                            if state.velocity.dot(sh.surface.normal) < 0.0 {
-                                state.velocity =
-                                    state.velocity.project_onto_plane(sh.surface.normal);
-                            }
-                        }
+                        land_or_slide(&mut state, sh, &mut landed_impact_speed);
                     } else if let Some(top_z) = best_collider_top {
                         landed_impact_speed = landed_impact_speed.max((-state.velocity.z).max(0.0));
                         state.position.z = top_z;
