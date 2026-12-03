@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use zombiebox_core::{
-    Aabb3, ActionGame, BodyShape, BodyState, CHUNK_SIZE, Collider, ColliderKind, DT, DamageKind,
-    FLOOR_H, Ground, HitSurface, Material, MotionState, MoveParams, Position, QueryFilter, Ray3,
-    SpatialWorld, StairGeometry, SupportId, SupportSurface, Surface, SurfaceQuad, TerrainSample,
-    TerrainTriangle, Tile3D, TileKind, Vec2, Vec3, WALL_HALF_THICKNESS, WATER_SURFACE_Z,
-    WORLD_SIZE, floor_elevation, move_kinematic_with_horizontal_vel, select_grounded_support,
-    step_kinematic_body, sweep_airborne_support,
+    Aabb3, ActionGame, ActionInput, BodyShape, BodyState, CHUNK_SIZE, Collider, ColliderKind, DT,
+    DamageKind, FLOOR_H, Ground, HitSurface, Material, MotionState, MoveParams, Position,
+    QueryFilter, Ray3, SpatialWorld, StairGeometry, SupportId, SupportSurface, Surface,
+    SurfaceQuad, TerrainSample, TerrainTriangle, Tile3D, TileKind, Vec2, Vec3, WALL_HALF_THICKNESS,
+    WATER_SURFACE_Z, WORLD_SIZE, floor_elevation, move_kinematic_with_horizontal_vel,
+    select_grounded_support, step_kinematic_body, sweep_airborne_support,
 };
 
 #[derive(Default)]
@@ -1563,4 +1563,87 @@ fn steep_ramp_slides_downhill_and_keeps_cross_slope_momentum() {
         body.velocity.y > 0.9,
         "cross-slope velocity should survive: {body:?}"
     );
+}
+
+#[test]
+fn county_jump_uphill_stays_above_terrain_and_lands() {
+    let mut game = ActionGame::county(42);
+    let start = Tile3D::new(569, 59, 0);
+    assert_eq!(game.deploy(start), Some(start));
+    let start_z = game.player_body().position.z;
+    let uphill = -game
+        .world()
+        .terrain_at(start.center())
+        .unwrap()
+        .normal
+        .xy()
+        .normalized();
+    for _ in 0..8 {
+        game.step(ActionInput {
+            movement: uphill,
+            ..Default::default()
+        });
+    }
+    game.step(ActionInput {
+        movement: uphill,
+        jump: true,
+        ..Default::default()
+    });
+    assert!(!game.player_body().motion.is_grounded());
+
+    for _ in 0..90 {
+        game.step(ActionInput {
+            movement: uphill,
+            ..Default::default()
+        });
+        let body = game.player_body();
+        let terrain = game.world().terrain_at(body.position.xy()).unwrap();
+        assert!(
+            body.position.z >= terrain.z - 1e-4,
+            "{body:?} entered {terrain:?}"
+        );
+    }
+    let body = game.player_body();
+    assert!(body.motion.is_grounded(), "{body:?} did not land");
+    assert!(body.position.z > start_z, "{body:?} did not travel uphill");
+}
+
+#[test]
+fn county_airborne_contact_slides_at_reported_slope() {
+    let mut game = ActionGame::county(42);
+    let approach = Tile3D::new(569, 59, 0);
+    assert_eq!(game.deploy(approach), Some(approach));
+    let point = Tile3D::new(569, 64, 0).center();
+    let world = game.spatial();
+    let terrain = world.terrain_at(point).unwrap();
+    let params = MoveParams::default();
+    assert!(terrain.slope() > params.max_walkable_slope);
+    let downhill = terrain.normal.xy().normalized();
+    let across = Vec2::new(-downhill.y, downhill.x);
+    let shape = BodyShape::new(0.23, 1.05);
+    for vertical_speed in [-0.5, 2.0] {
+        // Near the apex, uphill air movement can reach higher ground even
+        // before the player starts descending. Try both sides of the apex.
+        let state = BodyState::airborne(
+            point.extend(terrain.z + 0.01),
+            (-downhill * 5.5 + across).extend(vertical_speed),
+            0.0,
+        );
+        let result = step_kinematic_body(&world, shape, state, DT, &params);
+        let body = result.state;
+        let contact = world.terrain_at(body.position.xy()).unwrap();
+        assert!(
+            (body.position.z - contact.z).abs() < 0.001,
+            "{body:?} missed {contact:?}"
+        );
+        assert!(
+            !body.motion.is_grounded(),
+            "{body:?} should slide on steep terrain"
+        );
+        assert_eq!(result.landed_impact_speed, 0.0);
+        assert!(
+            body.velocity.xy().dot(across) > 0.9,
+            "{body:?} lost cross-slope momentum"
+        );
+    }
 }
