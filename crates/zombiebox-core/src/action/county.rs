@@ -60,8 +60,8 @@ pub(crate) enum CacheClaimant {
     Scavenger,
 }
 
-const FORT_DROP_ID_PREFIX: u64 = 0x8001_0000_0000_0000;
-const MAX_FORT_AMMO_DROPS: usize = 48;
+const AMMO_DROP_ID_PREFIX: u64 = 0x8001_0000_0000_0000;
+const MAX_AMMO_DROPS: usize = 48;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CountyCacheSpec {
@@ -284,6 +284,7 @@ pub struct CountyStage {
     window_buildings: Vec<BuildingInfo>,
     caches: Vec<SupplyCache>,
     ammo_drops: VecDeque<SupplyCache>,
+    next_ammo_drop_id: CacheId,
     flashes: Vec<DynamicFlash>,
     light_cache: RefCell<WindowLightCache>,
     window_rooms: Vec<u16>,
@@ -350,6 +351,7 @@ impl CountyStage {
             window_buildings: Vec::new(),
             caches: Vec::new(),
             ammo_drops: VecDeque::new(),
+            next_ammo_drop_id: AMMO_DROP_ID_PREFIX,
             flashes: Vec::new(),
             light_cache: RefCell::new(WindowLightCache {
                 version: u64::MAX,
@@ -1769,10 +1771,6 @@ impl CountyStage {
     }
 
     pub fn take_cache(&mut self, id: CacheId) -> Option<CacheLoot> {
-        if id >> 48 == FORT_DROP_ID_PREFIX >> 48 {
-            let index = self.ammo_drops.iter().position(|drop| drop.id == id)?;
-            return self.ammo_drops.remove(index).map(|drop| drop.loot);
-        }
         self.try_take_county_cache(id, CacheClaimant::Player, 0)
     }
 
@@ -1788,13 +1786,20 @@ impl CountyStage {
             .filter(|drop| self.has_floor(drop.pos))
     }
 
-    pub(super) fn drop_fort_ammo(
+    fn ammo_drop_by_id(&self, id: CacheId) -> Option<&SupplyCache> {
+        if id >> 48 != AMMO_DROP_ID_PREFIX >> 48 {
+            return None;
+        }
+        self.ammo_drops().find(|drop| drop.id == id)
+    }
+
+    pub(super) fn drop_infected_ammo(
         &mut self,
         seed: u64,
         monster: &Monster,
         occupied_by_prop: impl Fn(Tile3D) -> bool,
     ) {
-        let Some(loot) = roll_fort_ammo_drop(seed, monster.id) else {
+        let Some(loot) = roll_infected_ammo_drop(seed, monster.id) else {
             return;
         };
         let origin = Tile3D::from_vec2(monster.pos, monster.floor);
@@ -1808,12 +1813,13 @@ impl CountyStage {
         }) else {
             return;
         };
-        if self.ammo_drops.len() == MAX_FORT_AMMO_DROPS {
+        if self.ammo_drops.len() == MAX_AMMO_DROPS {
             self.ammo_drops.pop_front();
         }
-        // Fort Defense allocates sequential runtime monster IDs. Keep drops out of both
-        // the procedural cache IDs and the fort's authored cache IDs.
-        let id = FORT_DROP_ID_PREFIX | (monster.id.0 & ((1 << 48) - 1));
+        // Procedural and runtime infected can share the low bits of their IDs.
+        // Allocate within the reserved cache range independently of the monster ID.
+        let id = self.next_ammo_drop_id;
+        self.next_ammo_drop_id += 1;
         self.ammo_drops.push_back(SupplyCache {
             id,
             pos: tile,
@@ -1831,6 +1837,9 @@ impl CountyStage {
         if let Some(&index) = self.cache_index_by_id.get(&id) {
             let cache = &self.caches[index];
             return (!cache.opened).then_some(cache.loot);
+        }
+        if let Some(drop) = self.ammo_drop_by_id(id) {
+            return Some(drop.loot);
         }
         if id >> 63 != 0 {
             return None;
@@ -1855,6 +1864,12 @@ impl CountyStage {
             || (claimant == CacheClaimant::Scavenger && self.protected_cache_ids.contains(&id))
         {
             return None;
+        }
+        if id >> 48 == AMMO_DROP_ID_PREFIX >> 48 {
+            let drop = self.ammo_drop_by_id(id)?;
+            let loot = drop.loot;
+            self.ammo_drops.retain(|drop| drop.id != id);
+            return Some(loot);
         }
         let loot = if let Some(&index) = self.cache_index_by_id.get(&id) {
             let cache = &mut self.caches[index];
@@ -3600,7 +3615,7 @@ fn compute_stair_dir(b: &Building, p: Position, floor: Floor) -> (i8, i8) {
     (1, 0)
 }
 
-fn roll_fort_ammo_drop(seed: u64, id: MonsterId) -> Option<CacheLoot> {
+fn roll_infected_ammo_drop(seed: u64, id: MonsterId) -> Option<CacheLoot> {
     let roll = mix64(seed ^ id.0 ^ 0x4452_4f50_5045_4441);
     if !roll.is_multiple_of(5) {
         return None;
@@ -3809,9 +3824,9 @@ mod tests {
         assert_eq!(game.teleport(player_tile), Some(player_tile));
         let id = (1..100)
             .map(|i| MonsterId((1 << 63) | i))
-            .find(|&id| roll_fort_ammo_drop(seed, id).is_some())
+            .find(|&id| roll_infected_ammo_drop(seed, id).is_some())
             .unwrap();
-        let loot = roll_fort_ammo_drop(seed, id).unwrap();
+        let loot = roll_infected_ammo_drop(seed, id).unwrap();
         let mut monster = Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, &game.stage);
         monster.hp = 1;
         game.monsters.push(monster);
@@ -3866,7 +3881,49 @@ mod tests {
     }
 
     #[test]
-    fn fort_ammo_rolls_are_seeded_and_unclaimed_drops_are_bounded() {
+    fn county_infected_from_distinct_id_ranges_leave_separate_ammo_drops() {
+        let seed = 42;
+        let mut game = ActionGame::county(seed);
+        let at = game.player_tile();
+        let Stage::County(county) = &game.stage else {
+            unreachable!()
+        };
+        let tiles: Vec<_> = (-3..=3)
+            .flat_map(|dy| (-3..=3).map(move |dx| Tile3D::new(at.x + dx, at.y + dy, at.floor)))
+            .filter(|&tile| tile != at && county.valid_ammo_drop_tile(tile))
+            .filter(|tile| !game.prop_tile_index.contains_key(tile))
+            .take(2)
+            .collect();
+        assert_eq!(tiles.len(), 2);
+        let ids = (1_000_000..)
+            .map(|low| [MonsterId(low), MonsterId((1 << 63) | low)])
+            .find(|ids| ids.iter().all(|&id| roll_infected_ammo_drop(seed, id).is_some()))
+            .expect("both infected roll an ammo drop");
+        game.monsters.clear();
+        for (id, &tile) in ids.into_iter().zip(&tiles) {
+            let mut infected = Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, &game.stage);
+            infected.hp = 0;
+            infected.alive = false;
+            game.monsters.push(infected);
+        }
+
+        game.step(ActionInput::default());
+
+        let drops: Vec<_> = game
+            .caches()
+            .into_iter()
+            .filter(|cache| cache.kind == CacheKind::DroppedAmmo)
+            .collect();
+        assert_eq!(drops.len(), 2);
+        assert_ne!(drops[0].id, drops[1].id);
+        for (id, tile) in ids.into_iter().zip(tiles) {
+            let drop = drops.iter().find(|drop| drop.pos == tile).unwrap();
+            assert_eq!(Some(drop.loot), roll_infected_ammo_drop(seed, id));
+        }
+    }
+
+    #[test]
+    fn infected_ammo_rolls_are_seeded_and_unclaimed_drops_are_bounded() {
         let mut game = ActionGame::fort_defense(42).expect("Fort Defense");
         let origin = game.fort_layout().unwrap().origin;
         let Stage::County(county) = &mut game.stage else {
@@ -3875,7 +3932,7 @@ mod tests {
         let ids: Vec<_> = (0..500).map(|i| MonsterId((1 << 63) | i)).collect();
         let rolls = |seed| {
             ids.iter()
-                .map(|&id| roll_fort_ammo_drop(seed, id))
+                .map(|&id| roll_infected_ammo_drop(seed, id))
                 .collect::<Vec<_>>()
         };
         let first = rolls(42);
@@ -3892,15 +3949,15 @@ mod tests {
             .into_iter()
             .zip(first)
             .filter_map(|(id, roll)| roll.map(|_| id));
-        let count = MAX_FORT_AMMO_DROPS + 1;
+        let count = MAX_AMMO_DROPS + 1;
         for (id, tile) in winning_ids.zip(tiles).take(count) {
             let monster =
                 Monster::new_in_world(id, MonsterKind::Shambler, 0, tile, county.as_ref());
-            county.drop_fort_ammo(42, &monster, |_| false);
+            county.drop_infected_ammo(42, &monster, |_| false);
         }
-        assert_eq!(county.ammo_drops.len(), MAX_FORT_AMMO_DROPS);
+        assert_eq!(county.ammo_drops.len(), MAX_AMMO_DROPS);
         let occupied_tiles: HashSet<_> = county.ammo_drops().map(|drop| drop.pos).collect();
-        assert_eq!(occupied_tiles.len(), MAX_FORT_AMMO_DROPS);
+        assert_eq!(occupied_tiles.len(), MAX_AMMO_DROPS);
     }
 
     #[test]

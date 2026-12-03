@@ -69,15 +69,6 @@ pub(super) struct CountyForts {
     last_sync: Option<Position>,
 }
 
-impl CountyForts {
-    pub(super) fn siege_for_drops(&self) -> Option<&SiegeController> {
-        self.active
-            .as_ref()
-            .filter(|siege| siege.nearby)
-            .map(|siege| &siege.controller)
-    }
-}
-
 impl ActionGame {
     pub(super) fn sync_county_forts(&mut self, focus: Position) {
         if self.is_fort_defense() || self.county_forts.last_sync == Some(focus) {
@@ -276,7 +267,11 @@ impl ActionGame {
     }
 
     pub(super) fn county_siege(&self) -> Option<&SiegeController> {
-        self.county_forts.siege_for_drops()
+        self.county_forts
+            .active
+            .as_ref()
+            .filter(|siege| siege.nearby)
+            .map(|siege| &siege.controller)
     }
 
     pub(super) fn county_defender_counts(&self) -> Option<(u8, u8)> {

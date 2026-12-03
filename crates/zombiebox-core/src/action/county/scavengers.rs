@@ -8,7 +8,7 @@ use super::{CacheClaimant, CountyStage};
 use crate::action::ai::Pathfinder;
 use crate::action::fort::{CountyFortSite, FortLayout, FortPostRole, plan_county_fort};
 use crate::action::groups::{GroupId, GroupMemberId, GroupRoster, RegionKey};
-use crate::action::weapons::Inventory;
+use crate::action::weapons::{Inventory, weapon_spec};
 use crate::action::{
     BuildingId, CacheId, CacheLoot, CombatWorld, DT, FixtureColliders, Monster, PLAYER_SHAPE, Pose,
     SurvivorView, Tile3D, TileObstruction, Vec2, Weapon,
@@ -30,6 +30,9 @@ const CACHE_APPROACH_DISTANCE: f32 = 0.80;
 const SEARCH_TICKS: u64 = 120;
 const RESUPPLY_SEARCH_TICKS: u64 = SEARCH_TICKS / 4;
 const RESUPPLY_RETRY_TICKS: u64 = SEARCH_TICKS;
+const RESUPPLY_SCAN_TICKS: u64 = 20;
+const RESUPPLY_RADIUS: i32 = 8;
+const RESUPPLY_MAX_STEPS: usize = 16;
 const DEFEND_SEARCH_BUDGET: usize = 2;
 const DEFEND_MELEE_RANGE: f32 = 16.0;
 const DEFEND_MELEE_TARGETS: usize = 6;
@@ -77,6 +80,7 @@ struct Human {
     route: Vec<Tile3D>,
     goal: Option<Tile3D>,
     resupply_cache: Option<CacheId>,
+    resupply_scan_at: u64,
     resupply_retry: BTreeMap<CacheId, u64>,
     melee_goal: Option<Tile3D>,
     melee_retry_at: u64,
@@ -326,6 +330,7 @@ impl Population {
                 route: Vec::new(),
                 goal: None,
                 resupply_cache: None,
+                resupply_scan_at: tick,
                 resupply_retry: BTreeMap::new(),
                 melee_goal: None,
                 melee_retry_at: tick,
@@ -485,6 +490,7 @@ impl Population {
                 route: Vec::new(),
                 goal: None,
                 resupply_cache: None,
+                resupply_scan_at: tick,
                 resupply_retry: BTreeMap::new(),
                 melee_goal: None,
                 melee_retry_at: tick,
@@ -588,6 +594,7 @@ impl Population {
             nearby: Vec::new(),
             props: Vec::new(),
         };
+        let mut claimed_targets = BTreeMap::new();
         for (id, human) in self.groups.values().flat_map(|group| group.roster.iter()) {
             if human.hp > 0
                 && self.detailed.contains(&id)
@@ -595,6 +602,9 @@ impl Population {
                     Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
                 )
             {
+                if let Some(cache) = human.resupply_cache {
+                    claimed_targets.insert(cache, id);
+                }
                 movement.set_position(stage, id, human.pose);
             }
         }
@@ -614,38 +624,61 @@ impl Population {
                         tick,
                         hazards,
                         &BTreeSet::new(),
+                        &mut claimed_targets,
                         &mut movement,
                     );
                 }
             }
         }
-        let mut skirmishing = BTreeSet::new();
-        // Local combat still runs when a group is between expedition deadlines.
+        let mut local_actions = BTreeSet::new();
+        let mut resupply_budget = DEFEND_SEARCH_BUDGET;
+        // Local combat and immediate resupply run between expedition deadlines.
         for group in self.groups.values_mut() {
             if !matches!(group.duty, GroupDuty::Scavenge) {
                 continue;
             }
             group.roster.retain_mut(|id, human| {
-                let active_monsters = if movement.humans.contains_key(&id) {
-                    monsters
-                } else {
-                    &[]
-                };
-                if human.hp > 0
-                    && human.fort_post.is_none()
-                    && (!active_monsters.is_empty() || human.skirmish_origin.is_some())
-                    && !hazard_at_position(hazards, human.pose.position, human.pose.floor)
-                    && step_county_skirmish(
+                if human.hp == 0 || human.fort_post.is_some() {
+                    return true;
+                }
+                let local = movement.humans.contains_key(&id);
+                let hazardous = hazard_at_position(hazards, human.pose.position, human.pose.floor);
+                if !local || hazardous {
+                    release_resupply(human, id, &mut claimed_targets, None);
+                }
+                if hazardous {
+                    return true;
+                }
+                let resupplying = local
+                    && step_resupply(
                         stage,
+                        &mut self.pathfinder,
+                        &mut self.door_events,
                         human,
                         id,
                         tick,
                         hazards,
-                        active_monsters,
+                        &mut resupply_budget,
+                        &mut claimed_targets,
+                        &mut group.stock,
+                        None,
+                        &[],
                         &mut movement,
-                    )
+                    );
+                let active_monsters = if local { monsters } else { &[] };
+                if resupplying
+                    || ((!active_monsters.is_empty() || human.skirmish_origin.is_some())
+                        && step_county_skirmish(
+                            stage,
+                            human,
+                            id,
+                            tick,
+                            hazards,
+                            active_monsters,
+                            &mut movement,
+                        ))
                 {
-                    skirmishing.insert(id);
+                    local_actions.insert(id);
                 }
                 true
             });
@@ -736,6 +769,7 @@ impl Population {
                     tick,
                     hazards,
                     &fleeing,
+                    &mut claimed_targets,
                     &mut movement,
                 );
                 continue;
@@ -789,7 +823,9 @@ impl Population {
                         group: GroupId::Scavengers(key),
                         slot: group.collector_slot,
                     };
-                    if let Some(human) = group.roster.get_mut(id) {
+                    if let Some(human) = group.roster.get_mut(id)
+                        && !local_actions.contains(&id)
+                    {
                         human.route = group.routes.get(&cache_id).cloned().unwrap_or_default();
                         let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
                         if !human.route.is_empty() && (group.fort_site.is_none() || human.route.first() == Some(&at)) {
@@ -822,7 +858,7 @@ impl Population {
                 leader,
                 follower_id,
                 follower_id
-                    .filter(|id| !fleeing.contains(id) && !skirmishing.contains(id))
+                    .filter(|id| !fleeing.contains(id) && !local_actions.contains(id))
                     .and_then(|id| group.roster.get_mut(id))
                     .filter(|human| human.fort_post.is_none()),
             ) {
@@ -1027,7 +1063,7 @@ impl Population {
                 group: GroupId::Scavengers(key),
                 slot: group.collector_slot,
             };
-            if fleeing.contains(&id) || skirmishing.contains(&id) {
+            if fleeing.contains(&id) || local_actions.contains(&id) {
                 continue;
             }
             let Some(human) = group.roster.get_mut(id) else {
@@ -1338,18 +1374,6 @@ impl Population {
 }
 
 #[inline]
-fn low_ammo_threshold(weapon: Weapon) -> u16 {
-    match weapon {
-        Weapon::Axe => 0,
-        Weapon::Pistol => 16,
-        Weapon::Shotgun => 8,
-        Weapon::AssaultRifle => 48,
-        Weapon::Flamethrower => 60,
-        Weapon::RocketLauncher => 2,
-    }
-}
-
-#[inline]
 fn loot_ammo_for(loot: CacheLoot, weapon: Weapon) -> u16 {
     match weapon {
         Weapon::Axe => 0,
@@ -1361,14 +1385,23 @@ fn loot_ammo_for(loot: CacheLoot, weapon: Weapon) -> u16 {
     }
 }
 
-fn critically_low(inventory: &Inventory, hp: u8) -> bool {
-    if hp <= 3 && inventory.medkits == 0 {
-        return true;
-    }
+fn needs_ammo(inventory: &Inventory) -> bool {
+    let mut firearms = Weapon::ALL
+        .into_iter()
+        .filter(|&weapon| weapon != Weapon::Axe && inventory.has_weapon(weapon))
+        .peekable();
+    firearms.peek().is_some()
+        && firearms.all(|weapon| {
+            let slot = weapon.slot();
+            let total = u16::from(inventory.mag[slot]).saturating_add(inventory.reserve[slot]);
+            total <= u16::from(weapon_spec(weapon).mag_capacity / 4)
+        })
+}
+
+fn compatible_ammo(inventory: &Inventory, loot: CacheLoot) -> bool {
     Weapon::ALL
         .into_iter()
-        .any(|weapon| weapon != Weapon::Axe && inventory.has_weapon(weapon))
-        && !has_firearm_ammo(inventory)
+        .any(|weapon| inventory.has_weapon(weapon) && loot_ammo_for(loot, weapon) > 0)
 }
 
 fn has_firearm_ammo(inventory: &Inventory) -> bool {
@@ -1470,40 +1503,6 @@ fn step_county_skirmish(
     true
 }
 
-fn needs_top_off(inventory: &Inventory) -> bool {
-    if inventory.medkits == 0 {
-        return true;
-    }
-    for weapon in Weapon::ALL {
-        if weapon == Weapon::Axe || !inventory.has_weapon(weapon) {
-            continue;
-        }
-        let slot = weapon.slot();
-        let total = u16::from(inventory.mag[slot]).saturating_add(inventory.reserve[slot]);
-        if total < low_ammo_threshold(weapon) {
-            return true;
-        }
-    }
-    false
-}
-
-fn cache_helps_defender(loot: CacheLoot, inventory: &Inventory, hp: u8) -> bool {
-    if (hp < 6 || inventory.medkits == 0) && loot.medkits > 0 {
-        return true;
-    }
-    for weapon in Weapon::ALL {
-        if weapon == Weapon::Axe || !inventory.has_weapon(weapon) {
-            continue;
-        }
-        let slot = weapon.slot();
-        let total = u16::from(inventory.mag[slot]).saturating_add(inventory.reserve[slot]);
-        if total < low_ammo_threshold(weapon) && loot_ammo_for(loot, weapon) > 0 {
-            return true;
-        }
-    }
-    false
-}
-
 #[inline]
 fn tile_inside_fort(config: &DefenseConfig, tile: Tile3D) -> bool {
     tile.x >= config.fort_min.x
@@ -1545,13 +1544,16 @@ fn supply_approach_tiles(
         .collect()
 }
 
-fn release_defender_cache(
+fn release_resupply(
     human: &mut Human,
-    claimed: &mut BTreeSet<CacheId>,
+    id: GroupMemberId,
+    claimed: &mut BTreeMap<CacheId, GroupMemberId>,
     retry_at: Option<u64>,
 ) {
     if let Some(cid) = human.resupply_cache.take() {
-        claimed.remove(&cid);
+        if claimed.get(&cid) == Some(&id) {
+            claimed.remove(&cid);
+        }
         if let Some(tick) = retry_at {
             human.resupply_retry.insert(cid, tick);
         }
@@ -1559,6 +1561,205 @@ fn release_defender_cache(
         human.goal = None;
         human.route.clear();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_resupply(
+    stage: &mut CountyStage,
+    pathfinder: &mut Pathfinder,
+    door_events: &mut Vec<Tile3D>,
+    human: &mut Human,
+    id: GroupMemberId,
+    tick: u64,
+    hazards: &BTreeSet<Tile3D>,
+    search_budget: &mut usize,
+    claimed: &mut BTreeMap<CacheId, GroupMemberId>,
+    stock: &mut Supplies,
+    defense: Option<&DefenseConfig>,
+    blocked_gates: &[Tile3D],
+    movement: &mut ScavengerMovement<'_>,
+) -> bool {
+    let ammo = needs_ammo(&human.inventory);
+    let medkit = human.inventory.medkits == 0
+        && defense.is_some_and(|config| config.breather_active || human.hp <= 3);
+    let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+    if !(ammo || medkit)
+        || defense.is_some_and(|config| config.rallying)
+        || !stage.contains_world_tile(at.pos())
+    {
+        release_resupply(human, id, claimed, None);
+        return false;
+    }
+
+    let assigned = defense.map_or(&[][..], |config| config.resupply_caches.as_slice());
+    let needs_assigned_medkit =
+        |id: CacheId, loot: CacheLoot| medkit && loot.medkits > 0 && assigned.contains(&id);
+    if let Some(cid) = human.resupply_cache {
+        let valid = stage.preview_scavenger_cache(cid).is_some_and(|loot| {
+            (ammo && compatible_ammo(&human.inventory, loot)) || needs_assigned_medkit(cid, loot)
+        }) && stage
+            .cache_tile_by_id(cid)
+            .is_some_and(|tile| stage.contains_world_tile(tile.pos()) && !hazards.contains(&tile));
+        if !valid
+            || claimed.get(&cid) != Some(&id)
+            || (human.goal != Some(at) && human.route.is_empty())
+        {
+            release_resupply(human, id, claimed, Some(tick + RESUPPLY_RETRY_TICKS));
+        }
+    }
+
+    if human.resupply_cache.is_none() && tick >= human.resupply_scan_at {
+        human.resupply_retry.retain(|_, retry| tick < *retry);
+        let nearby = ammo
+            .then(|| nearby_resupply_tiles(stage, at))
+            .into_iter()
+            .flatten();
+        let candidate = assigned
+            .iter()
+            .filter_map(|&id| stage.cache_tile_by_id(id).map(|tile| (id, tile)))
+            .chain(nearby)
+            .filter_map(|(id, tile)| {
+                if claimed.contains_key(&id) || human.resupply_retry.contains_key(&id) {
+                    return None;
+                }
+                let distance = human.pose.position.distance(tile.center());
+                if !stage.contains_world_tile(tile.pos())
+                    || stage.obstruction(tile) != TileObstruction::Open
+                    || hazards.contains(&tile)
+                    || (distance > RESUPPLY_RADIUS as f32 && !assigned.contains(&id))
+                {
+                    return None;
+                }
+                let loot = stage.preview_scavenger_cache(id)?;
+                let matching_ammo = ammo && compatible_ammo(&human.inventory, loot);
+                (matching_ammo || needs_assigned_medkit(id, loot)).then_some((
+                    (ammo && !matching_ammo, tile.floor != at.floor),
+                    distance,
+                    id,
+                    tile,
+                ))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        if let Some((_, _, cid, tile)) = candidate {
+            if *search_budget == 0 && !can_reach_resupply(stage, human.pose, tile) {
+                return false;
+            }
+            let mut route = Vec::new();
+            let approach = if can_reach_resupply(stage, human.pose, tile) {
+                Some(at)
+            } else {
+                *search_budget -= 1;
+                let mut goals = supply_approach_tiles(stage, hazards, tile);
+                if defender_destination_open(stage, hazards, tile) {
+                    goals.push(tile);
+                }
+                pathfinder
+                    .find_human_path_to_any(stage, at, &goals, blocked_gates, &mut route)
+                    .filter(|_| route.len() <= RESUPPLY_MAX_STEPS || assigned.contains(&cid))
+            };
+            if let Some(goal) = approach {
+                human.resupply_cache = Some(cid);
+                human.goal = Some(goal);
+                human.route = route;
+                human.search_at = None;
+                human.skirmish_origin = None;
+                claimed.insert(cid, id);
+            } else {
+                human
+                    .resupply_retry
+                    .insert(cid, tick + RESUPPLY_RETRY_TICKS);
+            }
+        }
+        human.resupply_scan_at = tick + RESUPPLY_SCAN_TICKS;
+    }
+
+    let (Some(cid), Some(approach)) = (human.resupply_cache, human.goal) else {
+        return false;
+    };
+    let Some(cache_tile) = stage.cache_tile_by_id(cid) else {
+        release_resupply(human, id, claimed, None);
+        return false;
+    };
+    human.speed = 0.0;
+    human.last_tick = tick;
+    if can_reach_resupply(stage, human.pose, cache_tile) {
+        let start = *human.search_at.get_or_insert(tick);
+        let search_ticks = if stage.has_supply_crate(cache_tile) {
+            RESUPPLY_SEARCH_TICKS
+        } else {
+            0
+        };
+        if tick >= start + search_ticks {
+            if let Some(loot) = stage.try_take_county_cache(cid, CacheClaimant::Scavenger, tick) {
+                let remaining = human.inventory.accept_loot(loot);
+                stock.add_loot(remaining);
+            }
+            release_resupply(human, id, claimed, None);
+        }
+    } else if at == approach {
+        human.search_at = None;
+        let toward = (cache_tile.center() - approach.center()).normalized();
+        let target = cache_tile.center() - toward * CACHE_APPROACH_DISTANCE;
+        let delta = target - human.pose.position;
+        let position =
+            movement.step_local(stage, id, human.pose, delta.clamp_length(MOVE_SPEED * DT));
+        if hazard_at_position(hazards, position, human.pose.floor)
+            || position.distance(human.pose.position) < 0.001
+        {
+            release_resupply(human, id, claimed, Some(tick + RESUPPLY_RETRY_TICKS));
+        } else {
+            human.speed = position.distance(human.pose.position) / DT;
+            human.pose.position = position;
+            movement.set_position(stage, id, human.pose);
+            if human.firing_until <= tick {
+                human.turn_toward(delta, tick);
+            }
+        }
+    } else {
+        human.search_at = None;
+        step_local_route(
+            stage,
+            door_events,
+            human,
+            id,
+            at,
+            tick,
+            MOVE_SPEED,
+            hazards,
+            defense,
+            movement,
+        );
+    }
+    true
+}
+
+fn can_reach_resupply(stage: &CountyStage, pose: Pose, tile: Tile3D) -> bool {
+    Tile3D::from_vec2(pose.position, pose.floor).manhattan_2d(tile) <= 1
+        && stage.obstruction(tile) == TileObstruction::Open
+        && can_reach_supply_crate(stage, pose, tile)
+}
+
+fn nearby_resupply_tiles(
+    stage: &CountyStage,
+    at: Tile3D,
+) -> impl Iterator<Item = (CacheId, Tile3D)> + '_ {
+    let crates = (0..stage.window_max_floors())
+        .flat_map(move |floor| {
+            (at.y - RESUPPLY_RADIUS..=at.y + RESUPPLY_RADIUS).flat_map(move |y| {
+                (at.x - RESUPPLY_RADIUS..=at.x + RESUPPLY_RADIUS)
+                    .map(move |x| Tile3D::new(x, y, floor))
+            })
+        })
+        .flat_map(|tile| {
+            stage
+                .cache_ids_by_tile
+                .get(&tile)
+                .into_iter()
+                .flatten()
+                .map(move |&id| (id, tile))
+        });
+    crates.chain(stage.ammo_drops().map(|drop| (drop.id, drop.pos)))
 }
 
 fn covered_defender_tiles(
@@ -1680,6 +1881,7 @@ fn clear_fort_orders(human: &mut Human) {
     human.goal = None;
     human.search_at = None;
     human.resupply_cache = None;
+    human.resupply_scan_at = 0;
     human.resupply_retry.clear();
     human.melee_goal = None;
     human.melee_retry_at = 0;
@@ -1709,6 +1911,7 @@ fn step_defend_group(
     tick: u64,
     hazards: &BTreeSet<Tile3D>,
     fleeing: &BTreeSet<GroupMemberId>,
+    claimed_targets: &mut BTreeMap<CacheId, GroupMemberId>,
     movement: &mut ScavengerMovement<'_>,
 ) {
     let move_speed = if config.rallying { 5.2 } else { MOVE_SPEED };
@@ -1718,12 +1921,6 @@ fn step_defend_group(
         .into_iter()
         .filter(|&tile| !config.rallying && stage.obstruction(tile) == TileObstruction::DoorClosed)
         .collect();
-    let mut claimed_targets: BTreeSet<CacheId> = group
-        .roster
-        .iter()
-        .filter_map(|(_, human)| (human.hp > 0).then_some(human.resupply_cache).flatten())
-        .collect();
-
     // Identify the Keep building ID (if any) from the first KeepRampart post so F1
     // rampart defenders maintain elevated overwatch while courtyard/approach targets
     // exist, and only send one responder downstairs if threats are exclusively trapped
@@ -1788,153 +1985,27 @@ fn step_defend_group(
         let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
 
         let mut desired_goal: Option<Tile3D> = None;
-        let wants_supplies = |human: &Human| {
-            !config.rallying
-                && ((config.breather_active && needs_top_off(&human.inventory))
-                    || critically_low(&human.inventory, human.hp))
-        };
-        if wants_supplies(human) {
+        let needs_medkit =
+            human.inventory.medkits == 0 && (config.breather_active || human.hp <= 3);
+        if !config.rallying && (needs_ammo(&human.inventory) || needs_medkit) {
             group.stock.equip(&mut human.inventory);
         }
-        if wants_supplies(human) {
-            if let Some(cid) = human.resupply_cache {
-                let valid = stage
-                    .preview_scavenger_cache(cid)
-                    .is_some_and(|loot| cache_helps_defender(loot, &human.inventory, human.hp))
-                    && stage
-                        .cache_tile_by_id(cid)
-                        .is_some_and(|tile| !hazards.contains(&tile));
-                let route_failed = human.goal != Some(at) && human.route.is_empty();
-                if !valid || route_failed {
-                    release_defender_cache(
-                        human,
-                        &mut claimed_targets,
-                        Some(tick + RESUPPLY_RETRY_TICKS),
-                    );
-                }
-            }
-
-            if human.resupply_cache.is_none() {
-                let need_ammo = !has_firearm_ammo(&human.inventory);
-                let cache = config
-                    .resupply_caches
-                    .iter()
-                    .copied()
-                    .filter_map(|cid| {
-                        if claimed_targets.contains(&cid)
-                            || human
-                                .resupply_retry
-                                .get(&cid)
-                                .is_some_and(|&retry| tick < retry)
-                        {
-                            return None;
-                        }
-                        let loot = stage.preview_scavenger_cache(cid)?;
-                        let tile = stage.cache_tile_by_id(cid)?;
-                        if hazards.contains(&tile)
-                            || !cache_helps_defender(loot, &human.inventory, human.hp)
-                        {
-                            return None;
-                        }
-                        let has_matching_ammo = Weapon::ALL.into_iter().any(|weapon| {
-                            human.inventory.has_weapon(weapon) && loot_ammo_for(loot, weapon) > 0
-                        });
-                        let priority = (need_ammo && !has_matching_ammo, tile.floor != at.floor);
-                        Some((
-                            priority,
-                            human.pose.position.distance(tile.center()),
-                            cid,
-                            tile,
-                        ))
-                    })
-                    .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-
-                if let Some((_, _, cid, tile)) = cache {
-                    let approach = if can_reach_supply_crate(stage, human.pose, tile) {
-                        human.route.clear();
-                        Some(at)
-                    } else if search_budget > 0 {
-                        search_budget -= 1;
-                        let goals = supply_approach_tiles(stage, hazards, tile);
-                        let mut route = Vec::new();
-                        let goal = pathfinder.find_human_path_to_any(
-                            stage,
-                            at,
-                            &goals,
-                            &blocked_gates,
-                            &mut route,
-                        );
-                        if goal.is_some() {
-                            human.route = route;
-                        } else {
-                            human
-                                .resupply_retry
-                                .insert(cid, tick + RESUPPLY_RETRY_TICKS);
-                        }
-                        goal
-                    } else {
-                        None
-                    };
-                    if let Some(goal) = approach {
-                        human.resupply_cache = Some(cid);
-                        human.goal = Some(goal);
-                        human.retry_at = tick;
-                        claimed_targets.insert(cid);
-                    }
-                }
-            }
-
-            if let Some(cid) = human.resupply_cache
-                && let Some(cache_tile) = stage.cache_tile_by_id(cid)
-                && let Some(approach) = human.goal
-            {
-                if can_reach_supply_crate(stage, human.pose, cache_tile) {
-                    let start = *human.search_at.get_or_insert(tick);
-                    if tick >= start + RESUPPLY_SEARCH_TICKS {
-                        if let Some(loot) =
-                            stage.try_take_county_cache(cid, CacheClaimant::Scavenger, tick)
-                        {
-                            let rem = human.inventory.accept_loot(loot);
-                            group.stock.add_loot(rem);
-                        }
-                        release_defender_cache(human, &mut claimed_targets, None);
-                    }
-                    return true;
-                }
-                human.search_at = None;
-                if at == approach {
-                    // The adjacent tile center is just outside interaction range.
-                    let toward = (cache_tile.center() - approach.center()).normalized();
-                    let target = cache_tile.center() - toward * CACHE_APPROACH_DISTANCE;
-                    let delta = target - human.pose.position;
-                    let position = movement.step_local(
-                        stage,
-                        id,
-                        human.pose,
-                        delta.clamp_length(move_speed * DT),
-                    );
-                    if hazard_at_position(hazards, position, human.pose.floor)
-                        || position.distance(human.pose.position) < 0.001
-                    {
-                        release_defender_cache(
-                            human,
-                            &mut claimed_targets,
-                            Some(tick + RESUPPLY_RETRY_TICKS),
-                        );
-                    } else {
-                        human.speed = position.distance(human.pose.position) / DT;
-                        human.pose.position = position;
-                        movement.set_position(stage, id, human.pose);
-                        if human.firing_until <= tick {
-                            human.turn_toward(delta, tick);
-                        }
-                    }
-                    return true;
-                }
-                desired_goal = Some(approach);
-            }
-        } else {
-            release_defender_cache(human, &mut claimed_targets, None);
+        if step_resupply(
+            stage,
+            pathfinder,
+            door_events,
+            human,
+            id,
+            tick,
+            hazards,
+            &mut search_budget,
+            claimed_targets,
+            &mut group.stock,
+            Some(config),
+            &blocked_gates,
+            movement,
+        ) {
+            return true;
         }
 
         // An empty firearm sends defenders toward reachable infected. Solid
@@ -2127,79 +2198,108 @@ fn step_defend_group(
             human.retry_at = tick + 20;
         }
 
-        if human
-            .route
-            .first()
-            .is_some_and(|next| hazards.contains(next))
-        {
-            human.route.clear();
-            human.retry_at = tick + 20;
-        }
-
-        if let Some(next) = human.route.first().copied() {
-            if at.manhattan_2d(next) > 1 {
-                human.route.clear();
-                human.retry_at = tick;
-                return true;
-            }
-            if next.floor != human.pose.floor {
-                if local_stair_transition(stage, &mut human.pose, next, id, movement) {
-                    human.route.remove(0);
-                } else {
-                    human.route.clear();
-                    human.retry_at = tick + 20;
-                }
-                return true;
-            }
-            if tick < human.door_wait_until {
-                return true;
-            }
-            if stage.contains_world_tile(next.pos())
-                && stage.obstruction(next) == TileObstruction::DoorClosed
-                && at.manhattan_2d(next) <= 1
-            {
-                // Never open the fort's outer perimeter gates from inside.
-                if !config.rallying && tile_on_fort_perimeter(config, next) {
-                    human.route.clear();
-                    human.retry_at = tick + 20;
-                    return true;
-                }
-                if stage.open_scavenger_door(next) {
-                    human.door_wait_until = tick + 20;
-                    human.door_to_close = Some(next);
-                    door_events.push(next);
-                } else {
-                    human.route.clear();
-                    human.retry_at = tick + 20;
-                }
-                return true;
-            }
-            let delta = next.center() - human.pose.position;
-            let mut position = human.pose.position;
-            if stage.contains_world_tile(at.pos()) && stage.contains_world_tile(next.pos()) {
-                position =
-                    movement.step_local(stage, id, human.pose, delta.clamp_length(move_speed * DT));
-            }
-            if hazard_at_position(hazards, position, human.pose.floor) {
-                position = human.pose.position;
-            }
-            if position.distance(human.pose.position) < 0.001 {
-                human.route.clear();
-                human.retry_at = tick + 20;
-            } else {
-                human.speed = position.distance(human.pose.position) / DT;
-                human.pose.position = position;
-                movement.set_position(stage, id, human.pose);
-                if human.firing_until <= tick {
-                    human.turn_toward(delta, tick);
-                }
-            }
-            if human.pose.position.distance(next.center()) < 0.08 && !human.route.is_empty() {
-                human.route.remove(0);
-            }
-        }
+        step_local_route(
+            stage,
+            door_events,
+            human,
+            id,
+            at,
+            tick,
+            move_speed,
+            hazards,
+            Some(config),
+            movement,
+        );
         true
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_local_route(
+    stage: &mut CountyStage,
+    door_events: &mut Vec<Tile3D>,
+    human: &mut Human,
+    id: GroupMemberId,
+    at: Tile3D,
+    tick: u64,
+    move_speed: f32,
+    hazards: &BTreeSet<Tile3D>,
+    defense: Option<&DefenseConfig>,
+    movement: &mut ScavengerMovement<'_>,
+) {
+    if human
+        .route
+        .first()
+        .is_some_and(|next| hazards.contains(next))
+    {
+        human.route.clear();
+        human.retry_at = tick + 20;
+    }
+
+    if let Some(next) = human.route.first().copied() {
+        if at.manhattan_2d(next) > 1 {
+            human.route.clear();
+            human.retry_at = tick;
+            return;
+        }
+        if next.floor != human.pose.floor {
+            if local_stair_transition(stage, &mut human.pose, next, id, movement) {
+                human.route.remove(0);
+            } else {
+                human.route.clear();
+                human.retry_at = tick + 20;
+            }
+            return;
+        }
+        if tick < human.door_wait_until {
+            return;
+        }
+        if stage.contains_world_tile(next.pos())
+            && stage.obstruction(next) == TileObstruction::DoorClosed
+            && at.manhattan_2d(next) <= 1
+        {
+            // Never open the fort's outer perimeter gates from inside.
+            if defense
+                .is_some_and(|config| !config.rallying && tile_on_fort_perimeter(config, next))
+            {
+                human.route.clear();
+                human.retry_at = tick + 20;
+                return;
+            }
+            if stage.open_scavenger_door(next) {
+                human.door_wait_until = tick + 20;
+                human.door_to_close = Some(next);
+                door_events.push(next);
+            } else {
+                human.route.clear();
+                human.retry_at = tick + 20;
+            }
+            return;
+        }
+        let delta = next.center() - human.pose.position;
+        let mut position = human.pose.position;
+        if stage.contains_world_tile(at.pos()) && stage.contains_world_tile(next.pos()) {
+            position =
+                movement.step_local(stage, id, human.pose, delta.clamp_length(move_speed * DT));
+        }
+        if hazard_at_position(hazards, position, human.pose.floor) {
+            position = human.pose.position;
+        }
+        if position.distance(human.pose.position) < 0.001 {
+            human.route.clear();
+            human.retry_at = tick + 20;
+        } else {
+            human.speed = position.distance(human.pose.position) / DT;
+            human.pose.position = position;
+            movement.set_position(stage, id, human.pose);
+            if human.firing_until <= tick {
+                human.turn_toward(delta, tick);
+            }
+        }
+        if human.pose.position.distance(next.center()) < 0.08 && !human.route.is_empty() {
+            human.route.remove(0);
+        }
+    }
 }
 
 fn select_discovered_cache(
@@ -2354,6 +2454,7 @@ impl CountyStage {
         self.cache_index_by_id
             .get(&id)
             .and_then(|&index| self.caches.get(index))
+            .or_else(|| self.ammo_drop_by_id(id))
             .map(|cache| cache.pos)
     }
 
