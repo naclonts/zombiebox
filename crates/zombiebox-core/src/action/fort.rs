@@ -609,6 +609,24 @@ impl FortBlueprint {
             );
         }
 
+        // 5. Streetlights at the four courtyard corners. Open-sky lamps mirror the
+        //    county streetlight (destructible, F1 Keep bleed) and keep the wall
+        //    corners, gates, cache rows, and Keep clear of obstructions.
+        let streetlights = [
+            Tile3D::new(ox + 1, oy + 1, 0),
+            Tile3D::new(ox + last - 1, oy + 1, 0),
+            Tile3D::new(ox + 1, oy + last - 1, 0),
+            Tile3D::new(ox + last - 1, oy + last - 1, 0),
+        ];
+        for &tile in &streetlights {
+            assert!(
+                stage.add_custom_streetlight(world, tile),
+                "fort courtyard corner streetlight at ({}, {}) blocked",
+                tile.x,
+                tile.y
+            );
+        }
+
         FortLayout {
             origin,
             center: Position::new(ox + half, oy + half),
@@ -623,6 +641,7 @@ impl FortBlueprint {
             player_spawn,
             defender_posts,
             caches,
+            streetlights,
         }
     }
 }
@@ -646,6 +665,8 @@ pub struct FortLayout {
     pub player_spawn: Tile3D,
     pub defender_posts: Vec<FortPostSpec>,
     pub caches: Vec<FortCacheSpec>,
+    /// `[NW, NE, SW, SE]` courtyard corner streetlight tiles (open sky, F0).
+    pub streetlights: [Tile3D; 4],
 }
 
 impl FortLayout {

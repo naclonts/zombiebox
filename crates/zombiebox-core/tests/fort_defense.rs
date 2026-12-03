@@ -5,8 +5,9 @@ use zombiebox_core::{
     Aabb3, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome, CacheId, CardinalSide,
     ColliderKind, DoorAxis, EnvironmentLighting, FLOOR_H, FORT_DEFENSE_WAVES, FORT_SIZE,
     InteractPrompt, KEEP_OFFSET, KEEP_SIZE, MAX_CONCURRENT_SIEGE_MONSTERS, MonsterId, MonsterKind,
-    ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS, Position, RobotBehavior, RobotCommand, SiegeHud,
-    SpatialWorld, Surface, SurvivorActivity, Tile3D, TileKind, Vec2, Vec3, Weapon,
+    LightKind, ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS, Position, RobotBehavior,
+    RobotCommand, SiegeHud, SpatialWorld, Surface, SurvivorActivity, Tile3D, TileKind, Vec2,
+    Vec3, Weapon,
 };
 
 fn classify_cardinal_side(center: Position, pos: Position) -> CardinalSide {
@@ -227,7 +228,15 @@ fn multi_seed_fort_placement_doorway_sweeps_stairs_courtyard_and_spot_disabled()
                     Surface::Gravel,
                     "seed {seed} courtyard {tile:?}"
                 );
-                assert_eq!(info.kind, TileKind::Empty, "seed {seed} courtyard {tile:?}");
+                let expected_kind = if layout.streetlights.contains(&tile) {
+                    TileKind::Streetlight
+                } else {
+                    TileKind::Empty
+                };
+                assert_eq!(
+                    info.kind, expected_kind,
+                    "seed {seed} courtyard {tile:?}"
+                );
                 assert!(
                     game.deposit_rain(tile, 5),
                     "seed {seed} courtyard tile {tile:?} must be open-sky (rain-exposed)"
@@ -254,6 +263,24 @@ fn multi_seed_fort_placement_doorway_sweeps_stairs_courtyard_and_spot_disabled()
             !game.deposit_rain(sheltered_keep_tile, 5),
             "seed {seed} Keep F0 interior must remain sheltered from rain"
         );
+
+        // 3b. Streetlights stand at the four courtyard corners as open-sky,
+        //     destructible, active light sources.
+        assert_eq!(layout.streetlights.len(), 4);
+        let lights = game.light_sources();
+        for &lamp in &layout.streetlights {
+            let info = game
+                .tile_render_info(lamp.pos(), 0)
+                .expect("streetlight render info");
+            assert_eq!(info.kind, TileKind::Streetlight, "seed {seed} {lamp:?}");
+            assert!(
+                lights.iter().any(|l| l.kind == LightKind::Streetlight
+                    && l.active
+                    && (l.position.x - lamp.center().x).abs() < 1e-4
+                    && (l.position.y - lamp.center().y).abs() < 1e-4),
+                "seed {seed} missing active streetlight source at {lamp:?}"
+            );
+        }
 
         // 4. Stairs connect F0 <-> F1 cleanly with clear landings and F1 support.
         assert_eq!(
@@ -333,6 +360,7 @@ fn determinism_and_county_calendar_weather_across_seeds() {
     assert_eq!(la.player_spawn, lb.player_spawn);
     assert_eq!(la.defender_posts, lb.defender_posts);
     assert_eq!(la.caches, lb.caches);
+    assert_eq!(la.streetlights, lb.streetlights);
 
     // Defender posts/gear and cache placements match identically.
     let survivors_a: Vec<_> = a
