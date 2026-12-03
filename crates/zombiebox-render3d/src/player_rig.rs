@@ -20,10 +20,11 @@ pub(crate) fn draw_first_person(
     let gait = (phase * std::f32::consts::TAU).cos() * (speed / 5.2).clamp(0.0, 1.0);
     let (drop, depth) = match part {
         ActorPart::Axe => (0.215, 0.251),
-        ActorPart::Pistol => (0.382, 0.153),
-        ActorPart::Shotgun | ActorPart::Flamethrower => (0.342, 0.183),
-        ActorPart::RocketLauncher => (0.317, 0.204),
-        ActorPart::AssaultRifle => (0.342, 0.183),
+        ActorPart::Pistol => (0.357, 0.153),
+        ActorPart::Shotgun => (0.301, 0.183),
+        ActorPart::Flamethrower => (0.288, 0.183),
+        ActorPart::RocketLauncher => (0.264, 0.204),
+        ActorPart::AssaultRifle => (0.278, 0.183),
         _ => return,
     };
     // In the authored rig, -X is the survivor's right and +Z points forward.
