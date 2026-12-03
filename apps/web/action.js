@@ -311,7 +311,7 @@
     osc.stop(t0 + dur + 0.01);
   }
 
-  function playNoise(ac, { filterType = "bandpass", freq, q = 1, dur, gain = 0.14, delay = 0 }) {
+  function playNoise(ac, { filterType = "bandpass", freq, q = 1, dur, gain = 0.14, delay = 0, pan = null, cutoff = 0 }) {
     if (!noiseBuffer) return;
     const t0 = ac.currentTime + delay;
     const src = ac.createBufferSource();
@@ -322,8 +322,9 @@
     filter.Q.setValueAtTime(q, t0);
     const g = ac.createGain();
     g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    src.connect(filter).connect(g).connect(ac.destination);
+    g.gain.exponentialRampToValueAtTime(Math.min(gain * 0.1, 0.001), t0 + dur);
+    src.connect(filter).connect(g);
+    connectSpatial(ac, g, pan, cutoff);
     src.start(t0);
     src.stop(t0 + dur + 0.01);
   }
@@ -338,6 +339,18 @@
       const cutoff = cues.getUint8(i + 3) * 10;
       if (sampleNames[id]) {
         playSample(ac, sampleNames[id], volume, pan, cutoff);
+      } else if (id === 0) {
+        playTone(ac, { type: "triangle", f0: 290, f1: 95, dur: 0.08, gain: 0.09 * volume, pan, cutoff });
+        playNoise(ac, { filterType: "bandpass", freq: 900, q: 1.2, dur: 0.07, gain: 0.07 * volume, pan, cutoff });
+      } else if (id === 8) {
+        playTone(ac, { type: "triangle", f0: 420, f1: 620, dur: 0.055, gain: 0.08 * volume, pan, cutoff });
+      } else if (id === 9) {
+        playTone(ac, { type: "triangle", f0: 520, f1: 560, dur: 0.045, gain: 0.08 * volume, pan, cutoff });
+        playTone(ac, { type: "triangle", f0: 760, f1: 820, dur: 0.06, gain: 0.09 * volume, delay: 0.045, pan, cutoff });
+      } else if (id === 18) {
+        playTone(ac, { type: "sine", f0: 392, f1: 392, dur: 0.07, gain: 0.09 * volume, pan, cutoff });
+        playTone(ac, { type: "sine", f0: 523, f1: 523, dur: 0.07, gain: 0.09 * volume, delay: 0.06, pan, cutoff });
+        playTone(ac, { type: "sine", f0: 659, f1: 659, dur: 0.11, gain: 0.1 * volume, delay: 0.12, pan, cutoff });
       } else if (id === 24) {
         playTone(ac, { type: "triangle", f0: 1080, f1: 180, dur: 0.13, gain: 0.22 * volume, pan, cutoff });
       } else if (id === 23) {

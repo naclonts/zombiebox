@@ -11,6 +11,7 @@ pub use action::audio::{
     FrameAudio, MAX_SPATIAL_SFX, SFX_ASSAULT_RIFLE_FIRE, SFX_FLAME_STREAM, SFX_FUEL_PUMP_BLAST,
     events_to_sfx_mask,
 };
+pub use action::groups::{GroupId, GroupMemberId, RegionKey};
 pub use action::{
     ACTION_TICKS_PER_SECOND, ActionEvent, ActionGame, ActionHud, ActionInput, ActionMode,
     ActionOutcome, ActorId, AtmosphericBlend, AwarenessIcon, BLOCK_HEIGHT, BLOCK_WIDTH, BlastKind,
@@ -28,7 +29,8 @@ pub use action::{
     PlayerRenderState, Pose, ProjectileId, ProjectileKind, ProjectileView, PropAnchor, PropDef,
     PropFacing, PropId, PropKind, PropSpan, PropState, PropView, ROCKET_HEAT_PULSE, RainTrial,
     ReadableId, ReloadMode, RideInput, RobotBehavior, RobotCommand, RobotMode, RobotView,
-    SiegeController, SiegeHud, SiegePhase, Surface, SurvivorActivity, SurvivorView, ThermalProfile,
+    ScavengerCueKind, SiegeController, SiegeHud, SiegePhase, Surface, SurvivorActivity,
+    SurvivorView, ThermalProfile,
     Tile3D, TileDamageResult, TileKind, TileObstruction, TileRenderInfo, TileVisibility,
     VehicleId, VehicleView, WEAPON_MUZZLE_HEIGHT, WallOrientation, WaveSpec, Weapon, WeaponSpec,
     WeatherKind, Wind, WingRect, mix64, monster_spec, pack_chunk_slot_id, readable_text,

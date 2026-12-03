@@ -1,6 +1,9 @@
 //! Exact, widened supplies held by a scavenger group or carried between sites.
-use crate::action::weapons::Inventory;
+use crate::action::weapons::{Inventory, MEDKIT_MAX_STACK};
 use crate::action::{CacheLoot, Weapon};
+
+/// Personal medkit carry cap for county scavengers during resupply and looting.
+pub(super) const SCAVENGER_MEDKIT_CAP: u8 = 2;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Supplies {
@@ -56,8 +59,15 @@ impl Supplies {
         self.medkits += std::mem::take(&mut other.medkits);
     }
 
-    /// Withdraw only what the shared player inventory accepts; retain all excess.
+    /// Withdraw only what the shared inventory accepts up to the scavenger
+    /// medkit cap; retain all excess in stock.
     pub fn equip(&mut self, inventory: &mut Inventory) {
+        self.equip_armaments(inventory);
+        self.equip_medkits_up_to(inventory, SCAVENGER_MEDKIT_CAP);
+    }
+
+    /// Withdraw weapons and ammunition accepted by `inventory`, retaining excess.
+    pub fn equip_armaments(&mut self, inventory: &mut Inventory) {
         for weapon in Weapon::ALL {
             let slot = weapon.slot();
             let give_weapon = self.weapons[slot] > 0 && !inventory.has_weapon(weapon);
@@ -88,12 +98,37 @@ impl Supplies {
                 self.weapons[slot] -= 1;
             }
         }
-        let offered = self.medkits.min(u32::from(u8::MAX)) as u8;
+    }
+
+    /// Top up `inventory.medkits` up to `cap` (clamped to `MEDKIT_MAX_STACK`).
+    pub fn equip_medkits_up_to(&mut self, inventory: &mut Inventory, cap: u8) -> u8 {
+        let cap = cap.min(MEDKIT_MAX_STACK);
+        let needed = cap.saturating_sub(inventory.medkits);
+        let offered = u32::from(needed).min(self.medkits) as u8;
+        if offered == 0 {
+            return 0;
+        }
         let remaining = inventory.accept_loot(CacheLoot {
             medkits: offered,
             ..CacheLoot::default()
         });
-        self.medkits -= u32::from(offered - remaining.medkits);
+        let taken = offered - remaining.medkits;
+        self.medkits -= u32::from(taken);
+        taken
+    }
+
+    /// Distribute stocked medkits fairly across a group of inventories:
+    /// first bring every member up to 1, then up to `SCAVENGER_MEDKIT_CAP`,
+    /// retaining any surplus in group stock.
+    pub fn distribute_medkits(&mut self, inventories: &mut [&mut Inventory]) {
+        for cap in [1, SCAVENGER_MEDKIT_CAP] {
+            for inventory in inventories.iter_mut() {
+                if self.medkits == 0 {
+                    return;
+                }
+                self.equip_medkits_up_to(inventory, cap);
+            }
+        }
     }
 }
 
@@ -153,10 +188,31 @@ mod tests {
             200
         );
         assert_eq!(u32::from(inventory.medkits) + stock.medkits, 9);
+        assert_eq!(inventory.medkits, SCAVENGER_MEDKIT_CAP);
         let mut stash = Supplies::default();
         let prior = stock.clone();
         stash.deposit(&mut stock);
         assert_eq!(stash, prior);
         assert_eq!(stock, Supplies::default());
+    }
+
+    #[test]
+    fn distribute_medkits_tops_each_member_fairly_without_hoarding() {
+        let mut stock = Supplies {
+            medkits: 2,
+            ..Supplies::default()
+        };
+        let mut a = Inventory::new();
+        a.medkits = 1;
+        let mut b = Inventory::new();
+        let mut c = Inventory::new();
+        stock.distribute_medkits(&mut [&mut a, &mut b, &mut c]);
+        assert_eq!((a.medkits, b.medkits, c.medkits), (1, 1, 1));
+        assert_eq!(stock.medkits, 0);
+
+        stock.medkits = 10;
+        stock.distribute_medkits(&mut [&mut a, &mut b, &mut c]);
+        assert_eq!((a.medkits, b.medkits, c.medkits), (2, 2, 2));
+        assert_eq!(stock.medkits, 7);
     }
 }

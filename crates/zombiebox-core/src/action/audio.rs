@@ -156,6 +156,7 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
 }
 
 pub(crate) const PISTOL_HEARING_RANGE: f32 = 32.0;
+pub(crate) const SCAVENGER_LOCAL_CUE_RANGE: f32 = 14.0;
 pub const MAX_SPATIAL_SFX: usize = 32;
 
 /// Audio accumulated across all simulation ticks in a presentation frame.
@@ -205,7 +206,15 @@ fn spatial_source(event: &ActionEvent) -> Option<(Vec3, f32)> {
             Some((muzzle, PISTOL_HEARING_RANGE))
         }
         ActionEvent::ScavengerFlame { from, .. } => Some((from, PISTOL_HEARING_RANGE)),
-        ActionEvent::ScavengerCue { at, .. } => Some((at, PISTOL_HEARING_RANGE)),
+        ActionEvent::ScavengerCue { at, kind, .. } => {
+            let range = match kind {
+                ScavengerCueKind::Swing
+                | ScavengerCueKind::ReloadStart
+                | ScavengerCueKind::ReloadFinish
+                | ScavengerCueKind::Heal => SCAVENGER_LOCAL_CUE_RANGE,
+            };
+            Some((at, range))
+        }
         ActionEvent::ProjectileLaunched {
             kind: ProjectileKind::ShooterBolt,
             from,
@@ -358,5 +367,38 @@ mod tests {
         assert_eq!(SFX_ASSAULT_RIFLE_FIRE.trailing_zeros(), 33);
         assert_eq!(SFX_FUEL_PUMP_BLAST.trailing_zeros(), 34);
         assert_eq!(SFX_FLAME_STREAM.trailing_zeros(), 35);
+    }
+
+    #[test]
+    fn scavenger_heal_cue_uses_narrower_local_range() {
+        use crate::action::groups::{GroupId, GroupMemberId, RegionKey};
+
+        let mut game = ActionGame::county(42);
+        let eye = game.player_eye_position();
+        let forward = game.player_pose().facing;
+        let right = Vec2::new(-forward.y, forward.x).extend(0.0);
+        let id = GroupMemberId {
+            group: GroupId::Scavengers(RegionKey { x: 0, y: 0 }),
+            slot: 0,
+        };
+        game.events.extend([
+            ActionEvent::ScavengerCue {
+                id,
+                at: eye + right * 6.0,
+                kind: ScavengerCueKind::Heal,
+            },
+            ActionEvent::ScavengerCue {
+                id,
+                at: eye + right * 15.0,
+                kind: ScavengerCueKind::Heal,
+            },
+        ]);
+
+        let mut audio = FrameAudio::default();
+        audio.collect(&game, None);
+        assert_eq!(audio.spatial.len(), 1);
+        let [sfx_id, gain, _, _] = audio.spatial[0].to_le_bytes();
+        assert_eq!(sfx_id, SFX_MEDKIT_HEAL.trailing_zeros() as u8);
+        assert!(gain > 0);
     }
 }
