@@ -134,7 +134,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
     fun playUiClick() {
         if (suspended.get()) return
         val now = SystemClock.uptimeMillis()
-        enqueueSfx(RetroSynth.SFX_UI_CLICK, 0.72f, 1.0f, now)
+        enqueueSfx(RetroSynth.SFX_UI_CLICK, 0.58f, 1.0f, now)
         triggerHaptic(HapticTier.TICK, now)
     }
 
@@ -574,11 +574,20 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
             RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_FUEL_PUMP_EXPLOSION -> 1.15f
             RetroSynth.SFX_SHOTGUN_FIRE -> 1.05f
             RetroSynth.SFX_STRUCTURAL_BREACH -> 1.0f
-            RetroSynth.SFX_ROCKET_LAUNCH, RetroSynth.SFX_BLOATER_BURST -> 0.95f
+            RetroSynth.SFX_ROCKET_LAUNCH -> 0.95f
             RetroSynth.SFX_PISTOL_FIRE, RetroSynth.SFX_RIFLE_FIRE, RetroSynth.SFX_PLAYER_HURT -> 0.90f
-            RetroSynth.SFX_AXE_HIT_FLESH, RetroSynth.SFX_GLASS_SHATTER -> 0.85f
-            RetroSynth.SFX_MONSTER_ALERT -> 0.65f
+            RetroSynth.SFX_AXE_HIT_FLESH -> 0.85f
+            RetroSynth.SFX_BLOATER_BURST -> 0.78f
+            RetroSynth.SFX_SHOOTER_FIRE, RetroSynth.SFX_VEHICLE_CRASH -> 0.72f
+            RetroSynth.SFX_GLASS_SHATTER -> 0.68f
+            RetroSynth.SFX_MONSTER_ALERT, RetroSynth.SFX_STREETLIGHT_BREAK -> 0.65f
             RetroSynth.SFX_STAIRS_STEP, RetroSynth.SFX_WINDOW_CLIMB -> 0.65f
+            RetroSynth.SFX_DRY_FIRE,
+            RetroSynth.SFX_RELOAD_START,
+            RetroSynth.SFX_RELOAD_FINISH,
+            RetroSynth.SFX_WEAPON_SWITCH,
+            RetroSynth.SFX_UI_CLICK,
+            -> 0.58f
             else -> 0.80f
         }
 
