@@ -93,6 +93,16 @@ fn site_eligible(seed: u64, county: &County, cx: i32, cy: i32) -> bool {
         && lake_distance(seed, x + 8, y + 8) > 12.0
 }
 
+// The starter-edge relief blend can keep river/lake beds above the water
+// plane near the valley rim. Tiles there must read like the terrain the
+// player sees, so only stamp water where the raw bed is actually submerged.
+fn raw_submerged(seed: u64, county: &County, p: Position) -> bool {
+    const BED_MARGIN: f32 = 0.05;
+    [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().all(|(dx, dy)| {
+        raw_height(seed, county, p.x + dx, p.y + dy) < WATER_SURFACE_Z - BED_MARGIN
+    })
+}
+
 fn base_tile(seed: u64, county: &County, p: Position) -> Tile {
     let climate = value(seed, p.x, p.y, 192, 0x45585031);
     let urban = value(seed, p.x, p.y, 256, 0x45585032);
@@ -126,8 +136,12 @@ fn base_tile(seed: u64, county: &County, p: Position) -> Tile {
     };
     let road = road(seed, p.x, p.y) || edge_road;
     let lake = lake_distance(seed, p.x, p.y) <= 0.0;
-    let water = river(p.y) || lake;
-    let ground = if road && water {
+    let candidate = river(p.y) || lake;
+    // Non-road water candidates stay walkable dry ground until the bed
+    // actually dips below the plane, but a road keeps its bridge (and the
+    // underlying water flag) continuously across the corridor.
+    let water = candidate && raw_submerged(seed, county, p);
+    let ground = if road && candidate {
         Ground::Bridge
     } else if road {
         Ground::Road
@@ -150,10 +164,8 @@ fn base_tile(seed: u64, county: &County, p: Position) -> Tile {
     Tile {
         ground,
         district,
-        water: if lake {
-            Some(Water::Lake)
-        } else if water {
-            Some(Water::River)
+        water: if ground == Ground::Bridge || water {
+            Some(if lake { Water::Lake } else { Water::River })
         } else {
             None
         },
