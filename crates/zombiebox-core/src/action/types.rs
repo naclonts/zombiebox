@@ -889,6 +889,13 @@ pub struct NoiseEvent {
 pub struct LookInput {
     pub delta: Vec2,
     pub stick: Vec2,
+    /// Optional `(right_offset, height_z)` of the screen-center crosshair ray origin relative
+    /// to player feet in player-local horizontal-right & world-up coordinates.
+    /// `None` defaults to `(0.0, PLAYER_EYE_HEIGHT)`.
+    pub aim_origin_offset: Option<Vec2>,
+    /// Optional `(min_pitch, max_pitch)` in simulation radians (`+` = up, `-` = down)
+    /// synchronized with the active camera's pitch limits (`None` defaults to `(-1.35, 1.35)`).
+    pub pitch_limits: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

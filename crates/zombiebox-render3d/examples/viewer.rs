@@ -146,12 +146,12 @@ impl App {
             axis(KeyCode::ArrowLeft, KeyCode::ArrowRight),
             axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
         );
-        let look_mode = self.view.as_ref().is_some_and(|v| {
-            matches!(
-                v.presentation.camera().mode(),
-                CameraMode::Chase | CameraMode::FirstPerson
-            )
+        let look_camera = self.view.as_ref().and_then(|v| {
+            let camera = v.presentation.camera();
+            matches!(camera.mode(), CameraMode::Chase | CameraMode::FirstPerson)
+                .then(|| (camera.direct_aim_origin_offset(), camera.sim_pitch_limits()))
         });
+        let look_mode = look_camera.is_some();
         let movement = if look_mode {
             movement_stick
         } else {
@@ -161,12 +161,14 @@ impl App {
                 .current_frame()
                 .map_stick_to_world(movement_stick)
         };
-        let look = look_mode.then_some(zombiebox_core::LookInput {
+        let look = look_camera.map(|(aim_origin_offset, pitch_limits)| zombiebox_core::LookInput {
             delta: Vec2::new(
                 self.mouse_look_delta.x * 0.005,
                 -self.mouse_look_delta.y * 0.005,
             ),
             stick: Vec2::new(look_stick.x, -look_stick.y),
+            aim_origin_offset: Some(aim_origin_offset),
+            pitch_limits: Some(pitch_limits),
         });
         self.mouse_look_delta = Vec2::ZERO;
         let aim = if look_mode {

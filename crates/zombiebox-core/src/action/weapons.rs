@@ -663,7 +663,7 @@ pub(crate) fn try_fire_or_swing_3d(
     inventory: &mut Inventory,
     player: Pose,
     player_body: BodyState,
-    direct_pitch: Option<f32>,
+    direct_aim: Option<DirectAim>,
     monsters: &mut [Monster],
     projectiles: &mut Vec<Projectile>,
     next_proj_id: &mut u32,
@@ -677,7 +677,7 @@ pub(crate) fn try_fire_or_swing_3d(
         inventory,
         player,
         player_body,
-        direct_pitch,
+        direct_aim,
         monsters,
         projectiles,
         next_proj_id,
@@ -689,10 +689,26 @@ pub(crate) fn try_fire_or_swing_3d(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DirectAim {
+    pub pitch: f32,
+    pub origin_offset: Vec2,
+}
+
+impl DirectAim {
+    #[cfg(test)]
+    pub(crate) fn eye_default(pitch: f32) -> Self {
+        Self {
+            pitch,
+            origin_offset: Vec2::new(0.0, super::PLAYER_EYE_HEIGHT),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AimOverride {
     Auto,
-    DirectPitch(f32),
+    Direct(DirectAim),
     ExplicitRay { muzzle: Vec3, dir: Vec3 },
 }
 
@@ -702,7 +718,7 @@ pub(super) fn player_fire_with_humans(
     inventory: &mut Inventory,
     player: Pose,
     player_body: BodyState,
-    direct_pitch: Option<f32>,
+    direct_aim: Option<DirectAim>,
     monsters: &mut [Monster],
     projectiles: &mut Vec<Projectile>,
     next_proj_id: &mut u32,
@@ -712,7 +728,7 @@ pub(super) fn player_fire_with_humans(
     noises: &mut Vec<NoiseEvent>,
     humans: &[CombatTarget],
 ) {
-    let aim_override = direct_pitch.map_or(AimOverride::Auto, AimOverride::DirectPitch);
+    let aim_override = direct_aim.map_or(AimOverride::Auto, AimOverride::Direct);
     fire_or_swing_owned_3d(
         ActorId::Player,
         world,
@@ -933,8 +949,8 @@ fn fire_or_swing_owned_3d(
         AimOverride::Auto => {
             compute_player_aim_3d(world, player_body, player.floor, facing, range, monsters)
         }
-        AimOverride::DirectPitch(pitch) => {
-            direct_player_aim_3d(world, player_body, facing, pitch, range)
+        AimOverride::Direct(direct) => {
+            direct_player_aim_3d(world, player_body, facing, direct, range, monsters)
         }
         AimOverride::ExplicitRay { muzzle, dir } => {
             let dir = if dir.length_squared() > 1e-8 {
@@ -1137,28 +1153,59 @@ fn fire_or_swing_owned_3d(
     }
 }
 
-/// Resolve the crosshair from the eye, then fire from the muzzle toward that point.
+/// Resolve the screen-center crosshair ray from the active direct-view origin
+/// (eye in First Person, right-shoulder focus in Chase), testing both world geometry
+/// and targetable monsters, then converge the shot from the muzzle toward that point.
 /// The muzzle trace still tests intervening cover.
 pub(crate) fn direct_player_aim_3d(
     world: &dyn CombatWorld,
     body: BodyState,
     facing: Vec2,
-    pitch: f32,
+    aim: DirectAim,
     range: f32,
+    monsters: &[Monster],
 ) -> (Vec3, Vec3) {
-    let direction = Vec3::new(facing.x * pitch.cos(), facing.y * pitch.cos(), pitch.sin());
-    let eye = body.position + Vec3::new(0.0, 0.0, super::PLAYER_EYE_HEIGHT);
+    let facing = {
+        let f = facing.normalized();
+        if f.length_squared() > 0.01 {
+            f
+        } else {
+            Vec2::new(0.0, -1.0)
+        }
+    };
+    let aim_dir = Vec3::new(
+        facing.x * aim.pitch.cos(),
+        facing.y * aim.pitch.cos(),
+        aim.pitch.sin(),
+    );
+    // Simulation space uses +x East, +y South, +z Up, so horizontal right is (-facing.y, facing.x).
+    let right_xy = Vec2::new(-facing.y, facing.x);
+    let ray_origin = body.position
+        + Vec3::new(
+            right_xy.x * aim.origin_offset.x,
+            right_xy.y * aim.origin_offset.x,
+            aim.origin_offset.y,
+        );
     let muzzle = body.position + Vec3::new(0.0, 0.0, WEAPON_MUZZLE_HEIGHT);
-    let target = world
-        .raycast(Ray3::new(eye, direction), range)
-        .map_or(eye + direction * range, |hit| hit.point);
-    let delta = target - muzzle;
+
+    let world_hit = world.raycast(Ray3::new(ray_origin, aim_dir), range);
+    let max_t = world_hit.map_or(range, |hit| hit.distance);
+    let monster_hit = closest_monster_hit_3d(monsters, ray_origin, aim_dir, 0.0, max_t);
+    let hit_point = match (monster_hit, world_hit) {
+        // Converge slightly inside the monster chord along the exact crosshair ray so grazing
+        // hits never skim outside due to floating-point precision.
+        (Some((_, t_enter, t_exit, _)), _) => ray_origin + aim_dir * (0.5 * (t_enter + t_exit)),
+        (None, Some(hit)) => hit.point,
+        (None, None) => ray_origin + aim_dir * range,
+    };
+
+    let delta = hit_point - muzzle;
     (
         muzzle,
-        if delta.length_squared() > 1e-8 {
+        if delta.length_squared() > 1e-8 && delta.dot(aim_dir) > 0.25 {
             delta.normalized()
         } else {
-            direction
+            aim_dir
         },
     )
 }
@@ -1668,7 +1715,18 @@ fn closest_monster_on_ray_3d(
     t_min: f32,
     t_max: f32,
 ) -> Option<(usize, f32, Vec3)> {
-    let mut best: Option<(usize, f32, Vec3)> = None;
+    closest_monster_hit_3d(monsters, origin, dir, t_min, t_max)
+        .map(|(idx, t_enter, _, normal)| (idx, t_enter, normal))
+}
+
+fn closest_monster_hit_3d(
+    monsters: &[Monster],
+    origin: Vec3,
+    dir: Vec3,
+    t_min: f32,
+    t_max: f32,
+) -> Option<(usize, f32, f32, Vec3)> {
+    let mut best: Option<(usize, f32, f32, Vec3)> = None;
     let d_xy = dir.xy();
     let a = d_xy.length_squared();
 
@@ -1709,7 +1767,7 @@ fn closest_monster_on_ray_3d(
 
         let t_enter = t_xy0.max(t_z0).max(t_min);
         let t_exit = t_xy1.min(t_z1).min(t_max);
-        if t_enter <= t_exit && best.is_none_or(|(_, best_t, _)| t_enter < best_t) {
+        if t_enter <= t_exit && best.is_none_or(|(_, best_t, _, _)| t_enter < best_t) {
             let normal = if t_z0 > t_xy0 {
                 Vec3::new(0.0, 0.0, if dir.z > 0.0 { -1.0 } else { 1.0 })
             } else {
@@ -1721,7 +1779,7 @@ fn closest_monster_on_ray_3d(
                     -dir
                 }
             };
-            best = Some((i, t_enter, normal));
+            best = Some((i, t_enter, t_exit, normal));
         }
     }
     best
@@ -2367,7 +2425,7 @@ pub(crate) fn is_rocket_danger_close_3d(
     player: Pose,
     player_body: BodyState,
     monsters: &[Monster],
-    direct_pitch: Option<f32>,
+    direct_aim: Option<DirectAim>,
 ) -> bool {
     let dir = player.facing.normalized();
     if dir.length_squared() <= 0.01 {
@@ -2375,8 +2433,8 @@ pub(crate) fn is_rocket_danger_close_3d(
     }
 
     let range = player_weapon_range(Weapon::RocketLauncher);
-    let (muzzle, aim_dir3) = if let Some(pitch) = direct_pitch {
-        direct_player_aim_3d(world, player_body, dir, pitch, range)
+    let (muzzle, aim_dir3) = if let Some(direct) = direct_aim {
+        direct_player_aim_3d(world, player_body, dir, direct, range, monsters)
     } else {
         compute_player_aim_3d(world, player_body, player.floor, dir, range, monsters)
     };
@@ -3200,7 +3258,7 @@ mod tests {
                 &mut inventory,
                 player,
                 body,
-                Some(0.0),
+                Some(DirectAim::eye_default(0.0)),
                 &mut [],
                 &mut projectiles,
                 &mut next_projectile_id,

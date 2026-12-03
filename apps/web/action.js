@@ -1163,11 +1163,12 @@
       canvas.width = fw;
       canvas.height = fh;
     }
+    const controlKind = isV3 ? view.getUint8(64) : 0;
     const pixels = new Uint8ClampedArray(buf, headerSize, fw * fh * 4);
     if (drawImage) {
       const imageData = new ImageData(pixels, fw, fh);
       ctx.putImageData(imageData, 0, 0);
-      if (state.playing && isLookCamera()) {
+      if (state.playing && isLookCamera() && (isV3 ? controlKind === 0 : state.controlMode === 0)) {
         const x = fw * 0.5;
         const y = fh * 0.5;
         ctx.save();
@@ -1229,7 +1230,7 @@
       objectiveKind: view.getUint8(61),
       district: view.getUint8(62),
       mode: view.getUint8(63),
-      controlKind: isV3 ? view.getUint8(64) : 0,
+      controlKind,
       gripUse: isV3 ? view.getUint8(65) : 0,
       speedMphX10: isV3 ? view.getUint16(66, true) : 0,
       engineLoad: isV3 ? view.getUint8(68) : 0,
