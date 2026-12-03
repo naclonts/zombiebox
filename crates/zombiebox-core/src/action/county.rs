@@ -2918,6 +2918,18 @@ impl CountyStage {
                 }
             }
         }
+        for tile in layout.streetlights {
+            let cx = tile.x.div_euclid(CHUNK_SIZE);
+            let cy = tile.y.div_euclid(CHUNK_SIZE);
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
+                chunk.lights.retain(|light| {
+                    light.kind != LightKind::Streetlight
+                        || light.wx != tile.x
+                        || light.wy != tile.y
+                        || light.floor != tile.floor
+                });
+            }
+        }
         // Building IDs are dense indices. Retire the slots while preserving
         // IDs already assigned to other buildings and streamed chunks.
         for id in [layout.perimeter_id, layout.keep_id] {
@@ -2983,6 +2995,54 @@ impl CountyStage {
             loot,
             opened: self.opened_cache_ids.contains(&id),
         });
+    }
+
+    /// Register a custom streetlight: paint the F0 cell as a destructible pole
+    /// and add a `LightKind::Streetlight` source alongside it. Returns `false`
+    /// (leaving the cell and lights untouched) when the target cell is inside a
+    /// building or not empty.
+    pub(in crate::action) fn add_custom_streetlight(
+        &mut self,
+        world: &World,
+        pos: Tile3D,
+    ) -> bool {
+        if pos.floor != 0 || !self.world.contains_tile(pos.pos()) {
+            return false;
+        }
+        let cx = pos.x.div_euclid(CHUNK_SIZE);
+        let cy = pos.y.div_euclid(CHUNK_SIZE);
+        self.materialize_chunk(world, cx, cy);
+        let lx = pos.x.rem_euclid(CHUNK_SIZE) as usize;
+        let ly = pos.y.rem_euclid(CHUNK_SIZE) as usize;
+        let Some(chunk) = self.chunks.get_mut(&(cx, cy)) else {
+            return false;
+        };
+        {
+            let cell = &chunk.floors[0][ly][lx];
+            if cell.building_id != 0 || !matches!(cell.kind, TileKind::Empty) {
+                return false;
+            }
+        }
+        let cell = &mut chunk.floors[0][ly][lx];
+        cell.set_kind(TileKind::Streetlight, Material::MetalPole);
+        cell.indoor = false;
+        cell.building_id = 0;
+        chunk
+            .lights
+            .retain(|l| !(l.floor == 0 && l.wx == pos.x && l.wy == pos.y));
+        chunk.lights.push(CountyLight {
+            wx: pos.x,
+            wy: pos.y,
+            floor: 0,
+            radius: STREETLIGHT_RADIUS,
+            intensity: STREETLIGHT_INTENSITY,
+            active: true,
+            kind: LightKind::Streetlight,
+        });
+        self.mark_chunk_dirty(pos.pos());
+        self.terrain_version += 1;
+        self.visibility_key = None;
+        true
     }
 
     pub(in crate::action) fn all_buildings(&self) -> &[BuildingInfo] {

@@ -471,6 +471,19 @@ mod tests {
         };
         let layout = layout.clone();
         assert_eq!(layout.origin, Position::new(-26, -80));
+        let fort_streetlight_count = |game: &ActionGame| {
+            game.light_sources()
+                .iter()
+                .filter(|light| {
+                    light.kind == crate::action::LightKind::Streetlight
+                        && layout.streetlights.iter().any(|tile| {
+                            light.floor == tile.floor
+                                && light.pos == Vec2::new(tile.x as f32, tile.y as f32)
+                        })
+                })
+                .count()
+        };
+        assert_eq!(fort_streetlight_count(&game), 4);
         assert!(game.respond_to_fort_dialogue(false));
         assert_eq!(game.fort_dialogue(), FortDialogue::None);
         assert!(game.siege().is_none());
@@ -549,6 +562,7 @@ mod tests {
             Some(FortSite::Ruined)
         ));
         assert_eq!(game.stage.tile_kind(layout.gates[0].door), TileKind::Empty);
+        assert_eq!(fort_streetlight_count(&game), 0);
         assert!(!game.has_supply_crate(layout.caches[0].tile));
         assert!(game.buildings().iter().all(|building| {
             building.id != layout.keep_id && building.id != layout.perimeter_id
