@@ -3019,21 +3019,21 @@ impl ActionGame {
     }
 
     fn compute_fall_damage(drop_h: f32) -> (u8, u8) {
-        if drop_h <= FLOOR_H * 1.35 {
-            let rec = if drop_h >= 0.90 {
+        // Fall damage is disabled for now; keep landing recovery stagger on tall drops.
+        let rec = if drop_h <= FLOOR_H * 1.35 {
+            if drop_h >= 0.90 {
                 DROP_RECOVERY_TICKS
             } else {
                 0
-            };
-            (0, rec)
+            }
         } else if drop_h <= FLOOR_H * 2.45 {
-            (1, 16)
+            16
         } else if drop_h <= FLOOR_H * 3.60 {
-            (2, 22)
+            22
         } else {
-            let dmg = (3 + ((drop_h - 5.0).max(0.0) * 0.5).floor() as u8).min(PLAYER_MAX_HEALTH);
-            (dmg, 26)
-        }
+            26
+        };
+        (0, rec)
     }
 
     fn step_player_movement(&mut self, input: ActionInput) {
@@ -7216,11 +7216,9 @@ mod tests {
             ActionGame::compute_fall_damage(FLOOR_H),
             (0, DROP_RECOVERY_TICKS)
         );
-        assert_eq!(ActionGame::compute_fall_damage(FLOOR_H * 2.0), (1, 16));
-        assert_eq!(ActionGame::compute_fall_damage(FLOOR_H * 3.0), (2, 22));
-        let (cliff_dmg, cliff_rec) = ActionGame::compute_fall_damage(10.0);
-        assert!(cliff_dmg >= 3, "a four-story drop must deal >= 3 HP damage");
-        assert_eq!(cliff_rec, 26);
+        assert_eq!(ActionGame::compute_fall_damage(FLOOR_H * 2.0), (0, 16));
+        assert_eq!(ActionGame::compute_fall_damage(FLOOR_H * 3.0), (0, 22));
+        assert_eq!(ActionGame::compute_fall_damage(10.0), (0, 26));
 
         let mut game = ActionGame::residential(42);
         let start_hp = game.hud().health;
@@ -7247,11 +7245,8 @@ mod tests {
         let Some(ActionEvent::ActorLanded { damage, .. }) = landed_ev else {
             panic!("expected ActorLanded after high airborne drop");
         };
-        assert!(
-            damage >= 3,
-            "expected >= 3 damage from 6.5u drop, got {damage}"
-        );
-        assert_eq!(game.hud().health, start_hp.saturating_sub(damage));
+        assert_eq!(damage, 0);
+        assert_eq!(game.hud().health, start_hp);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use glam::Vec3;
 use zombiebox_core::{
     CHUNK_SIZE, DOOR_OPENING_HEIGHT, FLOOR_H, Position, SLAB_THICKNESS, StairCellInfo,
     StairGeometry, StairSegment, StairWallBox, Surface, Tile3D, TileKind, WALL_HALF_THICKNESS,
-    WALL_HEIGHT, WINDOW_HALF_WIDTH, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, WallOrientation,
+    WALL_HEIGHT, WINDOW_HALF_WIDTH, WINDOW_SILL_HEIGHT, WallOrientation,
     resolve_stair_geometry_with, should_trim_stair_slab, stair_enclosure_boxes,
     stairwell_railing_boxes,
 };
@@ -869,31 +869,16 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                     }
                     TileKind::Window | TileKind::BrokenWindow => {
                         part(-0.5, 0.5, z, z + WINDOW_SILL_HEIGHT, color, wallmeta);
-                        part(
-                            -0.5,
-                            0.5,
-                            z + WINDOW_LINTEL_Z,
-                            top,
-                            palette.trim.to_array(),
-                            wallmeta,
-                        );
                         for (a, b) in [(-0.5, -WINDOW_HALF_WIDTH), (WINDOW_HALF_WIDTH, 0.5)] {
-                            part(
-                                a,
-                                b,
-                                z + WINDOW_SILL_HEIGHT,
-                                z + WINDOW_LINTEL_Z,
-                                color,
-                                wallmeta,
-                            )
+                            part(a, b, z + WINDOW_SILL_HEIGHT, top, color, wallmeta)
                         }
                         if c.kind == TileKind::Window {
                             let sill = Vec3::new(x, z + WINDOW_SILL_HEIGHT, y);
                             let width = if along_y { Vec3::Z } else { Vec3::X } * WINDOW_HALF_WIDTH;
-                            let height = Vec3::Y * (WINDOW_LINTEL_Z - WINDOW_SILL_HEIGHT);
+                            let height = Vec3::Y * (top - (z + WINDOW_SILL_HEIGHT));
                             let left = sill - width;
                             let right = sill + width;
-                            let glass = [0.37, 0.57, 0.60, 0.22];
+                            let glass = [0.37, 0.57, 0.60, 0.36];
                             let glassmeta = meta(GeometryTag::WindowGlass, f, slot);
                             // Two windings on one plane so each view sees a single layer of tint.
                             out.push_quad(
