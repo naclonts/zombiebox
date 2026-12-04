@@ -653,7 +653,9 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                         emit_stair_balustrade(&mut out, b, palette.carpet_trim.to_array(), wallmeta);
                     }
                 }
-                if !cell(s, p, f + 1).is_some_and(|above| above.building_id == c.building_id) {
+                let roof_intact = !c.roof_open
+                    && !cell(s, p, f + 1).is_some_and(|above| above.building_id == c.building_id);
+                if roof_intact {
                     let (rx0, rx1, ry0, ry1) = footprint(s, p, f, c.building_id as u32);
                     let eave = info.foundation_z + (f + 1) as f32 * FLOOR_H;
                     let wing = info.wing_at(info.wing_index_at(p, f));
@@ -698,7 +700,7 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                 // Close the space beneath a pitched roof where an irregular wing's
                 // exterior wall lies inside the wing bounding rectangle.
                 if bs.has_pitched_roof
-                    && !cell(s, p, f + 1).is_some_and(|v| v.building_id == c.building_id)
+                    && roof_intact
                     && matches!(
                         c.kind,
                         TileKind::ExteriorWall
@@ -977,6 +979,32 @@ mod tests {
             .collect();
         assert!(roof.iter().any(|v| v.normal[1] > 0.0));
         assert!(roof.iter().any(|v| v.normal[1] < 0.0));
+    }
+
+    #[test]
+    fn open_mech_breaches_remove_roof_geometry() {
+        let game = ActionGame::residential(42);
+        let building = game
+            .buildings()
+            .iter()
+            .find(|b| b.style.has_pitched_roof())
+            .unwrap();
+        let coord = ChunkCoord::from_pos(Position::new(building.x, building.y));
+        let mut snapshot = build_chunk_snapshot(&game, coord, 1);
+        let roof_count = |snapshot: &ChunkSnapshot| {
+            build_chunk_building_shell(snapshot)
+                .vertices
+                .iter()
+                .filter(|vertex| vertex.unpacked_meta().tag == GeometryTag::Roof)
+                .count()
+        };
+        assert!(roof_count(&snapshot) > 0);
+        for tile in snapshot.tiles.iter_mut() {
+            for cell in &mut tile.floors {
+                cell.roof_open = true;
+            }
+        }
+        assert_eq!(roof_count(&snapshot), 0);
     }
 
     #[test]

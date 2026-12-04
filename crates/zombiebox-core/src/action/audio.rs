@@ -74,6 +74,16 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
                 Weapon::Flamethrower => 0,
             }
         }
+        ActionEvent::MechShot { weapon, .. } => {
+            use super::MechWeapon;
+            mask |= match weapon {
+                MechWeapon::PowerFist => SFX_AXE_SWING | SFX_AXE_HIT_FLESH,
+                MechWeapon::Gatling => SFX_ASSAULT_RIFLE_FIRE,
+                MechWeapon::RocketLauncher => SFX_ROCKET_LAUNCH,
+                MechWeapon::Flamethrower => SFX_FLAME_STREAM,
+            };
+        }
+        ActionEvent::MechHurt { .. } => {},
         ActionEvent::SurvivorShot { .. } => mask |= SFX_PISTOL_FIRE,
         ActionEvent::Flame { .. } | ActionEvent::ScavengerFlame { .. } => mask |= SFX_FLAME_STREAM,
         ActionEvent::ScavengerCue { kind, .. } => {
@@ -94,7 +104,7 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
                 ProjectileKind::ShooterBolt => SFX_SHOOTER_FIRE,
             }
         }
-        ActionEvent::RocketBlast { .. } => mask |= SFX_EXPLOSION,
+        ActionEvent::RocketBlast { .. } | ActionEvent::MechBlast { .. } => mask |= SFX_EXPLOSION,
         ActionEvent::FuelPumpBlast { .. } => mask |= SFX_FUEL_PUMP_BLAST,
         ActionEvent::DryFire { .. } => mask |= SFX_DRY_FIRE,
         ActionEvent::MaterialHit {
@@ -205,7 +215,7 @@ fn spatial_source(event: &ActionEvent) -> Option<(Vec3, f32)> {
         ActionEvent::SurvivorShot { muzzle, .. } | ActionEvent::ScavengerShot { muzzle, .. } => {
             Some((muzzle, PISTOL_HEARING_RANGE))
         }
-        ActionEvent::ScavengerFlame { from, .. } => Some((from, PISTOL_HEARING_RANGE)),
+        ActionEvent::MechShot { from, .. } | ActionEvent::ScavengerFlame { from, .. } => Some((from, PISTOL_HEARING_RANGE)),
         ActionEvent::ScavengerCue { at, kind, .. } => {
             let range = match kind {
                 ScavengerCueKind::Swing
@@ -220,7 +230,7 @@ fn spatial_source(event: &ActionEvent) -> Option<(Vec3, f32)> {
             from,
             ..
         } => Some((from, 24.0)),
-        ActionEvent::RocketBlast { at, .. } | ActionEvent::FuelPumpBlast { at, .. } => {
+        ActionEvent::RocketBlast { at, .. } | ActionEvent::MechBlast { at, .. } | ActionEvent::FuelPumpBlast { at, .. } => {
             Some((at + Vec3::new(0.0, 0.0, 0.2), 64.0))
         }
         ActionEvent::BloaterBurst { at, .. } => Some((at + Vec3::new(0.0, 0.0, 0.5), 32.0)),

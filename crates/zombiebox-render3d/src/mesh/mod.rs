@@ -5,6 +5,8 @@ pub mod buildings;
 pub(crate) mod doors;
 pub mod kit;
 pub mod library;
+#[cfg(any(feature = "gpu", test))]
+pub(crate) mod mech;
 pub mod motorcycle;
 pub mod motorcycle_appearance;
 pub mod primitives;

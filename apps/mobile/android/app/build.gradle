@@ -55,6 +55,9 @@ def buildZombieboxRust = tasks.register('buildZombieboxRust', Exec) {
     inputs.files(fileTree(rustSources.dir('assets/zombies/converted').asFile) {
         include '*.zbzs', '*.zbsk'
     })
+    inputs.files(fileTree(rustSources.dir('assets/mech/converted').asFile) {
+        include '*.zbmech'
+    })
     inputs.file(rustSources.file('assets/flamethrower/flamethrower.zbweapon'))
     inputs.file(rustSources.file('assets/assault_rifle/assault_rifle.zbweapon'))
     inputs.file(jniSource)

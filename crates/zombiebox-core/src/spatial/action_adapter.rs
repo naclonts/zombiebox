@@ -348,6 +348,10 @@ pub(crate) trait SpatialStageSource {
     fn is_county(&self) -> bool;
     fn floors_at(&self, pos: Position) -> Floor;
     fn playable_bounds(&self) -> (Position, Position);
+    fn roof_open_at(&self, _tile: Tile3D) -> bool {
+        false
+    }
+
     fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell>;
     fn has_supply_crate(&self, tile: Tile3D) -> bool;
     fn building_by_id(&self, id: BuildingId) -> Option<&BuildingInfo>;
@@ -1663,7 +1667,9 @@ pub(crate) fn stage_colliders_in<S: SpatialStageSource + ?Sized>(
                         emit_stairwell_railings(src, tile, cell, z_base, bounds, out);
                     }
 
-                    if same_building_above(src, p, fl, cell.building_id, b.floors).is_none() {
+                    if !src.roof_open_at(tile)
+                        && same_building_above(src, p, fl, cell.building_id, b.floors).is_none()
+                    {
                         let z_eave = floor_elevation(b.foundation_z, fl + 1);
                         let z_roof_top = z_eave + roof_rise_at(b, tx, ty, fl);
                         let (rx0, rx1, ry0, ry1) = clipped_footprint(src, p, fl, cell.building_id);

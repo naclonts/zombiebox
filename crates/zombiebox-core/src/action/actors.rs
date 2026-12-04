@@ -14,12 +14,14 @@ pub enum ActorId {
     Robot,
     Scavenger(GroupMemberId),
     Infected(MonsterId),
+    Mech(u64),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Faction {
     Survivors,
     Infected,
+    Mechs,
 }
 
 impl ActorId {
@@ -27,6 +29,7 @@ impl ActorId {
         match self {
             Self::Player | Self::Robot | Self::Scavenger(_) => Faction::Survivors,
             Self::Infected(_) => Faction::Infected,
+            Self::Mech(_) => Faction::Mechs,
         }
     }
 }
@@ -34,6 +37,10 @@ impl ActorId {
 impl Faction {
     pub(super) fn hostile_to(self, other: Self) -> bool {
         self != other
+            && !matches!(
+                (self, other),
+                (Self::Infected, Self::Mechs) | (Self::Mechs, Self::Infected)
+            )
     }
 }
 
@@ -61,6 +68,19 @@ impl CombatTarget {
             pose,
             foot,
             shape: PLAYER_SHAPE,
+        }
+    }
+
+    pub(super) fn infected(monster: &super::ai::Monster) -> Self {
+        Self {
+            id: ActorId::Infected(monster.id),
+            pose: Pose {
+                position: monster.pos,
+                facing: monster.facing,
+                floor: monster.floor,
+            },
+            foot: monster.body.position,
+            shape: monster.spec().body_shape(),
         }
     }
 
@@ -127,6 +147,11 @@ impl SurvivorDamage<'_> {
             }
             ActorId::Scavenger(id) => events.push(ActionEvent::ScavengerHurt { id, damage }),
             ActorId::Infected(_) => {}
+            ActorId::Mech(id) => events.push(ActionEvent::MechHurt {
+                id,
+                damage,
+                source: None,
+            }),
         }
     }
 }

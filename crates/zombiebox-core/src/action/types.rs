@@ -1018,6 +1018,24 @@ pub enum ActionEvent {
         at: Vec3,
         kind: ScavengerCueKind,
     },
+    MechHurt {
+        id: u64,
+        damage: u8,
+        source: Option<MonsterId>,
+    },
+    MechShot {
+        id: u64,
+        weapon: super::MechWeapon,
+        from: Vec3,
+        to: Vec3,
+        floor: Floor,
+    },
+    MechBlast {
+        id: u64,
+        at: Vec3,
+        floor: Floor,
+        radius: f32,
+    },
     ScavengerHurt {
         id: super::groups::GroupMemberId,
         damage: u8,

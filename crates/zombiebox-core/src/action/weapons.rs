@@ -1001,6 +1001,7 @@ fn fire_or_swing_owned_3d(
                 hit_normal: hit.hit_normal,
                 hit_material: hit.hit_material,
             });
+            damage_mech_hit(hit.hit_actor, spec.monster_damage, events);
             if let Some(idx) = hit.hit_monster {
                 let kb_dir = aim_dir3.xy().normalized();
                 let _ = ai::damage_monster(
@@ -1071,6 +1072,7 @@ fn fire_or_swing_owned_3d(
                     hit_material: hit.hit_material,
                 });
 
+                damage_mech_hit(hit.hit_actor, spec.monster_damage, events);
                 if let Some(m_idx) = hit.hit_monster {
                     let kb = horiz_dir * spec.knockback;
                     if let Some(entry) = hit_targets[..hit_target_count]
@@ -1143,9 +1145,15 @@ fn fire_or_swing_owned_3d(
             let distance = world
                 .raycast(Ray3::new(muzzle_pos, aim_dir3), spec.range)
                 .map_or(spec.range, |hit| hit.distance.clamp(0.0, spec.range));
+            let end = muzzle_pos + aim_dir3 * distance;
+            damage_mech_hit(
+                first_actor_hit(humans, muzzle_pos, end, 0.20).map(|(_, id)| id),
+                1,
+                events,
+            );
             events.push(ActionEvent::Flame {
                 from: muzzle_pos,
-                to: muzzle_pos + aim_dir3 * distance,
+                to: end,
                 floor: player.floor,
             });
         }
@@ -1482,6 +1490,20 @@ fn execute_axe_swing_3d(
         );
     }
 
+    for target in humans.iter().filter(|target| matches!(target.id, ActorId::Mech(_))) {
+        let to = target.foot.with_z(from_chest.z.clamp(target.foot.z + 0.05, target.foot.z + target.shape.height - 0.05));
+        let offset = to - from_chest;
+        if offset.length() <= spec.range + target.shape.radius
+            && offset.xy().normalized().dot(facing) >= AXE_CLEAVE_HALF_ANGLE_COS
+            && first_actor_hit(humans, from_chest, to, 0.0).is_some_and(|(u, id)| {
+                id == target.id && world.raycast(Ray3::new(from_chest, offset), offset.length() * u).is_none()
+            })
+        {
+            damage_mech_hit(Some(target.id), spec.monster_damage, events);
+            hit_solid = true;
+        }
+    }
+
     // Cast 3 short waist-height 3D rays (-30°, 0°, +30°) to damage up to 2 distinct destructible tiles.
     let mut hit_tiles: [(Tile3D, Vec3, Vec3); 2] = [(Tile3D::default(), Vec3::ZERO, Vec3::Z); 2];
     let mut hit_tile_count = 0usize;
@@ -1551,13 +1573,30 @@ struct RayHit3D {
     hit_normal: Vec3,
     hit_material: MaterialCategory,
     hit_monster: Option<usize>,
+    hit_actor: Option<ActorId>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn human_segment_hit(humans: &[CombatTarget], from: Vec3, to: Vec3, radius: f32) -> Option<f32> {
-    humans.iter().filter_map(|target| sweep_sphere_cylinder(from, to, radius, target.foot.xy(),
-        target.shape.radius, target.foot.z, target.foot.z + target.shape.height).map(|(u, _)| u))
-        .min_by(f32::total_cmp)
+    first_actor_hit(humans, from, to, radius).map(|(u, _)| u)
+}
+
+fn first_actor_hit(
+    actors: &[CombatTarget],
+    from: Vec3,
+    to: Vec3,
+    radius: f32,
+) -> Option<(f32, ActorId)> {
+    actors.iter().filter_map(|target| {
+        sweep_sphere_cylinder(from, to, radius, target.foot.xy(), target.shape.radius,
+            target.foot.z, target.foot.z + target.shape.height).map(|(u, _)| (u, target.id))
+    }).min_by(|(a, _), (b, _)| a.total_cmp(b))
+}
+
+fn damage_mech_hit(hit: Option<ActorId>, damage: u8, events: &mut Vec<ActionEvent>) {
+    if let Some(ActorId::Mech(id)) = hit {
+        events.push(ActionEvent::MechHurt { id, damage, source: None });
+    }
 }
 
 fn trace_bullet_ray_3d(
@@ -1592,10 +1631,16 @@ fn trace_bullet_ray_3d(
         let seg_end = world_hit.map_or(max_range, |h| t_cursor + h.distance);
 
         let monster = closest_monster_on_ray_3d(monsters, muzzle, dir3, t_cursor, seg_end);
-        let neutral_t = human_segment_hit(humans, seg_origin, muzzle + dir3 * seg_end, 0.0)
-            .map(|u| t_cursor + u * (seg_end - t_cursor));
-        if let Some(t) = neutral_t && monster.as_ref().is_none_or(|(_, mt, _)| t <= *mt) {
-            return RayHit3D { end_pos: muzzle + dir3 * t, hit_normal: -dir3, hit_material: MaterialCategory::Flesh, hit_monster: None };
+        let actor = first_actor_hit(humans, seg_origin, muzzle + dir3 * seg_end, 0.0)
+            .map(|(u, id)| (t_cursor + u * (seg_end - t_cursor), id));
+        if let Some((t, id)) = actor && monster.as_ref().is_none_or(|(_, mt, _)| t <= *mt) {
+            return RayHit3D {
+                end_pos: muzzle + dir3 * t,
+                hit_normal: -dir3,
+                hit_material: if matches!(id, ActorId::Mech(_)) { MaterialCategory::Metal } else { MaterialCategory::Flesh },
+                hit_monster: None,
+                hit_actor: Some(id),
+            };
         }
         if let Some((m_idx, m_t, m_normal)) = monster {
             return RayHit3D {
@@ -1603,6 +1648,7 @@ fn trace_bullet_ray_3d(
                 hit_normal: m_normal,
                 hit_material: MaterialCategory::Flesh,
                 hit_monster: Some(m_idx),
+                hit_actor: None,
             };
         }
 
@@ -1612,6 +1658,7 @@ fn trace_bullet_ray_3d(
                 hit_normal: -dir3,
                 hit_material: MaterialCategory::None,
                 hit_monster: None,
+                hit_actor: None,
             };
         };
 
@@ -1651,6 +1698,7 @@ fn trace_bullet_ray_3d(
                     hit_normal: hit.normal,
                     hit_material: mat,
                     hit_monster: None,
+                hit_actor: None,
                 };
             }
             HitSurface::Terrain { .. }
@@ -1667,6 +1715,7 @@ fn trace_bullet_ray_3d(
                     hit_normal: hit.normal,
                     hit_material: MaterialCategory::Stone,
                     hit_monster: None,
+                hit_actor: None,
                 };
             }
         }
@@ -1677,6 +1726,7 @@ fn trace_bullet_ray_3d(
         hit_normal: -dir3,
         hit_material: MaterialCategory::None,
         hit_monster: None,
+                hit_actor: None,
     }
 }
 
@@ -1984,7 +2034,7 @@ pub(super) fn step_projectiles_with_humans(
                 ProjectileKind::Rocket => {
                     let mut best_m_u = f32::INFINITY;
                     for m in monsters.iter() {
-                        if !m.is_alive() {
+                        if !m.is_alive() || matches!(proj.owner, ActorId::Mech(_)) {
                             continue;
                         }
                         if let Some((u, _)) = sweep_sphere_cylinder(
@@ -2003,7 +2053,7 @@ pub(super) fn step_projectiles_with_humans(
 
                     // A neutral body can intercept a rocket after it was fired.
                     // Exclude the emitter itself while it clears the muzzle.
-                    if matches!(proj.owner, ActorId::Scavenger(_) | ActorId::Player) {
+                    if matches!(proj.owner, ActorId::Scavenger(_) | ActorId::Player | ActorId::Mech(_)) {
                         let player =
                             CombatTarget::player(player_pose, player_body.position, player_radius);
                         let companion = robot.as_deref().and_then(CombatTarget::robot);
@@ -2033,6 +2083,7 @@ pub(super) fn step_projectiles_with_humans(
                         let center = seg_from.lerp(end_pos, best_m_u);
                         detonate_rocket_3d(
                             world,
+                            proj.owner,
                             center,
                             -vel_dir,
                             player_pose,
@@ -2054,6 +2105,7 @@ pub(super) fn step_projectiles_with_humans(
                         let center = seg_from.lerp(end_pos, world_u);
                         detonate_rocket_3d(
                             world,
+                            proj.owner,
                             center,
                             hit.normal,
                             player_pose,
@@ -2081,7 +2133,8 @@ pub(super) fn step_projectiles_with_humans(
                         .into_iter()
                         .flatten()
                         .chain(humans.iter().copied())
-                        .filter(|target| proj.owner.faction().hostile_to(target.id.faction()))
+                        .filter(|target| proj.owner.faction().hostile_to(target.id.faction())
+                            || matches!(target.id, ActorId::Mech(_)))
                         .filter_map(|target| {
                             sweep_sphere_cylinder(
                                 seg_from,
@@ -2100,7 +2153,11 @@ pub(super) fn step_projectiles_with_humans(
                         && u <= 1.0
                     {
                         let impulse = vel_dir.xy().normalized() * SHOOTER_BOLT_KNOCKBACK;
-                        SurvivorDamage {
+                        if let ActorId::Mech(id) = target.id {
+                            let source = if let ActorId::Infected(id) = proj.owner { Some(id) } else { None };
+                            events.push(ActionEvent::MechHurt { id, damage: 1, source });
+                        } else {
+                            SurvivorDamage {
                             health: player_health,
                             iframes: player_iframes,
                             knockback: player_knockback,
@@ -2113,7 +2170,8 @@ pub(super) fn step_projectiles_with_humans(
                             impulse,
                             false,
                             events,
-                        );
+                            );
+                        }
                         remove = true;
                         break;
                     }
@@ -2180,6 +2238,7 @@ pub(super) fn step_projectiles_with_humans(
                 if proj.kind == ProjectileKind::Rocket {
                     detonate_rocket_3d(
                         world,
+                        proj.owner,
                         proj.position,
                         -vel_dir,
                         player_pose,
@@ -2227,6 +2286,7 @@ pub(crate) fn is_blast_occluded_3d(world: &dyn CombatWorld, origin: Vec3, target
 #[allow(clippy::too_many_arguments)]
 fn detonate_rocket_3d(
     world: &mut dyn CombatWorld,
+    owner: ActorId,
     center: Vec3,
     blast_normal: Vec3,
     player_pose: Pose,
@@ -2241,77 +2301,12 @@ fn detonate_rocket_3d(
     mut robot: Option<&mut Robot>,
 ) {
     let spec = weapon_spec(Weapon::RocketLauncher);
-    let (_, _, num_floors) = world.bounds();
-    let floor = semantic_floor_at_point(world, center);
     let ray_origin = center + blast_normal * 0.06;
-
-    world.register_dynamic_flash(center, floor, 7.5, 220, 10);
-    events.push(ActionEvent::RocketBlast {
-        at: center,
-        floor,
-        radius: ROCKET_BLAST_RADIUS,
-    });
-    noises.push(NoiseEvent {
-        origin: center.xy(),
-        origin_z: center.z,
-        floor,
-        radius: ROCKET_BLAST_NOISE_RADIUS,
-        priority: 6,
-        kind: NoiseKind::RocketBlast,
-    });
-
-    // Step 1: Damage tiles inside the 3D blast sphere across overlapping vertical floor bands.
-    let cx = center.x.round() as i32;
-    let cy = center.y.round() as i32;
-    let gz_center = world.terrain_at(center.xy()).map_or(0.0, |t| t.z);
-    for fl in 0..num_floors {
-        let z_band_base = gz_center + fl as f32 * FLOOR_H;
-        if center.z + ROCKET_BLAST_RADIUS < z_band_base
-            || center.z - ROCKET_BLAST_RADIUS > z_band_base + WALL_HEIGHT
-        {
-            continue;
-        }
-        for dy in -3..=3 {
-            for dx in -3..=3 {
-                let tile = Tile3D::new(cx + dx, cy + dy, fl);
-                if !in_world_bounds(world, tile) {
-                    continue;
-                }
-                let tile_gz = world.terrain_at(tile.center()).map_or(gz_center, |t| t.z);
-                let tile_z_base = tile_gz + fl as f32 * FLOOR_H;
-                let closest_z = center.z.clamp(tile_z_base, tile_z_base + FLOOR_H);
-                let tile_pt = tile.center().extend(closest_z);
-                let dist3 = center.distance(tile_pt);
-                if dist3 > ROCKET_BLAST_RADIUS {
-                    continue;
-                }
-                if fl != floor
-                    && is_blast_occluded_3d(
-                        world,
-                        ray_origin,
-                        tile.center().extend(tile_z_base + 0.55),
-                    )
-                {
-                    continue;
-                }
-                let kind = if dist3 <= ROCKET_BREACH_RADIUS {
-                    DamageKind::RocketBlast
-                } else {
-                    DamageKind::RocketSplash
-                };
-                if let Some(res) = world.damage_tile(tile, kind)
-                    && res.damaged
-                {
-                    emit_tile_damage_effects(tile, tile_pt, Vec3::Z, res, events, noises);
-                }
-            }
-        }
-    }
-
+    rocket_structure_blast(world, owner, center, blast_normal, events, noises);
     // Step 2: Damage monsters with 3D distance falloff and line-of-sight occlusion.
     let mut chain_bloaters: Vec<usize> = Vec::new();
     for (i, m) in monsters.iter_mut().enumerate() {
-        if !m.is_alive() {
+        if !m.is_alive() || matches!(owner, ActorId::Mech(_)) {
             continue;
         }
         let m_foot_z = m.body.position.z;
@@ -2411,6 +2406,105 @@ fn detonate_rocket_3d(
             robot.as_deref_mut(),
         );
     }
+}
+
+pub(super) fn rocket_structure_blast(
+    world: &mut dyn CombatWorld,
+    owner: ActorId,
+    center: Vec3,
+    blast_normal: Vec3,
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
+) {
+    let (_, _, num_floors) = world.bounds();
+    let floor = semantic_floor_at_point(world, center);
+    let ray_origin = center + blast_normal * 0.06;
+
+    world.register_dynamic_flash(center, floor, 7.5, 220, 10);
+    events.push(match owner {
+        ActorId::Mech(id) => ActionEvent::MechBlast { id, at: center, floor, radius: ROCKET_BLAST_RADIUS },
+        _ => ActionEvent::RocketBlast { at: center, floor, radius: ROCKET_BLAST_RADIUS },
+    });
+    noises.push(NoiseEvent {
+        origin: center.xy(),
+        origin_z: center.z,
+        floor,
+        radius: ROCKET_BLAST_NOISE_RADIUS,
+        priority: 6,
+        kind: NoiseKind::RocketBlast,
+    });
+
+    // Step 1: Damage tiles inside the 3D blast sphere across overlapping vertical floor bands.
+    let cx = center.x.round() as i32;
+    let cy = center.y.round() as i32;
+    let gz_center = world.terrain_at(center.xy()).map_or(0.0, |t| t.z);
+    for fl in 0..num_floors {
+        let z_band_base = gz_center + fl as f32 * FLOOR_H;
+        if center.z + ROCKET_BLAST_RADIUS < z_band_base
+            || center.z - ROCKET_BLAST_RADIUS > z_band_base + WALL_HEIGHT
+        {
+            continue;
+        }
+        for dy in -3..=3 {
+            for dx in -3..=3 {
+                let tile = Tile3D::new(cx + dx, cy + dy, fl);
+                if !in_world_bounds(world, tile) {
+                    continue;
+                }
+                let tile_gz = world.terrain_at(tile.center()).map_or(gz_center, |t| t.z);
+                let tile_z_base = tile_gz + fl as f32 * FLOOR_H;
+                let closest_z = center.z.clamp(tile_z_base, tile_z_base + FLOOR_H);
+                let tile_pt = tile.center().extend(closest_z);
+                let dist3 = center.distance(tile_pt);
+                if dist3 > ROCKET_BLAST_RADIUS {
+                    continue;
+                }
+                if fl != floor
+                    && is_blast_occluded_3d(
+                        world,
+                        ray_origin,
+                        tile.center().extend(tile_z_base + 0.55),
+                    )
+                {
+                    continue;
+                }
+                let kind = if dist3 <= ROCKET_BREACH_RADIUS {
+                    DamageKind::RocketBlast
+                } else {
+                    DamageKind::RocketSplash
+                };
+                if let Some(res) = world.damage_tile(tile, kind)
+                    && res.damaged
+                {
+                    emit_tile_damage_effects(tile, tile_pt, Vec3::Z, res, events, noises);
+                }
+            }
+        }
+    }
+
+}
+
+pub(super) fn launch_mech_rocket(
+    world: &dyn CombatWorld,
+    id: u64,
+    position: Vec3,
+    direction: Vec3,
+    range: f32,
+    next_proj_id: &mut u32,
+    projectiles: &mut Vec<Projectile>,
+) {
+    let projectile_id = ProjectileId(*next_proj_id);
+    *next_proj_id = next_proj_id.wrapping_add(1);
+    projectiles.push(Projectile {
+        id: projectile_id,
+        kind: ProjectileKind::Rocket,
+        owner: ActorId::Mech(id),
+        position,
+        velocity: direction * ROCKET_SPEED,
+        floor: semantic_floor_at_point(world, position),
+        radius: ROCKET_RADIUS,
+        remaining_range: range,
+    });
 }
 
 #[allow(dead_code)]
@@ -2557,6 +2651,7 @@ mod tests {
         let mut noises = Vec::new();
         detonate_rocket_3d(
             &mut world,
+            ActorId::Player,
             Vec3::new(4.5, 5.0, 0.0),
             Vec3::Z,
             pose,
@@ -2603,6 +2698,7 @@ mod tests {
         let mut distant = Vec3::ZERO;
         detonate_rocket_3d(
             &mut world,
+            ActorId::Player,
             Vec3::new(12.0, 5.0, 0.0),
             Vec3::Z,
             pose,
@@ -2625,6 +2721,7 @@ mod tests {
         let mut blocked = Vec3::ZERO;
         detonate_rocket_3d(
             &mut world,
+            ActorId::Player,
             Vec3::new(3.2, 5.0, 0.2),
             Vec3::Z,
             pose,

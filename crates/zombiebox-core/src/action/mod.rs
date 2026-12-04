@@ -12,6 +12,7 @@ mod county_forts;
 mod elements;
 pub mod fort;
 pub mod groups;
+mod mech;
 mod objectives;
 mod precipitation;
 pub mod prop_catalog;
@@ -39,6 +40,7 @@ pub use fort::{
 pub use precipitation::RainTrial;
 pub use prop_catalog::{PropCover, PropDef, PropId};
 pub use props::{CellAttachment, PropAnchor, PropFacing, PropSpan, PropState, PropView};
+pub use mech::{MechView, MechWeapon};
 pub use readables::{ReadableId, readable_text};
 pub use robot::{RobotBehavior, RobotCommand, RobotMode, RobotView};
 pub use siege::{
@@ -869,6 +871,7 @@ pub struct ActionGame {
     view_aim_origin_offset: Vec2,
     inventory: Inventory,
     monsters: Vec<Monster>,
+    mechs: mech::MechPatrols,
     zombies_total: usize,
     next_monster_id: u64,
     projectiles: Vec<Projectile>,
@@ -1050,11 +1053,14 @@ impl ActionGame {
             let (z, support, _) = resolve_tile_support(&county, Tile3D::from_pos(tile, 0));
             (z, support)
         });
-        if population {
+        let mechs = if population {
             let reserved: Vec<_> = vehicle_spawns.iter().map(|vehicle| vehicle.tile).collect();
             county.install_road_packs(&world, spawn.pos(), &reserved, &mut monsters);
             county.install_scavengers(&world, spawn.pos());
-        }
+            mech::MechPatrols::generate(&world, spawn.pos(), &reserved, county.road_pack_routes())
+        } else {
+            mech::MechPatrols::default()
+        };
         let zombies_total = county.total_monsters_spawned();
 
         let stage = Stage::County(Box::new(county));
@@ -1085,6 +1091,7 @@ impl ActionGame {
             view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory: Inventory::for_new_run(),
             monsters,
+            mechs,
             zombies_total,
             next_monster_id: 1u64 << 63,
             projectiles: Vec::new(),
@@ -1228,6 +1235,7 @@ impl ActionGame {
             view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory,
             monsters: Vec::new(),
+            mechs: mech::MechPatrols::default(),
             zombies_total: siege.active_wave_total(),
             next_monster_id: 1u64 << 63,
             projectiles: Vec::new(),
@@ -1394,6 +1402,7 @@ impl ActionGame {
             view_aim_origin_offset: Vec2::new(0.0, PLAYER_EYE_HEIGHT),
             inventory: Inventory::for_new_run(),
             monsters,
+            mechs: mech::MechPatrols::default(),
             zombies_total,
             next_monster_id,
             projectiles: Vec::new(),
@@ -1917,6 +1926,7 @@ impl ActionGame {
         }
         self.hail_from_county_fort();
 
+        let mech_bodies: Vec<_> = self.mechs.targets(&self.stage).map(actors::CombatTarget::movement_obstacle).collect();
         if let Stage::County(county) = &mut self.stage {
             let scavenger_hazards = self
                 .elements
@@ -1934,6 +1944,7 @@ impl ActionGame {
                     foot: monster.resolved_body(county.as_ref()).position,
                     ..monster.movement_obstacle()
                 }))
+                .chain(mech_bodies)
                 .collect();
             let fixtures = FixtureColliders {
                 anchors: &self.prop_anchors,
@@ -1968,14 +1979,16 @@ impl ActionGame {
         }
 
         let ev_combat_start = self.events.len();
+        self.step_mechs();
         self.step_scavenger_combat();
 
-        let projectile_humans: Vec<_> = match &self.stage {
+        let mut projectile_humans: Vec<_> = match &self.stage {
             Stage::County(county) => county.local_scavengers(self.player.position).into_iter().map(|person| {
                 actors::CombatTarget::scavenger(person.id, person.pose, person.pose.position.extend(person.base_z))
             }).collect(),
             _ => Vec::new(),
         };
+        projectile_humans.extend(self.mechs.targets(&self.stage));
         // 6. Firing / melee swing. A mode change in this tick suppresses carried fire.
         if start_mode == ControlMode::OnFoot
             && self.control_mode() == ControlMode::OnFoot
@@ -2055,6 +2068,7 @@ impl ActionGame {
             }).collect(),
             _ => Vec::new(),
         };
+        self.ai.human_targets.extend(self.mechs.targets(&self.stage));
         let npc_damage_start = ev_combat_start;
         // 10. Advance sight/sound-reactive AI, 3D pathfinding, and monster attacks.
         let mut combat = StageWithProps {
@@ -2116,7 +2130,8 @@ impl ActionGame {
         for ev in &self.events[ev_combat_start..] {
             match *ev {
                 ActionEvent::RocketBlast { at, floor, radius }
-                | ActionEvent::FuelPumpBlast { at, floor, radius } => {
+                | ActionEvent::FuelPumpBlast { at, floor, radius }
+                | ActionEvent::MechBlast { at, floor, radius, .. } => {
                     self.elements.deposit(
                         Tile3D::from_vec2(at.xy(), floor),
                         ROCKET_HEAT_PULSE,
@@ -2159,6 +2174,7 @@ impl ActionGame {
                 match *event {
                     ActionEvent::Flame { from, to, floor } => Some((from, to, floor, None)),
                     ActionEvent::ScavengerFlame { from, to, floor, emitter, .. } => Some((from, to, floor, Some(emitter))),
+                    ActionEvent::MechShot { weapon: MechWeapon::Flamethrower, from, to, floor, .. } => Some((from, to, floor, Some(from))),
                     _ => None,
                 }
             })
@@ -2180,6 +2196,7 @@ impl ActionGame {
             match *event {
                 ActionEvent::ScavengerHurt { id, damage } => human_damage.push((id, damage)),
                 ActionEvent::RocketBlast { at, radius, .. } | ActionEvent::FuelPumpBlast { at, radius, .. }
+                | ActionEvent::MechBlast { at, radius, .. }
                 | ActionEvent::BloaterBurst { at, radius, .. } => {
                     let core = if matches!(event, ActionEvent::BloaterBurst { .. }) { ai::BLOATER_BURST_CORE_RADIUS } else { weapons::ROCKET_SELF_CORE_RADIUS };
                     for person in &projectile_humans {
@@ -2199,6 +2216,8 @@ impl ActionGame {
         if let Stage::County(county) = &mut self.stage {
             for (id, damage) in human_damage { county.damage_scavenger(id, damage); }
         }
+
+        self.apply_mech_damage(npc_damage_start, &projectile_humans);
 
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
         if let Stage::County(county) = &mut self.stage {
@@ -2285,6 +2304,7 @@ impl ActionGame {
             weapon_spec(Weapon::RocketLauncher).range + weapons::UPPER_WINDOW_EXTRA_RANGE + 0.6;
         let max_scan_range_sq = max_scan_range * max_scan_range;
 
+        let mech_targets: Vec<_> = self.mechs.targets(&self.stage).collect();
         for person in &people {
             let mut inventory = person.inventory.clone();
             let mut hp = person.hp;
@@ -2331,32 +2351,20 @@ impl ActionGame {
 
             let person_foot3 = person.pose.position.extend(person.base_z);
             let scan_origin = person_foot3.with_z(person.base_z + WEAPON_MUZZLE_HEIGHT);
-            let mut candidates: Vec<(f32, usize)> = self
-                .monsters
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, m)| {
-                    if !m.is_targetable() {
-                        return None;
-                    }
-                    let target_point = m
-                        .body
-                        .position
-                        .with_z(m.body.position.z + m.spec().height * 0.5);
-                    let d_sq = (target_point - scan_origin).length_squared();
-                    (d_sq <= max_scan_range_sq).then_some((d_sq, idx))
-                })
-                .collect();
-            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut candidates: Vec<_> = self.monsters.iter()
+                .filter(|monster| monster.is_targetable())
+                .map(actors::CombatTarget::infected)
+                .chain(mech_targets.iter().copied())
+                .filter_map(|target| {
+                    let point = target.foot + Vec3::Z * (target.shape.height * 0.5);
+                    let distance = (point - scan_origin).length_squared();
+                    (distance <= max_scan_range_sq).then_some((distance, target, point))
+                }).collect();
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
             candidates.truncate(MAX_COMBAT_CANDIDATES);
 
             let mut chosen: Option<(Option<Weapon>, Vec2, f32, Vec3)> = None;
-            for &(_, idx) in &candidates {
-                let m = &self.monsters[idx];
-                let target_point = m
-                    .body
-                    .position
-                    .with_z(m.body.position.z + m.spec().height * 0.5);
+            for &(_, target, target_point) in &candidates {
                 let downward_from_upper =
                     person.pose.floor > 0 && target_point.z < person.base_z - 0.30;
                 let muzzle_height = if downward_from_upper {
@@ -2371,14 +2379,19 @@ impl ActionGame {
                     continue;
                 }
                 let aim_dir3 = aim * (1.0 / dist3);
-                let horiz = m.pos - person.pose.position;
+                let horiz = target.pose.position - person.pose.position;
                 let direction = if horiz.length_squared() > 1e-6 {
                     horiz.normalized()
                 } else {
                     person.pose.facing.normalized()
                 };
-                let dz_feet = (m.body.position.z - person.base_z).abs();
-                let check_dist = (dist3 - m.radius() - 0.04).max(0.02);
+                let dz_feet = if matches!(target.id, ActorId::Mech(_)) {
+                    let nearest = person.base_z.clamp(target.foot.z, target.foot.z + target.shape.height);
+                    (person.base_z - nearest).abs()
+                } else {
+                    (target.foot.z - person.base_z).abs()
+                };
+                let check_dist = (dist3 - target.shape.radius - 0.04).max(0.02);
 
                 // Predict against the same supported 3D bodies used by shot resolution.
                 if weapons::human_segment_hit(&neutrals, muzzle, target_point, 0.0).is_some() {
@@ -2430,7 +2443,12 @@ impl ActionGame {
                     } else {
                         0.0
                     };
-                    if dist3 > spec.range + extra_range {
+                    let mech_melee_reach = if w == Weapon::Axe && matches!(target.id, ActorId::Mech(_)) {
+                        target.shape.radius
+                    } else {
+                        0.0
+                    };
+                    if dist3 > spec.range + extra_range + mech_melee_reach {
                         continue;
                     }
                     match w {
@@ -2523,6 +2541,7 @@ impl ActionGame {
                     hp: &mut self.prop_hp,
                     terrain_version: &mut self.prop_revision,
                 };
+                neutrals.extend(&mech_targets);
                 let cooldown_before = inventory.fire_cooldown;
                 weapons::scavenger_fire_3d(
                     person.id,
@@ -3887,6 +3906,9 @@ impl ActionGame {
         if let Some(robot) = actors::CombatTarget::robot(&self.robot) {
             bodies.push(robot.movement_obstacle());
         }
+        bodies.extend(self.mechs.targets(&self.stage)
+            .filter(|target| within_reach(target.pose.position))
+            .map(actors::CombatTarget::movement_obstacle));
         if let Stage::County(county) = &self.stage {
             bodies.extend(
                 county.local_scavenger_poses().into_iter()

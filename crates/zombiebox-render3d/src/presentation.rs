@@ -1,3 +1,5 @@
+mod mech;
+
 use crate::mesh::spot::{self, SpotMeshes};
 use glam::{Mat4, UVec2, Vec3};
 use std::time::Instant;
@@ -89,6 +91,7 @@ pub struct Presentation {
     prop_library: &'static PropMeshLibrary,
     prop_prototypes: Vec<(String, PrototypeMeshId)>,
     motorcycle_prototypes: [Option<MotorcyclePrototypeSet>; MOTORCYCLE_SLOT_COUNT],
+    mechs: mech::MechPresentation,
     spot_prototypes: [PrototypeMeshId; spot::PARTS],
     spot_pivots: [Vec3; spot::PARTS],
     spot_feet: [Vec<Vec3>; 4],
@@ -273,6 +276,7 @@ impl Presentation {
             })
             .collect();
         let motorcycle_prototypes = [None; MOTORCYCLE_SLOT_COUNT];
+        let mechs = mech::MechPresentation::register(ctx, &mut renderer);
         let spot = SpotMeshes::load();
         let spot_prototypes = std::array::from_fn(|i| {
             renderer.register_prototype(ctx, &format!("spot_{i}"), &spot.meshes[i])
@@ -299,6 +303,7 @@ impl Presentation {
             prop_library,
             prop_prototypes,
             motorcycle_prototypes,
+            mechs,
             spot_prototypes,
             spot_pivots: spot.pivots,
             spot_feet: spot.feet,
@@ -334,6 +339,7 @@ impl Presentation {
 
     pub fn reset(&mut self) {
         self.motorcycle_wheel_phase.clear();
+        self.mechs.reset();
         self.spot_phase = 0.0;
         self.spot_attack_weight = 0.0;
         self.doors.clear();
@@ -752,6 +758,7 @@ impl Presentation {
         {
             instances[SPOT_BATCH + index] = part;
         }
+        self.mechs.prepare(game, &camera);
         (camera, frame, lighting, instances, zombies)
     }
 
@@ -831,14 +838,16 @@ impl Presentation {
     ) -> Result<RgbaImage, GpuError> {
         let started = Instant::now();
         let (camera, frame, lighting, instances, zombies) = self.prepare(ctx, game, dt);
-        let effects = self.effects.prepare_with_muzzles(
+        let mut effects = self.effects.prepare_with_muzzles(
             &frame,
             dt,
             self.actors.player_muzzle,
             &self.actors.scavenger_muzzles,
+            &self.mechs.muzzles,
             Some(game),
         );
-        let batches = Self::batches(
+        self.mechs.append_effects(&mut effects);
+        let mut batches = Self::batches(
             self.actor_prototypes,
             self.cache_prototypes,
             &self.motorcycle_prototypes,
@@ -848,6 +857,7 @@ impl Presentation {
             &self.prop_prototypes,
             &instances,
         );
+        batches.extend(self.mechs.batches());
         let prepare_time = started.elapsed();
         let render_started = Instant::now();
         let skinned_draws = Self::skinned_draws(&zombies);
@@ -920,14 +930,16 @@ impl Presentation {
         let (camera, frame, lighting, instances, zombies) = self.prepare(ctx, game, dt);
         self.camera.config_mut().iso_pixels_per_unit = original_iso_scale;
         self.camera.set_display_surface(config.width, config.height);
-        let effects = self.effects.prepare_with_muzzles(
+        let mut effects = self.effects.prepare_with_muzzles(
             &frame,
             dt,
             self.actors.player_muzzle,
             &self.actors.scavenger_muzzles,
+            &self.mechs.muzzles,
             Some(game),
         );
-        let batches = Self::batches(
+        self.mechs.append_effects(&mut effects);
+        let mut batches = Self::batches(
             self.actor_prototypes,
             self.cache_prototypes,
             &self.motorcycle_prototypes,
@@ -937,6 +949,7 @@ impl Presentation {
             &self.prop_prototypes,
             &instances,
         );
+        batches.extend(self.mechs.batches());
         let prepare_time = started.elapsed();
         let render_started = Instant::now();
         let skinned_draws = Self::skinned_draws(&zombies);

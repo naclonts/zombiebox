@@ -127,6 +127,7 @@ pub struct FloorCellSnapshot {
     pub max_hp: u16,
     pub building_id: BuildingId,
     pub indoor: bool,
+    pub roof_open: bool,
     pub orientation: WallOrientation,
     pub stair_dir: (i8, i8),
     pub stair_segment: StairSegment,
@@ -146,6 +147,7 @@ impl Default for FloorCellSnapshot {
             max_hp: 0,
             building_id: 0,
             indoor: false,
+            roof_open: false,
             orientation: WallOrientation::AlongX,
             stair_dir: (0, 0),
             stair_segment: StairSegment::Single,
@@ -178,6 +180,7 @@ impl FloorCellSnapshot {
             max_hp: info.max_hp,
             building_id: info.building_id,
             indoor: info.indoor,
+            roof_open: false,
             orientation: info.orientation,
             stair_dir: info.stair_dir,
             stair_segment: info.stair_segment,
@@ -754,6 +757,7 @@ fn hash_floor_cell(h: &mut Fnv1a64, cell: &FloorCellSnapshot) {
     h.write_u8(cell.damage_tier());
     h.write_u16(cell.building_id);
     h.write_bool(cell.indoor);
+    h.write_bool(cell.roof_open);
     h.write_u8(orientation_discriminant(cell.orientation));
     h.write_i8(cell.stair_dir.0);
     h.write_i8(cell.stair_dir.1);
@@ -846,6 +850,11 @@ fn sample_tile_snapshot(game: &ActionGame, pos: Position, max_floors: u8) -> Til
             if let Some(info) = game.tile_render_info(pos, fl) {
                 floors[fl as usize] = FloorCellSnapshot::from_render_info(info);
                 floor_count = fl + 1;
+            }
+        }
+        for (floor, cell) in floors.iter_mut().take(usize::from(floor_count)).enumerate() {
+            if cell.building_id != 0 {
+                cell.roof_open = game.mech_roof_open_at(Tile3D::from_pos(pos, floor as Floor));
             }
         }
         return TileSnapshot {
