@@ -96,14 +96,7 @@ fn legacy_site(b: &Building, wake: Position) -> Option<SitePlan> {
         stairs.insert((lo, hi));
         stairs.insert((hi, lo));
     }
-    search_points.sort_by_key(|p| {
-        (
-            p.floor,
-            p.x.abs_diff(b.entry.x) + p.y.abs_diff(b.entry.y),
-            p.y,
-            p.x,
-        )
-    });
+    let search_points = order_search_points(slots[0], search_points, &walkable, &stairs);
     Some(SitePlan {
         key: SiteKey::Legacy(BuildingUid::from_coords(b.min.x, b.min.y, 0)),
         entrance: Tile3D::from_pos(b.entry, 0),
@@ -206,14 +199,6 @@ pub(crate) fn describe_region(world: &World, region: RegionKey) -> RegionPlan {
                 if !search_points.contains(&slots[0]) {
                     search_points.push(slots[0]);
                 }
-                search_points.sort_by_key(|p| {
-                    (
-                        p.floor,
-                        p.x.abs_diff(entry.x) + p.y.abs_diff(entry.y),
-                        p.y,
-                        p.x,
-                    )
-                });
                 let mut stairs = BTreeSet::new();
                 for stair in &structure.blueprint.stairs {
                     let lower = Tile3D::from_pos(
@@ -229,6 +214,7 @@ pub(crate) fn describe_region(world: &World, region: RegionKey) -> RegionPlan {
                         stairs.insert((upper, lower));
                     }
                 }
+                let search_points = order_search_points(slots[0], search_points, &walkable, &stairs);
                 let key = SiteKey::Blueprint(structure.id);
                 sites.entry(key).or_insert(SitePlan {
                     key,
@@ -310,6 +296,61 @@ fn search_destinations(sites: &[SitePlan], home: SiteKey) -> Vec<(SiteKey, Tile3
         .collect()
 }
 
+fn site_neighbors(
+    stairs: &BTreeSet<(Tile3D, Tile3D)>,
+    tile: Tile3D,
+) -> impl Iterator<Item = Tile3D> + '_ {
+    [(0, -1), (-1, 0), (1, 0), (0, 1)]
+        .into_iter()
+        .map(move |(dx, dy)| Tile3D::new(tile.x + dx, tile.y + dy, tile.floor))
+        .chain(
+            stairs
+                .range((tile, Tile3D::new(i32::MIN, i32::MIN, 0))..=(tile, Tile3D::new(i32::MAX, i32::MAX, u8::MAX)))
+                .map(|&(_, to)| to),
+        )
+}
+
+fn order_search_points(
+    first: Tile3D,
+    points: Vec<Tile3D>,
+    walkable: &BTreeSet<Tile3D>,
+    stairs: &BTreeSet<(Tile3D, Tile3D)>,
+) -> Vec<Tile3D> {
+    let mut remaining: BTreeSet<_> = points.into_iter().map(|p| (p.floor, p)).collect();
+    remaining.remove(&(first.floor, first));
+    let mut ordered = vec![first];
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    // Finish each floor in walking-distance order from the last checkpoint.
+    // Entrance distance alone makes scouts alternate between branches of a hall.
+    while let Some(&(floor, _)) = remaining.first() {
+        let start = *ordered.last().unwrap();
+        queue.clear();
+        seen.clear();
+        queue.push_back(start);
+        seen.insert(start);
+        let mut found = false;
+        while let Some(tile) = queue.pop_front() {
+            if tile.floor == floor && remaining.remove(&(floor, tile)) {
+                ordered.push(tile);
+                found = true;
+                break;
+            }
+            for next in site_neighbors(stairs, tile) {
+                if walkable.contains(&next) && seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        if !found {
+            // A complete search from the current point also identifies any
+            // disconnected checkpoints on the remaining floors.
+            remaining.retain(|(_, tile)| seen.contains(tile));
+        }
+    }
+    ordered
+}
+
 /// Routes inside an authored site over its supported cells and stair links.
 /// The caller must revalidate live changes when executing the route.
 pub(crate) fn site_route(site: &SitePlan, start: Tile3D, goal: Tile3D) -> Option<TripRoute> {
@@ -322,15 +363,7 @@ pub(crate) fn site_route(site: &SitePlan, start: Tile3D, goal: Tile3D) -> Option
         if tile == goal {
             break;
         }
-        let neighbors = [(0, -1), (-1, 0), (1, 0), (0, 1)]
-            .into_iter()
-            .map(|(dx, dy)| Tile3D::new(tile.x + dx, tile.y + dy, tile.floor))
-            .chain(
-                site.stairs
-                    .iter()
-                    .filter_map(|(from, to)| (*from == tile).then_some(*to)),
-            );
-        for next in neighbors {
+        for next in site_neighbors(&site.stairs, tile) {
             if site.walkable.contains(&next) && !previous.contains_key(&next) {
                 previous.insert(next, tile);
                 queue.push_back(next);

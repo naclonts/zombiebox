@@ -3364,7 +3364,16 @@ impl CombatWorld for CountyStage {
         };
         let mut out = [None, None];
         let mut count = 0usize;
-        let landing_at = |dest| self.blueprint_stair_landing(dest).unwrap_or(cell.stair_dir);
+        let landing_at = |dest: Tile3D| {
+            self.blueprint_stair_landing(dest).unwrap_or_else(|| {
+                if dest.pos() == tile.pos() {
+                    cell.stair_dir
+                } else {
+                    // Each end of a generated flight has its own approach.
+                    self.cell_at_world(dest).map_or(cell.stair_dir, |landing| landing.stair_dir)
+                }
+            })
+        };
 
         match (cell.kind, cell.stair_segment) {
             (TileKind::StairsUp, StairSegment::Single) => {

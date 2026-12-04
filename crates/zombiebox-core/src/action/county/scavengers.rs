@@ -137,6 +137,34 @@ struct Group {
     successes: BTreeMap<CacheId, u32>,
 }
 
+impl Group {
+    fn advance_scouting(&mut self, world: &World, key: RegionKey, id: GroupMemberId, at: Tile3D) {
+        let site_key = self.scouting_site.expect("the collector is scouting a site");
+        let site = &self.sites[&site_key];
+        let human = self.roster.get_mut(id).expect("the collector is present");
+        human.goal = None;
+        human.search_at = None;
+        while self.search_index + 1 < site.search_points.len() {
+            self.search_index += 1;
+            let point = site.search_points[self.search_index];
+            if let Some(route) = site_route(site, at, point) {
+                human.route = route.waypoints.into_iter().skip(1).collect();
+                self.target = Some((0, point));
+                return;
+            }
+        }
+        self.scouting_site = None;
+        self.searched_sites.insert(site_key);
+        self.site_progress.remove(&site_key);
+        self.returning = true;
+        human.route = route_to_home(world, key, site, at, self.home.shelter_slots[0])
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .collect();
+    }
+}
+
 pub(super) struct Population {
     now: u64,
     auto_activate_regions: bool,
@@ -847,12 +875,12 @@ impl Population {
                 .roster
                 .iter()
                 .find(|(id, human)| *id == collector_id && human.fort_post.is_none())
-                .map(|(_, human)| human.pose);
+                .map(|(_, human)| (human.pose, human.route.first().copied()));
             let follower_id = group.escort_slot.map(|slot| GroupMemberId {
                 group: GroupId::Scavengers(key),
                 slot,
             });
-            if let (Some(leader), Some(follower_id), Some(follower)) = (
+            if let (Some((leader, leader_next)), Some(follower_id), Some(follower)) = (
                 leader,
                 follower_id,
                 follower_id
@@ -864,12 +892,25 @@ impl Population {
                 follower.last_tick = tick;
                 let here = Tile3D::from_vec2(follower.pose.position, follower.pose.floor);
                 let destination = Tile3D::from_vec2(leader.position, leader.floor);
-                if follower.hp > 0
-                    && follower.pose.position.distance(leader.position) > 1.5
-                    && self.detailed.contains(&follower_id)
+                let separated = follower.pose.floor != leader.floor
+                    || follower.pose.position.distance(leader.position) > 1.5;
+                let local = self.detailed.contains(&follower_id)
                     && stage.contains_world_tile(here.pos())
-                    && stage.contains_world_tile(destination.pos())
-                {
+                    && stage.contains_world_tile(destination.pos());
+                if follower.hp > 0 && local && !separated {
+                    follower.route.clear();
+                    follower.goal = None;
+                    if let Some(next) = leader_next.filter(|next| next.floor == here.floor) {
+                        yield_to_collector(
+                            stage, follower, follower_id, leader, next, tick, hazards, &mut movement,
+                        );
+                    }
+                } else if follower.hp > 0 && local {
+                    if follower.goal.is_some_and(|goal| {
+                        goal.floor != destination.floor || goal.manhattan_2d(destination) > 2
+                    }) {
+                        follower.route.clear();
+                    }
                     if follower.route.is_empty() && tick >= follower.retry_at && search_budget > 0 {
                         search_budget -= 1;
                         self.pathfinder.find_human_path(
@@ -878,68 +919,22 @@ impl Population {
                             destination,
                             &mut follower.route,
                         );
+                        follower.goal = Some(destination);
                         follower.retry_at = tick + 30;
                     }
-                    if follower
-                        .route
-                        .first()
-                        .is_some_and(|next| hazards.contains(next))
-                    {
-                        follower.route.clear();
-                        follower.retry_at = tick + 30;
-                    }
-                    if let Some(next) = follower.route.first().copied() {
-                        if next.floor != follower.pose.floor {
-                            if local_stair_transition(
-                                stage,
-                                &mut follower.pose,
-                                next,
-                                follower_id,
-                                &mut movement,
-                            ) {
-                                follower.route.remove(0);
-                            } else {
-                                follower.route.clear();
-                                follower.retry_at = tick + 30;
-                            }
-                        } else {
-                            if tick >= follower.door_wait_until && stage.obstruction(next) == TileObstruction::DoorClosed
-                                && here.manhattan_2d(next) <= 1
-                            {
-                                if stage.open_scavenger_door(next) {
-                                    follower.door_wait_until = tick + 20;
-                                    follower.door_to_close = Some(next);
-                                    self.door_events.push(next);
-                                } else {
-                                    follower.route.clear();
-                                    follower.retry_at = tick + 30;
-                                }
-                            } else if tick >= follower.door_wait_until {
-                            let delta = next.center() - follower.pose.position;
-                            let mut position = movement.step_local(
-                                stage, follower_id, follower.pose, delta.clamp_length(MOVE_SPEED * DT),
-                            );
-                            if hazard_at_position(hazards, position, follower.pose.floor) {
-                                position = follower.pose.position;
-                            }
-                            if position.distance(follower.pose.position) < 0.001 {
-                                follower.route.clear();
-                            } else {
-                                follower.speed = position.distance(follower.pose.position) / DT;
-                                follower.pose.position = position;
-                                movement.set_position(stage, follower_id, follower.pose);
-                                follower.turn_toward(delta, tick);
-                            }
-                            if follower.pose.position.distance(next.center()) < 0.08
-                                && !follower.route.is_empty()
-                            {
-                                follower.route.remove(0);
-                            }
-                            }
-                        }
-                    }
-                } else if follower.hp > 0 && follower.pose.position.distance(leader.position) > 1.5
-                {
+                    step_local_route(
+                        stage,
+                        &mut self.door_events,
+                        follower,
+                        follower_id,
+                        here,
+                        tick,
+                        MOVE_SPEED,
+                        hazards,
+                        None,
+                        &mut movement,
+                    );
+                } else if follower.hp > 0 && separated {
                     let route_goal = if group.returning {
                         group.home.shelter_slots[0]
                     } else {
@@ -1083,10 +1078,10 @@ impl Population {
                 human.search_at = None;
             }
             let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
-            let reached_cache = local
-                && !group.returning
-                && cache_id != 0
-                && can_reach_supply_crate(stage, human.pose, goal);
+            let seeking_crate = !group.returning
+                && (cache_id != 0 || (local && stage.has_supply_crate(goal)));
+            let reached_cache =
+                local && seeking_crate && can_reach_supply_crate(stage, human.pose, goal);
             let reached_home = group.returning
                 && at.floor == goal.floor
                 && human.pose.position.distance(goal.center()) <= 0.8;
@@ -1169,47 +1164,7 @@ impl Population {
                                 group.target = Some((found_id, found_tile));
                                 continue;
                             }
-                            let points = &group.sites[&site_key].search_points;
-                            if let Some(index) = points.iter().position(|point| *point == at) {
-                                group.search_index = group.search_index.max(index);
-                            }
-                            let mut next = None;
-                            while group.search_index + 1 < points.len() {
-                                group.search_index += 1;
-                                let point = points[group.search_index];
-                                if let Some(route) = site_route(&group.sites[&site_key], at, point)
-                                {
-                                    next = Some((point, route.waypoints));
-                                    break;
-                                }
-                            }
-                            if let Some((point, mut route)) = next {
-                                if !route.is_empty() {
-                                    route.remove(0);
-                                }
-                                human.route = route;
-                                human.goal = None;
-                                human.search_at = None;
-                                group.target = Some((0, point));
-                            } else {
-                                group.scouting_site = None;
-                                group.searched_sites.insert(site_key);
-                                group.site_progress.remove(&site_key);
-                                group.returning = true;
-                                human.route = route_to_home(
-                                    world,
-                                    key,
-                                    &group.sites[&site_key],
-                                    at,
-                                    home_tile,
-                                )
-                                .unwrap_or_default();
-                                if !human.route.is_empty() {
-                                    human.route.remove(0);
-                                }
-                                human.goal = None;
-                                human.search_at = None;
-                            }
+                            group.advance_scouting(world, key, id, at);
                             continue;
                         }
                         let preview = stage.preview_scavenger_cache(cache_id);
@@ -1245,11 +1200,20 @@ impl Population {
                             group.depleted.insert(cache_id);
                         }
                         group.returning = true;
-                        human.route = group.routes.get(&cache_id).cloned().unwrap_or_default();
-                        human.route.reverse();
-                        if !human.route.is_empty() {
-                            human.route.remove(0);
-                        }
+                        // A local pickup can finish on a different side of
+                        // the crate from the baseline return path.
+                        human.route = group
+                            .routes
+                            .get(&cache_id)
+                            .filter(|route| route.last() == Some(&at))
+                            .map(|route| route.iter().rev().skip(1).copied().collect())
+                            .or_else(|| {
+                                group.site_progress.keys().find_map(|site| {
+                                    route_to_home(world, key, &group.sites[site], at, home_tile)
+                                        .map(|route| route.into_iter().skip(1).collect())
+                                })
+                            })
+                            .unwrap_or_default();
                         human.goal = None;
                         human.search_at = None;
                     }
@@ -1264,8 +1228,12 @@ impl Population {
                 && tick >= human.retry_at
                 && search_budget > 0
             {
+                human.retry_at = tick + 30;
+                if !group.returning && group.scouting_site.is_some() && hazards.contains(&goal) {
+                    continue;
+                }
                 search_budget -= 1;
-                if !group.returning && cache_id != 0 {
+                if seeking_crate {
                     let approaches = supply_approach_tiles(stage, hazards, goal);
                     if self
                         .pathfinder
@@ -1274,7 +1242,7 @@ impl Population {
                     {
                         // The last waypoint steers into search range from the open side.
                         human.route.push(goal);
-                    } else {
+                    } else if cache_id != 0 {
                         human
                             .resupply_retry
                             .insert(cache_id, tick + COUNTY_CACHE_RETRY_TICKS);
@@ -1282,12 +1250,44 @@ impl Population {
                         human.search_at = None;
                         group.returning = true;
                         continue;
+                    } else if group.scouting_site.is_some() {
+                        group.advance_scouting(world, key, id, at);
+                        continue;
+                    }
+                } else if !group.returning && group.scouting_site.is_some() {
+                    if at == goal {
+                        // A detour can leave the scout on the tile, short of its center.
+                        human.route.push(goal);
+                    } else if self
+                        .pathfinder
+                        .find_human_path_to_any(stage, at, &[goal], &[], &mut human.route)
+                        .is_none()
+                    {
+                        // Baseline geometry includes checkpoints cut off by live
+                        // crates, furnishings or damage. Keep searching the site.
+                        group.advance_scouting(world, key, id, at);
+                        continue;
                     }
                 } else {
+                    // A partial route toward a distant base can stop at the
+                    // wrong end of an upstairs hallway. Aim for the descent.
+                    let route_goal = if group.returning && at.floor > goal.floor {
+                        group
+                            .sites
+                            .values()
+                            .find_map(|site| {
+                                site_route(site, at, site.entrance)?
+                                    .waypoints
+                                    .into_iter()
+                                    .find(|tile| tile.floor < at.floor)
+                            })
+                            .unwrap_or(goal)
+                    } else {
+                        goal
+                    };
                     self.pathfinder
-                        .find_human_path(stage, at, goal, &mut human.route);
+                        .find_human_path(stage, at, route_goal, &mut human.route);
                 }
-                human.retry_at = tick + 30;
             }
             if human
                 .route
@@ -1379,6 +1379,9 @@ impl Population {
                 } else {
                     human.speed = position.distance(human.pose.position) / DT;
                     human.pose.position = position;
+                    if local && next_local {
+                        movement.set_position(stage, id, human.pose);
+                    }
                     human.turn_toward(delta, tick);
                 }
                 if human.pose.position.distance(next.center()) < 0.08 {
@@ -1386,6 +1389,52 @@ impl Population {
                 }
             }
         }
+    }
+}
+
+fn yield_to_collector(
+    stage: &CountyStage,
+    follower: &mut Human,
+    id: GroupMemberId,
+    leader: Pose,
+    next: Tile3D,
+    tick: u64,
+    hazards: &BTreeSet<Tile3D>,
+    movement: &mut ScavengerMovement<'_>,
+) {
+    // An escort can stop too close to a collector who turns back in a hall.
+    // Make room along the collector's next step while keeping body collision.
+    let from = leader.position;
+    let segment = next.center() - from;
+    let clearance = |position: Vec2| {
+        let offset = position - from;
+        let projection = offset.dot(segment) / segment.length_squared().max(1e-6);
+        (offset - segment * projection.clamp(0.0, 1.0)).length_squared()
+    };
+    let current = clearance(follower.pose.position);
+    if current >= (2.0 * PLAYER_SHAPE.radius + 0.08).powi(2) {
+        return;
+    }
+    let here = Tile3D::from_vec2(follower.pose.position, follower.pose.floor);
+    let mut candidates: Vec<_> = std::iter::once(here)
+        .chain(CARDINAL_STEPS.map(|(dx, dy)| Tile3D::new(here.x + dx, here.y + dy, here.floor)))
+        .filter(|&tile| defender_destination_open(stage, hazards, tile))
+        .map(|tile| (tile.center(), clearance(tile.center())))
+        .filter(|&(_, distance)| distance > current)
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (target, _) in candidates {
+        let delta = target - follower.pose.position;
+        let position =
+            movement.step_local(stage, id, follower.pose, delta.clamp_length(MOVE_SPEED * DT));
+        if clearance(position) <= current || hazard_at_position(hazards, position, here.floor) {
+            continue;
+        }
+        follower.speed = position.distance(follower.pose.position) / DT;
+        follower.pose.position = position;
+        movement.set_position(stage, id, follower.pose);
+        follower.turn_toward(delta, tick);
+        break;
     }
 }
 

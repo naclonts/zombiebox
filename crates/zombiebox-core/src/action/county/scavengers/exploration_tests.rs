@@ -432,6 +432,72 @@ fn squad_resumes_building_after_first_pickup() {
 }
 
 #[test]
+fn nearby_precinct_squad_collects_and_returns_on_repeat_trips() {
+    let world = World::new(42);
+    let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let focus = Position::new(335, 247);
+    stage.sync_active_window(&world, focus, &mut monsters);
+
+    let region = RegionKey { x: 2, y: 1 };
+    let crates = [
+        Tile3D::new(334, 262, 0),
+        Tile3D::new(334, 262, 1),
+        Tile3D::new(331, 261, 1),
+        Tile3D::new(329, 262, 1),
+    ]
+    .map(|tile| {
+        super::super::county_cache_specs(
+            &world,
+            tile.x.div_euclid(CHUNK_SIZE),
+            tile.y.div_euclid(CHUNK_SIZE),
+        )
+        .into_iter()
+        .find(|spec| spec.pos == tile)
+        .expect("seed 42 precinct cache")
+        .id
+    });
+
+    let mut observed_local_pair = false;
+    for tick in 1..27001 {
+        stage.step_scavengers(&world, focus, tick);
+        let population = stage.scavengers.as_ref().unwrap();
+        let group = &population.groups[&region];
+        if group
+            .scouting_site
+            .is_some_and(|site| group.sites[&site].entrance.pos() == focus)
+        {
+            observed_local_pair |= [Some(group.collector_slot), group.escort_slot]
+                .into_iter()
+                .all(|slot| {
+                    slot.is_some_and(|slot| {
+                        population.detailed.contains(&GroupMemberId {
+                            group: GroupId::Scavengers(region),
+                            slot,
+                        })
+                    })
+                });
+        }
+        if group.target.is_none()
+            && group.completed_trips >= crates.len() as u64
+            && crates.iter().all(|id| group.successes.get(id) == Some(&1))
+        {
+            assert!(
+                observed_local_pair,
+                "both scavengers must use local movement"
+            );
+            return;
+        }
+    }
+    let group = &stage.scavengers.as_ref().unwrap().groups[&region];
+    panic!(
+        "nearby precinct squad must collect ground-floor and upstairs caches and return: search point {}, target {:?}, claimed {:?}, completed trips {}, roster {:?}",
+        group.search_index, group.target, group.successes, group.completed_trips,
+        group.roster.iter().map(|(id, human)| (id.slot, human.pose, human.route.first())).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
 fn scavenger_executes_live_generated_stairs() {
     let world = World::new(42);
     let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);
