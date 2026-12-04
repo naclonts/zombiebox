@@ -4,7 +4,9 @@ use std::time::Instant;
 use zombiebox_core::{ActionEvent, ActionGame, FLOOR_H, SpatialWorld, TileKind};
 
 use crate::animation::ActorAnimator;
-use crate::animation::zombie::{ZombieArchetype, ZombieDrawRecord, ZombieSkeleton};
+use crate::animation::zombie::{
+    ZombieArchetype, ZombieDrawRecord, ZombieSkeleton, living_zombie_root, zombie_archetype,
+};
 use crate::coords::{render_to_sim_point, render_to_sim_vec};
 use crate::effects::Effects;
 use crate::gpu::{
@@ -493,7 +495,17 @@ impl Presentation {
             }
             _ => {}
         }
-        let frame = self.scene.prepare(game, &camera, dt);
+        let zombie_bounds = &self.zombie_bounds;
+        // Reject living zombies with the same bounds as the draw pass before
+        // paying for exact line of sight or posing the skeleton.
+        let frame = self.scene.prepare_filtering_monsters(game, &camera, dt, |monster| {
+            let archetype = zombie_archetype(monster.kind, monster.id);
+            let bounds = zombie_bounds[zombie_archetype_index(archetype)];
+            let (root, _) = living_zombie_root(monster);
+            camera
+                .frustum
+                .intersects_aabb(crate::lod::transformed_actor_bounds(root, bounds))
+        });
         let is_active = |coord: ChunkCoord| {
             frame
                 .active_chunks

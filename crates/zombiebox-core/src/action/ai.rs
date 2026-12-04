@@ -1286,8 +1286,8 @@ impl Pathfinder {
         )
     }
 
-    pub(super) fn set_human_hazards(&mut self, hazards: &BTreeSet<Tile3D>) {
-        self.human_hazards.clone_from(hazards);
+    pub(super) fn set_human_hazards(&mut self, hazards: BTreeSet<Tile3D>) {
+        self.human_hazards = hazards;
     }
 
     /// Plan a bounded human route through supported, operable doorways and stairs.

@@ -1,9 +1,70 @@
 //! Seeded geography outside the starter county.
 use super::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 mod towns;
 pub(crate) use towns::ExpansionTown;
 pub(super) use towns::{TownCache, town_for_chunk};
+
+// Cover the 19×19 simulation window with room for the renderer's halo and
+// recently visited edge chunks. At 512 chunks the sample arrays use 1.75 MiB.
+const SAMPLE_CHUNK_LIMIT: usize = 512;
+const SAMPLES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
+
+/// Shared by clones of a seeded county. Samples are generated lazily so a
+/// raycast or atlas request does not have to populate an entire chunk.
+/// Town generation uses raw terrain and never takes this lock.
+#[derive(Debug, Default)]
+pub(super) struct SampleCache(Mutex<SampleCacheInner>);
+
+#[derive(Debug, Default)]
+struct SampleCacheInner {
+    clock: u64,
+    chunks: HashMap<(i32, i32), Box<ChunkSamples>>,
+}
+
+#[derive(Debug)]
+struct ChunkSamples {
+    last_used: u64,
+    tiles: [Option<Tile>; SAMPLES_PER_CHUNK],
+    heights: [Option<f32>; SAMPLES_PER_CHUNK],
+}
+
+impl SampleCacheInner {
+    fn height(&mut self, seed: u64, county: &County, p: Position) -> f32 {
+        let (chunk, index) = self.chunk(p);
+        *chunk.heights[index].get_or_insert_with(|| generate_height(seed, county, p.x, p.y))
+    }
+
+    fn chunk(&mut self, p: Position) -> (&mut ChunkSamples, usize) {
+        let cx = p.x.div_euclid(CHUNK_SIZE);
+        let cy = p.y.div_euclid(CHUNK_SIZE);
+        let lx = p.x.rem_euclid(CHUNK_SIZE);
+        let ly = p.y.rem_euclid(CHUNK_SIZE);
+        let index = (ly * CHUNK_SIZE + lx) as usize;
+
+        self.clock += 1;
+        if self.chunks.len() == SAMPLE_CHUNK_LIMIT && !self.chunks.contains_key(&(cx, cy)) {
+            let oldest = self
+                .chunks
+                .iter()
+                .min_by_key(|(_, chunk)| chunk.last_used)
+                .map(|(&key, _)| key)
+                .expect("a full sample cache has an oldest chunk");
+            self.chunks.remove(&oldest);
+        }
+        let chunk = self.chunks.entry((cx, cy)).or_insert_with(|| {
+            Box::new(ChunkSamples {
+                last_used: 0,
+                tiles: [None; SAMPLES_PER_CHUNK],
+                heights: [None; SAMPLES_PER_CHUNK],
+            })
+        });
+        chunk.last_used = self.clock;
+        (chunk, index)
+    }
+}
 
 fn value(seed: u64, x: i32, y: i32, scale: i32, domain: u64) -> f32 {
     let ix = x.div_euclid(scale);
@@ -175,6 +236,12 @@ fn base_tile(seed: u64, county: &County, p: Position) -> Tile {
 }
 
 pub(super) fn tile(seed: u64, county: &County, p: Position) -> Tile {
+    let mut cache = county.expansion_samples.0.lock().unwrap();
+    let (chunk, index) = cache.chunk(p);
+    *chunk.tiles[index].get_or_insert_with(|| generate_tile(seed, county, p))
+}
+
+fn generate_tile(seed: u64, county: &County, p: Position) -> Tile {
     if let Some(tile) = towns::tile(seed, county, p) {
         return tile;
     }
@@ -258,6 +325,32 @@ fn raw_height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
 }
 
 pub(super) fn height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
+    let mut cache = county.expansion_samples.0.lock().unwrap();
+    cache.height(seed, county, Position::new(x, y))
+}
+
+pub(super) fn normal(seed: u64, county: &County, x: i32, y: i32) -> Vec3 {
+    let mut cache = county.expansion_samples.0.lock().unwrap();
+    let mut height = |x, y| cache.height(seed, county, Position::new(x, y));
+    let dx = height((x + 1).min(WORLD_LIMIT), y) - height((x - 1).max(-WORLD_LIMIT), y);
+    let dy = height(x, (y + 1).min(WORLD_LIMIT)) - height(x, (y - 1).max(-WORLD_LIMIT));
+    Vec3::new(-dx * 0.5, -dy * 0.5, 1.0).normalized()
+}
+
+pub(super) fn terrain_quad(seed: u64, county: &County, p: Position) -> [f32; 4] {
+    let mut cache = county.expansion_samples.0.lock().unwrap();
+    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| {
+        let x = p.x + dx;
+        let y = p.y + dy;
+        // Starter and expansion tiles can share corner vertices on the border.
+        county
+            .terrain
+            .grid_height(x, y)
+            .unwrap_or_else(|| cache.height(seed, county, Position::new(x, y)))
+    })
+}
+
+fn generate_height(seed: u64, county: &County, x: i32, y: i32) -> f32 {
     let raw = raw_height(seed, county, x, y);
     if let Some(height) = towns::height(seed, county, Position::new(x, y), raw) {
         return height;
@@ -372,4 +465,46 @@ pub(super) fn sites(seed: u64, county: &County, cx: i32, cy: i32) -> Sites {
 }
 fn tile_at_walkable(seed: u64, county: &County, p: Position) -> bool {
     tile(seed, county, p).walkable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_samples_survive_signed_seams_and_eviction() {
+        let world = World::new(42);
+        let clone = world.clone();
+        let county = world.county.as_ref().unwrap();
+        let sample = Position::new(-1, WORLD_SIZE);
+        let expected_tile = generate_tile(world.seed, county, sample);
+        let expected_height = generate_height(world.seed, county, sample.x, sample.y);
+        let expected_normal = Vec3::new(
+            -0.5 * (generate_height(world.seed, county, sample.x + 1, sample.y)
+                - generate_height(world.seed, county, sample.x - 1, sample.y)),
+            -0.5 * (generate_height(world.seed, county, sample.x, sample.y + 1)
+                - generate_height(world.seed, county, sample.x, sample.y - 1)),
+            1.0,
+        )
+        .normalized();
+
+        assert_eq!(world.tile_at(sample), Some(expected_tile));
+        assert_eq!(world.grid_height(sample.x, sample.y), Some(expected_height));
+        assert_eq!(clone.grid_normal(sample.x, sample.y), Some(expected_normal));
+        let expected_quad = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            .map(|(dx, dy)| world.grid_height(sample.x + dx, sample.y + dy).unwrap());
+        assert_eq!(clone.terrain_quad(sample), Some(expected_quad));
+        for cx in 40..40 + SAMPLE_CHUNK_LIMIT as i32 {
+            assert!(clone.grid_height(cx * CHUNK_SIZE, -CHUNK_SIZE).is_some());
+        }
+        {
+            let cache = county.expansion_samples.0.lock().unwrap();
+            assert_eq!(cache.chunks.len(), SAMPLE_CHUNK_LIMIT);
+            assert!(!cache.chunks.contains_key(&(-1, CHUNKS_PER_SIDE)));
+        }
+        assert_eq!(clone.tile_at(sample), Some(expected_tile));
+        assert_eq!(clone.grid_height(sample.x, sample.y), Some(expected_height));
+        assert_eq!(clone.grid_normal(sample.x, sample.y), Some(expected_normal));
+        assert_eq!(clone.terrain_quad(sample), Some(expected_quad));
+    }
 }

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use zombiebox_core::spatial::SpatialWorld;
 
 use zombiebox_core::{
-    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, Position, Tile3D, TileKind,
-    TileVisibility, VISIBILITY_RANGE, Vec2 as SimVec2, Vec3 as SimVec3,
+    ActionEvent, ActionGame, ActionMode, BuildingId, BuildingInfo, MonsterView, Position, Tile3D,
+    TileKind, VISIBILITY_RANGE, Vec2 as SimVec2, Vec3 as SimVec3,
 };
 
 use crate::camera::CameraFrame;
@@ -249,9 +249,20 @@ impl SceneManager {
 
     #[must_use]
     pub fn prepare(&mut self, game: &ActionGame, camera: &CameraFrame, dt: f32) -> FrameSnapshot {
+        self.prepare_filtering_monsters(game, camera, dt, |_| true)
+    }
+
+    /// The presentation can skip visibility rays for actors it cannot draw.
+    pub(crate) fn prepare_filtering_monsters(
+        &mut self,
+        game: &ActionGame,
+        camera: &CameraFrame,
+        dt: f32,
+        can_render: impl Fn(&MonsterView) -> bool,
+    ) -> FrameSnapshot {
         let focus_sim = render_to_sim_point(camera.focus);
         let focus_pos = Position::new(focus_sim.x.round() as i32, focus_sim.y.round() as i32);
-        self.prepare_at_focus(game, focus_pos, dt)
+        self.prepare_at_focus_filtering_monsters(game, focus_pos, dt, can_render)
     }
 
     #[must_use]
@@ -260,6 +271,16 @@ impl SceneManager {
         game: &ActionGame,
         focus_pos: Position,
         dt: f32,
+    ) -> FrameSnapshot {
+        self.prepare_at_focus_filtering_monsters(game, focus_pos, dt, |_| true)
+    }
+
+    fn prepare_at_focus_filtering_monsters(
+        &mut self,
+        game: &ActionGame,
+        focus_pos: Position,
+        dt: f32,
+        can_render: impl Fn(&MonsterView) -> bool,
     ) -> FrameSnapshot {
         let _ = self.observe_tick(game);
         let tick = game.tick_count();
@@ -273,26 +294,15 @@ impl SceneManager {
         let origin = Position::new(focus_pos.x - half, focus_pos.y - half);
         let floor_count = game.window_max_floors().min(MAX_SNAPSHOT_FLOORS as u8);
 
-        let mut visibility_cells = Vec::with_capacity(side * side * floor_count as usize);
-        for fl in 0..floor_count {
-            for dy in 0..side {
-                for dx in 0..side {
-                    let tx = origin.x + dx as i32;
-                    let ty = origin.y + dy as i32;
-                    visibility_cells.push(VisibilityCell {
-                        visibility: game
-                            .tile_visibility(Tile3D::new(tx, ty, fl))
-                            .unwrap_or(TileVisibility::Hidden),
-                    });
-                }
-            }
-        }
-
         let local_visibility = LocalVisibilityGrid {
             origin,
             side,
             floor_count,
-            cells: visibility_cells,
+            cells: game
+                .tile_visibility_grid(origin, side, floor_count)
+                .into_iter()
+                .map(|visibility| VisibilityCell { visibility })
+                .collect(),
         };
 
         let ps = game.player_render_state();
@@ -480,7 +490,9 @@ impl SceneManager {
         let monsters = game.monster_views();
         let visible_monsters = monsters
             .iter()
-            .filter(|monster| actor_has_line_of_sight(game, monster.body.position))
+            .filter(|monster| {
+                can_render(monster) && actor_has_line_of_sight(game, monster.body.position)
+            })
             .map(|monster| monster.id)
             .collect();
         let survivors = game.survivor_views();

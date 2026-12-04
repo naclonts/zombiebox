@@ -570,21 +570,14 @@ impl Population {
         self.select_detailed(focus);
         let mut route_obstacles = hazards.clone();
         if let Some(fixtures) = fixtures {
-            route_obstacles.extend(
-                fixtures
-                    .anchors
-                    .iter()
-                    .filter(|anchor| {
-                        !fixtures
-                            .hp
-                            .get(&anchor.anchor_uid)
-                            .is_some_and(|hp| *hp == 0)
-                            && !matches!(anchor.id.def().cover, crate::action::PropCover::None)
-                    })
-                    .flat_map(|anchor| anchor.span.covered_tiles(anchor.tile)),
-            );
+            let (min, max, _) = stage.bounds();
+            fixtures.for_each_active(min, max, |anchor| {
+                if !matches!(anchor.id.def().cover, crate::action::PropCover::None) {
+                    route_obstacles.extend(anchor.span.covered_tiles(anchor.tile));
+                }
+            });
         }
-        self.pathfinder.set_human_hazards(&route_obstacles);
+        self.pathfinder.set_human_hazards(route_obstacles);
         let mut movement = ScavengerMovement {
             external,
             fixtures,

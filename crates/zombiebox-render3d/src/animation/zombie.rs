@@ -70,6 +70,23 @@ pub struct ZombieDrawRecord {
     pub shooter_weapon: Option<Mat4>,
 }
 
+pub(crate) fn living_zombie_root(monster: &zombiebox_core::MonsterView) -> (Mat4, f32) {
+    let height = match monster.kind {
+        MonsterKind::Shambler => 0.98,
+        MonsterKind::Brisk => 1.02,
+        MonsterKind::Bloater => 1.15,
+        MonsterKind::Shooter => 1.0,
+    };
+    let root = Mat4::from_translation(Vec3::new(
+        monster.body.position.x,
+        monster.body.position.z,
+        monster.body.position.y,
+    )) * Mat4::from_quat(ground_align_quat(monster.ground_normal))
+        * Mat4::from_rotation_y(monster.facing.x.atan2(monster.facing.y))
+        * Mat4::from_scale(Vec3::splat(height));
+    (root, height)
+}
+
 /// Builds visible zombie skinning records without changing simulation state.
 /// Motion phase derives from fixed simulation ticks and actor ID, so render FPS does not affect poses.
 #[must_use]
@@ -95,18 +112,7 @@ pub fn visible_zombie_records(
                 7.0
             })
             + (monster.id.0 % 997) as f32 * 0.021;
-        let root = Mat4::from_translation(Vec3::new(
-            monster.body.position.x,
-            monster.body.position.z,
-            monster.body.position.y,
-        )) * Mat4::from_quat(ground_align_quat(monster.ground_normal))
-            * Mat4::from_rotation_y(monster.facing.x.atan2(monster.facing.y));
-        let height = match monster.kind {
-            MonsterKind::Shambler => 0.98,
-            MonsterKind::Brisk => 1.02,
-            MonsterKind::Bloater => 1.15,
-            MonsterKind::Shooter => 1.0,
-        };
+        let (root, height) = living_zombie_root(monster);
         let telegraph = monster.telegraph_progress.unwrap_or(0.0).clamp(0.0, 1.0);
         let motion = ZombieMotion {
             kind: monster.kind,
@@ -130,7 +136,7 @@ pub fn visible_zombie_records(
             rig.joints
                 .iter()
                 .position(|joint| joint.name.to_ascii_lowercase().ends_with("righthand"))
-                .map(|hand| shooter_weapon_transform(root, height, globals[hand], telegraph))
+                .map(|hand| shooter_weapon_transform(root, globals[hand], telegraph))
         } else {
             None
         };
@@ -138,7 +144,7 @@ pub fn visible_zombie_records(
             id: monster.id,
             kind: monster.kind,
             archetype,
-            root: root * Mat4::from_scale(Vec3::splat(height)),
+            root,
             skin_palette,
             color_tint: [1.0; 4],
             meta_override: meta,
@@ -168,11 +174,10 @@ const SHOOTER_RIFLE_SCALE: f32 = 0.85;
 /// origin is its right-hand grip and its bore is local +Z, so orienting it in the
 /// infected's facing frame keeps the barrel aligned with the fired bolt while a
 /// short telegraph pitch sells the windup.
-fn shooter_weapon_transform(root: Mat4, height: f32, right_hand: Mat4, telegraph: f32) -> Mat4 {
+fn shooter_weapon_transform(root: Mat4, right_hand: Mat4, telegraph: f32) -> Mat4 {
     let grip = right_hand.transform_point3(Vec3::ZERO);
     let pitch = Quat::from_rotation_x(-0.06 - telegraph.clamp(0.0, 1.0) * 0.10);
-    root * Mat4::from_scale(Vec3::splat(height))
-        * Mat4::from_rotation_translation(pitch, grip)
+    root * Mat4::from_rotation_translation(pitch, grip)
         * Mat4::from_scale(Vec3::splat(SHOOTER_RIFLE_SCALE))
 }
 
@@ -328,7 +333,7 @@ mod tests {
     fn shooter_weapon_sits_in_the_hand_and_points_downrange() {
         let root = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         let hand = Mat4::from_translation(Vec3::new(-0.20, 0.80, 0.30));
-        let weapon = shooter_weapon_transform(root, 1.0, hand, 0.0);
+        let weapon = shooter_weapon_transform(root, hand, 0.0);
         let grip = weapon.transform_point3(Vec3::ZERO);
         let expected = root.transform_point3(hand.transform_point3(Vec3::ZERO));
         assert!(
@@ -342,7 +347,7 @@ mod tests {
             "bore {bore:?} vs facing {facing:?}"
         );
         assert!(bore.y > 0.0, "rifle should pitch slightly up");
-        let wound = shooter_weapon_transform(root, 1.0, hand, 1.0);
+        let wound = shooter_weapon_transform(root, hand, 1.0);
         assert!(
             wound.transform_vector3(Vec3::Z).normalize().y > bore.y + 0.05,
             "telegraph should raise the bore"

@@ -1971,6 +1971,51 @@ impl CountyStage {
         self.cell_at_world(tile).map(|cell| cell.visibility)
     }
 
+    pub(super) fn copy_tile_visibility_grid(
+        &self,
+        origin: Position,
+        side: usize,
+        floor_count: Floor,
+        cells: &mut [TileVisibility],
+    ) {
+        let side_tiles = side as i32;
+        let min = Position::new(
+            origin.x.max(self.window_origin.x),
+            origin.y.max(self.window_origin.y),
+        );
+        let max = Position::new(
+            (origin.x + side_tiles).min(self.window_origin.x + WINDOW_SIZE),
+            (origin.y + side_tiles).min(self.window_origin.y + WINDOW_SIZE),
+        );
+        if min.x >= max.x || min.y >= max.y {
+            return;
+        }
+
+        // Read only materialized layers, with one chunk lookup for every floor.
+        for cy in min.y.div_euclid(CHUNK_SIZE)..=(max.y - 1).div_euclid(CHUNK_SIZE) {
+            for cx in min.x.div_euclid(CHUNK_SIZE)..=(max.x - 1).div_euclid(CHUNK_SIZE) {
+                let Some(chunk) = self.chunks.get(&(cx, cy)) else {
+                    continue;
+                };
+                let x0 = cx * CHUNK_SIZE;
+                let y0 = cy * CHUNK_SIZE;
+                let x_start = x0.max(min.x);
+                let x_end = (x0 + CHUNK_SIZE).min(max.x);
+                let columns = (x_start - x0) as usize..(x_end - x0) as usize;
+                for (floor, layer) in chunk.floors.iter().take(usize::from(floor_count)).enumerate() {
+                    for y in y0.max(min.y)..(y0 + CHUNK_SIZE).min(max.y) {
+                        let offset = (floor * side + (y - origin.y) as usize) * side
+                            + (x_start - origin.x) as usize;
+                        let row = &layer[(y - y0) as usize][columns.clone()];
+                        for (out, cell) in cells[offset..offset + row.len()].iter_mut().zip(row) {
+                            *out = cell.visibility;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn tile_render_info(&self, pos: Position, floor: Floor) -> Option<TileRenderInfo> {
         if !self.in_window(pos) {
             return None;
@@ -2184,25 +2229,36 @@ impl CountyStage {
         if cache.version == self.terrain_version {
             return;
         }
-        let mut accum = vec![0.0_f32; WINDOW_LAYER_CELLS * usize::from(self.window_max_floors)];
+        let mut accum =
+            vec![OUTDOOR_AMBIENT; WINDOW_LAYER_CELLS * usize::from(self.window_max_floors)];
         let ox = self.window_origin.x;
         let oy = self.window_origin.y;
         let w = WINDOW_SIZE as usize;
+        let chunk_size = CHUNK_SIZE as usize;
 
-        for fl in 0..usize::from(self.window_max_floors) {
-            for ly in 0..w {
-                let wy = oy + ly as i32;
-                for lx in 0..w {
-                    let wx = ox + lx as i32;
-                    let idx = (fl * w + ly) * w + lx;
-                    let indoor = self
-                        .cell_at_world(Tile3D::new(wx, wy, fl as Floor))
-                        .is_some_and(|c| c.indoor);
-                    accum[idx] = if indoor {
-                        INDOOR_AMBIENT
-                    } else {
-                        OUTDOOR_AMBIENT
-                    };
+        // Absent chunks and floors have outdoor ambient light. Walk the
+        // materialized layers directly to stamp indoor ambient before applying
+        // any light sources, without a world/chunk lookup for every tile.
+        let min_cx = self.window_cx - ACTIVE_CHUNK_RADIUS;
+        let min_cy = self.window_cy - ACTIVE_CHUNK_RADIUS;
+        for cy in 0..CHUNKS_PER_WINDOW {
+            for cx in 0..CHUNKS_PER_WINDOW {
+                let Some(chunk) = self.chunks.get(&(min_cx + cx as i32, min_cy + cy as i32)) else {
+                    continue;
+                };
+                for (layer, levels) in chunk
+                    .floors
+                    .iter()
+                    .zip(accum.chunks_exact_mut(WINDOW_LAYER_CELLS))
+                {
+                    for (ly, row) in layer.iter().enumerate() {
+                        let start = (cy * chunk_size + ly) * w + cx * chunk_size;
+                        for (cell, level) in row.iter().zip(&mut levels[start..][..chunk_size]) {
+                            if cell.indoor {
+                                *level = INDOOR_AMBIENT;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2382,57 +2438,65 @@ impl CountyStage {
         self.window_rooms.clear();
         self.window_rooms
             .resize(WINDOW_LAYER_CELLS * usize::from(self.window_max_floors), 0);
-        let ox = self.window_origin.x;
-        let oy = self.window_origin.y;
-        let w = WINDOW_SIZE as usize;
+        let side = WINDOW_SIZE as usize;
+        let chunk_size = CHUNK_SIZE as usize;
+        let x0 = self.window_cx - ACTIVE_CHUNK_RADIUS;
+        let y0 = self.window_cy - ACTIVE_CHUNK_RADIUS;
+        let mut room_buildings = vec![0; WINDOW_LAYER_CELLS];
         let mut next_room = 1u16;
         let mut queue = VecDeque::new();
         const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
-        for fl in 0..usize::from(self.window_max_floors) {
-            for ly in 0..w {
-                let wy = oy + ly as i32;
-                for lx in 0..w {
-                    let wx = ox + lx as i32;
-                    let idx = (fl * w + ly) * w + lx;
-                    if self.window_rooms[idx] != 0 {
-                        continue;
-                    }
-                    let Some(&start) = self.cell_at_world(Tile3D::new(wx, wy, fl as Floor)) else {
+        for (floor, rooms) in self
+            .window_rooms
+            .chunks_exact_mut(WINDOW_LAYER_CELLS)
+            .enumerate()
+        {
+            room_buildings.fill(0);
+            // Read only allocated layers, one chunk lookup at a time. Flood
+            // fills then walk the compact row-major building array.
+            for cy in 0..CHUNKS_PER_WINDOW {
+                for cx in 0..CHUNKS_PER_WINDOW {
+                    let Some(layer) = self
+                        .chunks
+                        .get(&(x0 + cx as i32, y0 + cy as i32))
+                        .and_then(|chunk| chunk.floors.get(floor))
+                    else {
                         continue;
                     };
-                    if !start.indoor || start.building_id == 0 || is_room_barrier(start.kind) {
-                        continue;
+                    for (ly, row) in layer.iter().enumerate() {
+                        let start = (cy * chunk_size + ly) * side + cx * chunk_size;
+                        for (cell, building) in
+                            row.iter().zip(&mut room_buildings[start..][..chunk_size])
+                        {
+                            if cell.indoor && cell.building_id != 0 && !is_room_barrier(cell.kind) {
+                                *building = cell.building_id;
+                            }
+                        }
                     }
-                    let room_id = next_room;
-                    next_room = next_room.saturating_add(1);
-                    self.window_rooms[idx] = room_id;
-                    queue.push_back((lx as i32, ly as i32));
+                }
+            }
 
-                    while let Some((cx, cy)) = queue.pop_front() {
-                        for (dx, dy) in DIRS {
-                            let nlx = cx + dx;
-                            let nly = cy + dy;
-                            if !(0..WINDOW_SIZE).contains(&nlx) || !(0..WINDOW_SIZE).contains(&nly)
-                            {
-                                continue;
-                            }
-                            let nidx = (fl * w + nly as usize) * w + nlx as usize;
-                            if self.window_rooms[nidx] != 0 {
-                                continue;
-                            }
-                            let Some(&ncell) =
-                                self.cell_at_world(Tile3D::new(ox + nlx, oy + nly, fl as Floor))
-                            else {
-                                continue;
-                            };
-                            if ncell.indoor
-                                && ncell.building_id == start.building_id
-                                && !is_room_barrier(ncell.kind)
-                            {
-                                self.window_rooms[nidx] = room_id;
-                                queue.push_back((nlx, nly));
-                            }
+            for (start, &building) in room_buildings.iter().enumerate() {
+                if building == 0 || rooms[start] != 0 {
+                    continue;
+                }
+                let room_id = next_room;
+                next_room = next_room.saturating_add(1);
+                rooms[start] = room_id;
+                queue.push_back(((start % side) as i32, (start / side) as i32));
+
+                while let Some((x, y)) = queue.pop_front() {
+                    for (dx, dy) in DIRS {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if !(0..WINDOW_SIZE).contains(&nx) || !(0..WINDOW_SIZE).contains(&ny) {
+                            continue;
+                        }
+                        let idx = ny as usize * side + nx as usize;
+                        if rooms[idx] == 0 && room_buildings[idx] == building {
+                            rooms[idx] = room_id;
+                            queue.push_back((nx, ny));
                         }
                     }
                 }
@@ -3582,6 +3646,11 @@ impl CombatWorld for CountyStage {
         };
         cell.kind = kind;
         self.mark_chunk_dirty(tile.pos());
+        if self.rooms_version == self.terrain_version {
+            // Doors bound room membership in either state. Only LOS and light
+            // caches need invalidation when a door opens or closes.
+            self.rooms_version = self.terrain_version + 1;
+        }
         self.terrain_version += 1;
         Some(now_open)
     }
@@ -3997,7 +4066,7 @@ mod tests {
         let tiles: Vec<_> = (-3..=3)
             .flat_map(|dy| (-3..=3).map(move |dx| Tile3D::new(at.x + dx, at.y + dy, at.floor)))
             .filter(|&tile| tile != at && county.valid_ammo_drop_tile(tile))
-            .filter(|tile| !game.prop_tile_index.contains_key(tile))
+            .filter(|tile| !game.prop_index.by_tile.contains_key(tile))
             .take(2)
             .collect();
         assert_eq!(tiles.len(), 2);
@@ -5855,6 +5924,41 @@ mod tests {
         game.teleport(Tile3D::from_pos(prop.tile.pos(), 0))
             .expect("teleport back");
         assert_eq!(count(&game), 1);
+    }
+
+    #[test]
+    fn county_light_uses_signed_chunk_rows_and_allocated_floors() {
+        let world = World::new(42);
+        let (mut stage, _, _) = CountyStage::new(&world, 42);
+        stage.window_cx = -3;
+        stage.window_cy = -7;
+        stage.window_origin = CountyStage::origin_for_chunks(-3, -7);
+        stage.window_max_floors = 3;
+        stage.terrain_version += 1;
+        stage.chunks.clear();
+        stage.chunks.insert((-3, -7), Box::new(CountyChunk::with_floors(1)));
+        stage.chunks.insert((-2, -7), Box::new(CountyChunk::with_floors(3)));
+
+        let west = Tile3D::new(-33, -111, 0);
+        let east_upper = Tile3D::new(-32, -111, 2);
+        stage.cell_mut_world(west).unwrap().indoor = true;
+        stage.cell_mut_world(east_upper).unwrap().indoor = true;
+        for tile in [west, east_upper] {
+            assert_eq!(stage.effective_light_u8(tile), INDOOR_AMBIENT as u8);
+        }
+        for tile in [
+            Tile3D::new(west.x, west.y, 2), // No upper floor in the west chunk.
+            Tile3D::new(east_upper.x, east_upper.y, 0),
+            Tile3D::new(-31, -111, 2), // Adjacent outdoor tile.
+            Tile3D::new(-16, -111, 0), // Absent chunk east of the stack.
+        ] {
+            assert_eq!(stage.effective_light_u8(tile), OUTDOOR_AMBIENT as u8);
+        }
+
+        stage.register_dynamic_flash(east_upper.center().extend(0.0), east_upper.floor, 2.0, 15, 1);
+        assert_eq!(stage.effective_light_u8(east_upper), INDOOR_AMBIENT as u8 + 15);
+        stage.tick_flashes();
+        assert_eq!(stage.effective_light_u8(east_upper), INDOOR_AMBIENT as u8);
     }
 
     #[test]

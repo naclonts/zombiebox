@@ -207,6 +207,7 @@ struct County {
     town: Option<town_planner::TownPlan>,
     road_layout: Option<roads::RoadLayout>,
     expansion_towns: expansion::TownCache,
+    expansion_samples: expansion::SampleCache,
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +350,7 @@ impl World {
                 town,
                 road_layout,
                 expansion_towns: expansion::TownCache::default(),
+                expansion_samples: expansion::SampleCache::default(),
             })),
         }
     }
@@ -587,10 +589,12 @@ impl World {
             if !self.expanding {
                 return None;
             }
-            let h = |x, y| expansion::height(self.seed, self.county.as_ref().unwrap(), x, y);
-            let dx = h((gx + 1).min(WORLD_LIMIT), gy) - h((gx - 1).max(-WORLD_LIMIT), gy);
-            let dy = h(gx, (gy + 1).min(WORLD_LIMIT)) - h(gx, (gy - 1).max(-WORLD_LIMIT));
-            return Some(Vec3::new(-dx * 0.5, -dy * 0.5, 1.0).normalized());
+            return Some(expansion::normal(
+                self.seed,
+                self.county.as_ref().unwrap(),
+                gx,
+                gy,
+            ));
         }
         Some(self.county.as_ref().map_or(Vec3::Z, |c| {
             c.terrain
@@ -604,12 +608,11 @@ impl World {
             if !self.contains_tile(p) {
                 return None;
             }
-            return Some([
-                self.grid_height(p.x, p.y)?,
-                self.grid_height(p.x + 1, p.y)?,
-                self.grid_height(p.x, p.y + 1)?,
-                self.grid_height(p.x + 1, p.y + 1)?,
-            ]);
+            return Some(expansion::terrain_quad(
+                self.seed,
+                self.county.as_ref().unwrap(),
+                p,
+            ));
         }
         Some(
             self.county

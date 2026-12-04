@@ -1,6 +1,8 @@
 //! Smooth, fixed-step multi-level residential action runtime (`60 Hz`).
 //! The legacy 20 Hz tile-command `Game` in `lib.rs` remains unchanged.
 
+use std::collections::{HashMap, HashSet};
+
 mod actors;
 pub mod ai;
 pub mod audio;
@@ -520,59 +522,155 @@ struct ActiveBlast {
     total_ticks: u8,
 }
 
-/// Cheap conservative reject for fixture colliders. Fixture collider bounds depend
-/// on the resolved support height, so resolving every prop's support for each sweep
-/// query is the expensive part; skip anchors whose horizontal footprint cannot touch
-/// `bounds` before paying for that lookup.
-fn prop_collider_may_hit(anchor: &PropAnchor, def: PropDef, bounds: Aabb3) -> bool {
-    let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
-        (def.collision_max.y, def.collision_max.x)
+fn fixture_half_extents(anchor: &PropAnchor, def: PropDef) -> Vec2 {
+    if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
+        Vec2::new(def.collision_max.y, def.collision_max.x)
     } else {
-        (def.collision_max.x, def.collision_max.y)
-    };
-    let (w, h) = (anchor.span.width as f32, anchor.span.height as f32);
-    let px = anchor.tile.x as f32 + (w - 1.0) * 0.5 + anchor.offset.x;
-    let py = anchor.tile.y as f32 + (h - 1.0) * 0.5 + anchor.offset.y;
-    px + sx >= bounds.min.x
-        && px - sx <= bounds.max.x
-        && py + sy >= bounds.min.y
-        && py - sy <= bounds.max.y
+        def.collision_max.xy()
+    }
+}
+
+fn fixture_chunk(p: Position) -> (i32, i32) {
+    (p.x.div_euclid(CHUNK_SIZE), p.y.div_euclid(CHUNK_SIZE))
+}
+
+#[derive(Default)]
+struct PropIndex {
+    uids: HashSet<u64>,
+    by_tile: HashMap<Tile3D, usize>,
+    by_chunk: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl PropIndex {
+    fn new(anchors: &[PropAnchor], register_tiles: bool) -> Self {
+        let mut index = Self::default();
+        for (slot, anchor) in anchors.iter().enumerate() {
+            index.insert(slot, anchor, register_tiles);
+        }
+        index
+    }
+
+    fn insert(&mut self, slot: usize, anchor: &PropAnchor, register_tiles: bool) {
+        self.uids.insert(anchor.anchor_uid);
+        if register_tiles {
+            for tile in anchor.span.covered_tiles(anchor.tile) {
+                self.by_tile.insert(tile, slot);
+            }
+        }
+
+        // Register both the occupied cells and the collision extents. An
+        // offset fixture can overhang a chunk or even sit outside its cells.
+        self.insert_chunks(
+            slot,
+            anchor.tile.pos(),
+            Position::new(
+                anchor.tile.x + i32::from(anchor.span.width) - 1,
+                anchor.tile.y + i32::from(anchor.span.height) - 1,
+            ),
+        );
+        let pivot = anchor.pivot(0.0).xy();
+        let extent = fixture_half_extents(anchor, anchor.id.def());
+        self.insert_chunks(
+            slot,
+            Tile3D::from_vec2(pivot - extent, 0).pos(),
+            Tile3D::from_vec2(pivot + extent, 0).pos(),
+        );
+    }
+
+    fn insert_chunks(&mut self, slot: usize, min: Position, max: Position) {
+        let (x0, y0) = fixture_chunk(min);
+        let (x1, y1) = fixture_chunk(max);
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let occupants = self.by_chunk.entry((cx, cy)).or_default();
+                if occupants.last() != Some(&slot) {
+                    occupants.push(slot);
+                }
+            }
+        }
+    }
+
+    fn for_each(&self, min: Position, max: Position, mut visit: impl FnMut(usize)) {
+        let (x0, y0) = fixture_chunk(min);
+        let (x1, y1) = fixture_chunk(max);
+        if (x0, y0) == (x1, y1) {
+            if let Some(slots) = self.by_chunk.get(&(x0, y0)) {
+                slots.iter().copied().for_each(visit);
+            }
+            return;
+        }
+        let mut slots = Vec::new();
+        let chunk_count = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1);
+        if chunk_count > self.by_chunk.len() as i64 {
+            // Broad rays can cover much more space than contains fixtures.
+            for (&(cx, cy), occupants) in &self.by_chunk {
+                if (x0..=x1).contains(&cx) && (y0..=y1).contains(&cy) {
+                    slots.extend_from_slice(occupants);
+                }
+            }
+        } else {
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    if let Some(occupants) = self.by_chunk.get(&(cx, cy)) {
+                        slots.extend_from_slice(occupants);
+                    }
+                }
+            }
+        }
+        // Keep placement order, including overlapping fixtures at the same distance.
+        slots.sort_unstable();
+        slots.dedup();
+        slots.into_iter().for_each(&mut visit);
+    }
 }
 
 #[derive(Clone, Copy)]
 struct FixtureColliders<'a> {
     anchors: &'a [PropAnchor],
-    hp: &'a std::collections::HashMap<u64, u16>,
+    index: &'a PropIndex,
+    hp: &'a HashMap<u64, u16>,
 }
 
 impl FixtureColliders<'_> {
+    fn for_each_active(self, min: Position, max: Position, mut visit: impl FnMut(&PropAnchor)) {
+        self.index.for_each(min, max, |slot| {
+            let anchor = &self.anchors[slot];
+            if self.hp.get(&anchor.anchor_uid) != Some(&0) {
+                visit(anchor);
+            }
+        });
+    }
+
     fn append(self, world: &dyn SpatialWorld, bounds: Aabb3, out: &mut Vec<Collider>) {
-        for anchor in self.anchors {
-            if self.hp.get(&anchor.anchor_uid).is_some_and(|hp| *hp == 0) {
-                continue;
-            }
+        let min = Tile3D::from_vec2(bounds.min.xy(), 0).pos();
+        let max = Tile3D::from_vec2(bounds.max.xy(), 0).pos();
+        self.for_each_active(min, max, |anchor| {
             let def = anchor.id.def();
-            if !prop_collider_may_hit(anchor, def, bounds) {
-                continue;
+            let extent = fixture_half_extents(anchor, def);
+            let pivot = anchor.pivot(0.0).xy();
+            if pivot.x + extent.x < bounds.min.x
+                || pivot.x - extent.x > bounds.max.x
+                || pivot.y + extent.y < bounds.min.y
+                || pivot.y - extent.y > bounds.max.y
+            {
+                return;
             }
-            let (sx, sy) = if matches!(anchor.facing, PropFacing::East | PropFacing::West) {
-                (def.collision_max.y, def.collision_max.x)
-            } else {
-                (def.collision_max.x, def.collision_max.y)
-            };
             let pivot = anchor.pivot(resolve_tile_support(world, anchor.tile).0);
             let collider = Collider {
                 bounds: Aabb3::new(
-                    Vec3::new(pivot.x - sx, pivot.y - sy, pivot.z + def.collision_min.z),
-                    Vec3::new(pivot.x + sx, pivot.y + sy, pivot.z + def.collision_max.z),
+                    (pivot.xy() - extent).extend(pivot.z + def.collision_min.z),
+                    (pivot.xy() + extent).extend(pivot.z + def.collision_max.z),
                 ),
-                kind: crate::spatial::ColliderKind::Prop { tile: anchor.tile, prop: None },
+                kind: crate::spatial::ColliderKind::Prop {
+                    tile: anchor.tile,
+                    prop: None,
+                },
                 material: def.material,
             };
             if collider.bounds.intersects(bounds) {
                 out.push(collider);
             }
-        }
+        });
     }
 }
 
@@ -580,7 +678,7 @@ impl FixtureColliders<'_> {
 struct StageWithProps<'a> {
     stage: &'a mut Stage,
     anchors: &'a [PropAnchor],
-    tile_index: &'a std::collections::HashMap<Tile3D, u64>,
+    index: &'a PropIndex,
     hp: &'a mut std::collections::HashMap<u64, u16>,
     terrain_version: &'a mut u64,
 }
@@ -594,7 +692,12 @@ impl SpatialWorld for StageWithProps<'_> {
     }
     fn colliders_in(&self, bounds: Aabb3, out: &mut Vec<Collider>) {
         self.stage.colliders_in(bounds, out);
-        FixtureColliders { anchors: self.anchors, hp: self.hp }.append(self.stage, bounds, out);
+        FixtureColliders {
+            anchors: self.anchors,
+            index: self.index,
+            hp: self.hp,
+        }
+        .append(self.stage, bounds, out);
     }
 
     fn surface_quads_in(&self, min: Position, max: Position, out: &mut Vec<SurfaceQuad>) {
@@ -612,9 +715,9 @@ impl CombatWorld for StageWithProps<'_> {
             .wrapping_add(*self.terrain_version)
     }
     fn obstruction(&self, tile: Tile3D) -> TileObstruction {
-        if let Some(uid) = self.tile_index.get(&tile)
-            && !self.hp.get(uid).is_some_and(|hp| *hp == 0)
-            && let Some(a) = self.anchors.iter().find(|a| a.anchor_uid == *uid)
+        if let Some(&slot) = self.index.by_tile.get(&tile)
+            && let a = &self.anchors[slot]
+            && self.hp.get(&a.anchor_uid) != Some(&0)
         {
             return match a.id.def().cover {
                 PropCover::None => TileObstruction::Open,
@@ -628,9 +731,9 @@ impl CombatWorld for StageWithProps<'_> {
         self.stage.has_floor(tile)
     }
     fn is_walkable(&self, tile: Tile3D, v: bool) -> bool {
-        if let Some(uid) = self.tile_index.get(&tile)
-            && !self.hp.get(uid).is_some_and(|hp| *hp == 0)
-            && let Some(a) = self.anchors.iter().find(|a| a.anchor_uid == *uid)
+        if let Some(&slot) = self.index.by_tile.get(&tile)
+            && let a = &self.anchors[slot]
+            && self.hp.get(&a.anchor_uid) != Some(&0)
             && !matches!(a.id.def().cover, PropCover::None)
         {
             return false;
@@ -656,12 +759,10 @@ impl CombatWorld for StageWithProps<'_> {
         self.stage.light_level(tile)
     }
     fn damage_tile(&mut self, tile: Tile3D, kind: DamageKind) -> Option<TileDamageResult> {
-        let Some(uid) = self.tile_index.get(&tile) else {
+        let Some(&slot) = self.index.by_tile.get(&tile) else {
             return self.stage.damage_tile(tile, kind);
         };
-        let Some(a) = self.anchors.iter().find(|a| a.anchor_uid == *uid) else {
-            return self.stage.damage_tile(tile, kind);
-        };
+        let a = &self.anchors[slot];
         let d = a.id.def();
         let hp = self.hp.entry(a.anchor_uid).or_insert(d.durability);
         if *hp == 0 {
@@ -784,7 +885,7 @@ pub struct ActionGame {
     prop_anchors: Vec<PropAnchor>,
     prop_opened: std::collections::HashSet<u64>,
     prop_hp: std::collections::HashMap<u64, u16>,
-    prop_tile_index: std::collections::HashMap<Tile3D, u64>,
+    prop_index: PropIndex,
     prop_revision: u64,
     blueprint_prop_cursor: usize,
     blueprint_readable_cursor: usize,
@@ -959,7 +1060,8 @@ impl ActionGame {
         let stage = Stage::County(Box::new(county));
         let robot = Self::spawn_robot(&stage, player, player_body);
         let readable = readable_fixtures(spawn, true);
-        let prop_anchors = readable.iter().map(|(_, anchor)| *anchor).collect();
+        let prop_anchors: Vec<_> = readable.iter().map(|(_, anchor)| *anchor).collect();
+        let prop_index = PropIndex::new(&prop_anchors, false);
         let mut game = Self {
             seed,
             world,
@@ -999,7 +1101,7 @@ impl ActionGame {
             prop_anchors,
             prop_opened: Default::default(),
             prop_hp: Default::default(),
-            prop_tile_index: Default::default(),
+            prop_index,
             prop_revision: 0,
             blueprint_prop_cursor: 0,
             blueprint_readable_cursor: 0,
@@ -1142,7 +1244,7 @@ impl ActionGame {
             prop_anchors: Vec::new(),
             prop_opened: Default::default(),
             prop_hp: Default::default(),
-            prop_tile_index: Default::default(),
+            prop_index: Default::default(),
             prop_revision: 0,
             blueprint_prop_cursor: 0,
             blueprint_readable_cursor: 0,
@@ -1268,15 +1370,7 @@ impl ActionGame {
             facing: PropFacing::West,
             offset: Vec3::ZERO,
         });
-        let prop_tile_index = prop_anchors
-            .iter()
-            .flat_map(|anchor| {
-                anchor
-                    .span
-                    .covered_tiles(anchor.tile)
-                    .map(move |tile| (tile, anchor.anchor_uid))
-            })
-            .collect();
+        let prop_index = PropIndex::new(&prop_anchors, true);
         Ok(Self {
             seed,
             world,
@@ -1316,7 +1410,7 @@ impl ActionGame {
             prop_anchors,
             prop_opened: Default::default(),
             prop_hp: Default::default(),
-            prop_tile_index,
+            prop_index,
             prop_revision: 0,
             blueprint_prop_cursor: 0,
             blueprint_readable_cursor: 0,
@@ -1402,7 +1496,7 @@ impl ActionGame {
         let combat = StageWithProps {
             stage: &mut self.stage,
             anchors: &self.prop_anchors,
-            tile_index: &self.prop_tile_index,
+            index: &self.prop_index,
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
@@ -1834,7 +1928,11 @@ impl ActionGame {
                     ..monster.movement_obstacle()
                 }))
                 .collect();
-            let fixtures = FixtureColliders { anchors: &self.prop_anchors, hp: &self.prop_hp };
+            let fixtures = FixtureColliders {
+                anchors: &self.prop_anchors,
+                index: &self.prop_index,
+                hp: &self.prop_hp,
+            };
             let (doors, close_requests) = county.step_scavengers_with_bodies(
                 &self.world, focus, self.tick, &scavenger_hazards, &scavenger_bodies, &self.monsters, Some(fixtures),
             );
@@ -1880,7 +1978,7 @@ impl ActionGame {
             let mut combat = StageWithProps {
                 stage: &mut self.stage,
                 anchors: &self.prop_anchors,
-                tile_index: &self.prop_tile_index,
+                index: &self.prop_index,
                 hp: &mut self.prop_hp,
                 terrain_version: &mut self.prop_revision,
             };
@@ -1905,7 +2003,7 @@ impl ActionGame {
         let mut combat = StageWithProps {
             stage: &mut self.stage,
             anchors: &self.prop_anchors,
-            tile_index: &self.prop_tile_index,
+            index: &self.prop_index,
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
@@ -1938,7 +2036,7 @@ impl ActionGame {
         let combat = StageWithProps {
             stage: &mut self.stage,
             anchors: &self.prop_anchors,
-            tile_index: &self.prop_tile_index,
+            index: &self.prop_index,
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
@@ -1955,7 +2053,7 @@ impl ActionGame {
         let mut combat = StageWithProps {
             stage: &mut self.stage,
             anchors: &self.prop_anchors,
-            tile_index: &self.prop_tile_index,
+            index: &self.prop_index,
             hp: &mut self.prop_hp,
             terrain_version: &mut self.prop_revision,
         };
@@ -2104,9 +2202,9 @@ impl ActionGame {
                 .filter(|monster| !monster.is_alive() && !monster.is_swelling())
             {
                 county.drop_infected_ammo(self.seed, monster, |tile| {
-                    self.prop_tile_index
-                        .get(&tile)
-                        .is_some_and(|uid| self.prop_hp.get(uid) != Some(&0))
+                    self.prop_index.by_tile.get(&tile).is_some_and(|&slot| {
+                        self.prop_hp.get(&self.prop_anchors[slot].anchor_uid) != Some(&0)
+                    })
                 });
             }
         }
@@ -2414,7 +2512,7 @@ impl ActionGame {
                 let mut combat = StageWithProps {
                     stage: &mut self.stage,
                     anchors: &self.prop_anchors,
-                    tile_index: &self.prop_tile_index,
+                    index: &self.prop_index,
                     hp: &mut self.prop_hp,
                     terrain_version: &mut self.prop_revision,
                 };
@@ -3979,6 +4077,33 @@ impl ActionGame {
         }
     }
 
+    /// Read a square room-visibility grid ordered by floor, row, and column.
+    /// Unmaterialized cells and floors are represented as hidden.
+    pub fn tile_visibility_grid(
+        &self,
+        origin: Position,
+        side: usize,
+        floor_count: Floor,
+    ) -> Vec<TileVisibility> {
+        let mut cells = vec![TileVisibility::Hidden; side * side * usize::from(floor_count)];
+        match &self.stage {
+            Stage::County(county) => {
+                county.copy_tile_visibility_grid(origin, side, floor_count, &mut cells);
+            }
+            Stage::Residential(block) => {
+                for (index, cell) in cells.iter_mut().enumerate() {
+                    let x = origin.x + (index % side) as i32;
+                    let y = origin.y + (index / side % side) as i32;
+                    let floor = (index / (side * side)) as Floor;
+                    *cell = block
+                        .tile_visibility(Tile3D::new(x, y, floor))
+                        .unwrap_or(TileVisibility::Hidden);
+                }
+            }
+        }
+        cells
+    }
+
     pub const fn tick_count(&self) -> u64 {
         self.tick
     }
@@ -3998,34 +4123,34 @@ impl ActionGame {
     /// Snapshot of persistent prop anchors in the active stage. Visibility is read from
     /// the anchor tile, so a multi-cell prop remains seam-safe and room-shroud-safe.
     pub fn prop_views(&self) -> Vec<PropView> {
-        self.prop_anchors
-            .iter()
-            .filter_map(|anchor| {
-                if self
-                    .prop_hp
-                    .get(&anchor.anchor_uid)
-                    .is_some_and(|hp| *hp == 0)
-                {
-                    return None;
-                }
-                let visibility = self.stage.tile_visibility(anchor.tile)?;
-                let (z, _, _) = resolve_tile_support(&self.stage, anchor.tile);
-                Some(PropView {
-                    id: anchor.id,
-                    anchor: *anchor,
-                    world_pivot: anchor.pivot(z),
-                    floor: anchor.tile.floor,
-                    facing: anchor.facing,
-                    state: if self.prop_opened.contains(&anchor.anchor_uid) {
-                        PropState::Opened
-                    } else {
-                        PropState::Closed
-                    },
-                    anchor_uid: anchor.anchor_uid,
-                    visibility,
-                })
-            })
-            .collect()
+        let (min, max, _) = self.stage.bounds();
+        let fixtures = FixtureColliders {
+            anchors: &self.prop_anchors,
+            index: &self.prop_index,
+            hp: &self.prop_hp,
+        };
+        let mut views = Vec::new();
+        fixtures.for_each_active(min, max, |anchor| {
+            let Some(visibility) = self.stage.tile_visibility(anchor.tile) else {
+                return;
+            };
+            let (z, _, _) = resolve_tile_support(&self.stage, anchor.tile);
+            views.push(PropView {
+                id: anchor.id,
+                anchor: *anchor,
+                world_pivot: anchor.pivot(z),
+                floor: anchor.tile.floor,
+                facing: anchor.facing,
+                state: if self.prop_opened.contains(&anchor.anchor_uid) {
+                    PropState::Opened
+                } else {
+                    PropState::Closed
+                },
+                anchor_uid: anchor.anchor_uid,
+                visibility,
+            });
+        });
+        views
     }
 
     /// Ingest persistent blueprint props from the county stage. Re-running this
@@ -4041,11 +4166,7 @@ impl ActionGame {
         self.blueprint_prop_cursor = anchors.len();
         let mut pending = std::mem::take(&mut self.pending_blueprint_props);
         pending.retain(|&anchor| {
-            if self
-                .prop_anchors
-                .iter()
-                .any(|existing| existing.anchor_uid == anchor.anchor_uid)
-            {
+            if self.prop_index.uids.contains(&anchor.anchor_uid) {
                 return false;
             }
             // Retry incomplete anchors after streaming, without delaying other parcels.
@@ -4067,11 +4188,7 @@ impl ActionGame {
         self.blueprint_readable_cursor = readables.len();
         let mut pending = std::mem::take(&mut self.pending_blueprint_readables);
         pending.retain(|&(id, anchor)| {
-            if !self
-                .prop_anchors
-                .iter()
-                .any(|existing| existing.anchor_uid == anchor.anchor_uid)
-            {
+            if !self.prop_index.uids.contains(&anchor.anchor_uid) {
                 return true;
             }
             if !self
@@ -4093,11 +4210,7 @@ impl ActionGame {
 
     /// Adds a deliberately placed prop fixture to the snapshot registry.
     pub fn add_prop_fixture(&mut self, anchor: PropAnchor) -> bool {
-        if self
-            .prop_anchors
-            .iter()
-            .any(|a| a.anchor_uid == anchor.anchor_uid)
-        {
+        if self.prop_index.uids.contains(&anchor.anchor_uid) {
             return false;
         }
         let def = anchor.id.def();
@@ -4113,7 +4226,7 @@ impl ActionGame {
         if anchor
             .span
             .covered_tiles(anchor.tile)
-            .any(|t| self.prop_tile_index.contains_key(&t))
+            .any(|t| self.prop_index.by_tile.contains_key(&t))
         {
             let same_layer = anchor.span.covered_tiles(anchor.tile).any(|t| {
                 self.prop_anchor_at(t)
@@ -4149,10 +4262,9 @@ impl ActionGame {
         }) {
             return false;
         }
+        self.prop_index
+            .insert(self.prop_anchors.len(), &anchor, true);
         self.prop_anchors.push(anchor);
-        for tile in anchor.span.covered_tiles(anchor.tile) {
-            self.prop_tile_index.insert(tile, anchor.anchor_uid);
-        }
         self.prop_revision = self.prop_revision.wrapping_add(1);
         true
     }
@@ -4160,15 +4272,16 @@ impl ActionGame {
     /// Returns the sparse anchor owning a covered tile, including anchors that cross
     /// chunk boundaries. The registry intentionally contains fixtures only.
     pub fn prop_anchor_at(&self, tile: Tile3D) -> Option<PropAnchor> {
-        let uid = *self.prop_tile_index.get(&tile)?;
-        self.prop_anchors
-            .iter()
-            .copied()
-            .find(|a| a.anchor_uid == uid)
+        Some(self.prop_anchors[*self.prop_index.by_tile.get(&tile)?])
     }
 
     pub(crate) fn prop_colliders_in(&self, bounds: Aabb3, out: &mut Vec<Collider>) {
-        FixtureColliders { anchors: &self.prop_anchors, hp: &self.prop_hp }.append(&self.stage, bounds, out);
+        FixtureColliders {
+            anchors: &self.prop_anchors,
+            index: &self.prop_index,
+            hp: &self.prop_hp,
+        }
+        .append(&self.stage, bounds, out);
     }
 
     pub fn has_cache_at(&self, p: Position) -> bool {
@@ -4891,11 +5004,32 @@ mod tests {
         (x_outside || y_outside).then_some(Tile3D::new(x, y, 0))
     }
 
-    /// The cheap 2D reject in `prop_collider_may_hit` gate-keeps the expensive
-    /// support lookup, so it must never discard a fixture whose resolved collider
-    /// really does overlap the sweep bounds.
     #[test]
-    fn prop_collider_reject_never_drops_an_overlapping_fixture() {
+    fn bulk_visibility_matches_point_queries_across_chunk_and_window_edges() {
+        const SIDE: usize = 193;
+        let mut game = ActionGame::county(42);
+        for target in [Tile3D::new(257, 285, 0), Tile3D::new(-184, -154, 0)] {
+            let deployed = game.teleport(target).expect("seed 42 deployment");
+            // Offset the sample partly outside the active window to exercise
+            // clipped edges along with all the resident chunk seams.
+            let origin = Position::new(deployed.x - 172, deployed.y - 147);
+            let floors = game.window_max_floors() + 1;
+            let bulk = game.tile_visibility_grid(origin, SIDE, floors);
+            for (index, visibility) in bulk.into_iter().enumerate() {
+                let x = origin.x + (index % SIDE) as i32;
+                let y = origin.y + (index / SIDE % SIDE) as i32;
+                let floor = (index / (SIDE * SIDE)) as Floor;
+                let tile = Tile3D::new(x, y, floor);
+                let expected = game.tile_visibility(tile).unwrap_or(TileVisibility::Hidden);
+                assert_eq!(visibility, expected, "{tile:?}");
+            }
+        }
+    }
+
+    /// The chunk lookup and horizontal reject must include every fixture whose
+    /// resolved collider overlaps the query.
+    #[test]
+    fn prop_collider_index_never_drops_an_overlapping_fixture() {
         let game = ActionGame::county(42);
         assert!(!game.prop_anchors.is_empty(), "county has fixture props");
         for anchor in &game.prop_anchors {
@@ -4915,9 +5049,12 @@ mod tests {
                     let center = Vec3::new(pivot.x + dx as f32, pivot.y + dy as f32, pivot.z);
                     let query = Aabb3::new(center - Vec3::splat(0.25), center + Vec3::splat(0.25));
                     if query.intersects(collider) {
-                        assert!(
-                            prop_collider_may_hit(anchor, def, query),
-                            "reject dropped overlapping fixture {:?} at ({dx}, {dy})",
+                        let mut hits = Vec::new();
+                        game.prop_colliders_in(query, &mut hits);
+                        assert_eq!(
+                            hits.iter().filter(|hit| hit.bounds == collider).count(),
+                            1,
+                            "fixture {:?} at ({dx}, {dy}) was missed or duplicated",
                             anchor.id
                         );
                     }
