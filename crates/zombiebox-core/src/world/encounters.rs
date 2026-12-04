@@ -9,6 +9,7 @@ use crate::spatial::{MoveParams, Vec2};
 
 const ROAD_PACK_REVISION: u64 = 1;
 const SAFE_DISTANCE: u32 = 20;
+pub(crate) const COUNTY_ROAD_ENCOUNTER_COUNT: usize = 3;
 const LEG_SAMPLES: usize = 12;
 const WAYPOINT_STEP: usize = 2;
 const ROAM_DISTANCE: u16 = 96;
@@ -19,6 +20,16 @@ pub(crate) fn road_pack_route(
     world: &World,
     start: Position,
     reserved: &[Position],
+) -> Option<Vec<Position>> {
+    road_encounter_route(world, start, reserved, SAFE_DISTANCE, ROAD_PACK_REVISION)
+}
+
+pub(crate) fn road_encounter_route(
+    world: &World,
+    start: Position,
+    reserved: &[Position],
+    safe_distance: u32,
+    salt: u64,
 ) -> Option<Vec<Position>> {
     let town = world.town_plan()?;
     let mut best = None;
@@ -65,7 +76,7 @@ pub(crate) fn road_pack_route(
             let junction_index = path.len() - 1;
             path.extend_from_slice(&branch_leg[1..]);
             if path.iter().any(|&p| {
-                start.distance(p) < SAFE_DISTANCE
+                start.distance(p) < safe_distance
                     || reserved.iter().any(|q| p.distance(*q) <= 1)
                     || !open_road(world, p)
             }) || path
@@ -76,25 +87,67 @@ pub(crate) fn road_pack_route(
             }
 
             let distance = path.iter().map(|&p| p.distance(start)).min().unwrap();
-            let tie = mix64(
-                world.seed() ^ ROAD_PACK_REVISION ^ ((junction.road as u64) << 1) ^ leg_direction,
-            );
+            let tie = mix64(world.seed() ^ salt ^ ((junction.road as u64) << 1) ^ leg_direction);
             let rank = (distance / 8, tie, junction.road, leg_direction);
             if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
-                let last = path.len() - 1;
-                let mut route: Vec<_> = (0..=last)
-                    .filter(|&i| i % WAYPOINT_STEP == 0 || i == junction_index || i == last)
-                    .map(|i| path[i])
-                    .collect();
-                let leg_len = route.len();
-                route.extend_from_within(1..leg_len - 1);
-                route[leg_len..].reverse();
-                best = Some((rank, route));
+                best = Some((rank, out_and_back(&path, Some(junction_index))));
             }
         }
     }
 
     best.map(|(_, route)| route)
+}
+
+/// A road leg away from junctions, for regions with few usable intersections.
+pub(crate) fn linear_road_encounter_route(
+    world: &World,
+    start: Position,
+    reserved: &[Position],
+    safe_distance: u32,
+    salt: u64,
+) -> Option<Vec<Position>> {
+    const SAMPLES: usize = 18;
+    let blocked: HashSet<_> = reserved
+        .iter()
+        .flat_map(|&pos| std::iter::once(pos).chain(road_neighbors(pos)))
+        .collect();
+    let mut best = None;
+    for (road_index, road) in world.town_plan()?.roads.iter().enumerate() {
+        for (offset, path) in road.centerline.windows(SAMPLES).enumerate().step_by(3) {
+            if path
+                .iter()
+                .any(|p| start.distance(*p) < safe_distance || blocked.contains(p))
+            {
+                continue;
+            }
+            let distance = path.iter().map(|&p| p.distance(start)).min().unwrap();
+            let tie =
+                mix64(world.seed() ^ salt ^ (road_index as u64).rotate_left(19) ^ offset as u64);
+            let rank = (distance / 8, tie, road_index, offset);
+            if best.as_ref().is_some_and(|(previous, _)| rank >= *previous)
+                || path.iter().any(|&p| !open_road(world, p))
+                || path
+                    .windows(2)
+                    .any(|pair| !connected_road_step(world, pair[0], pair[1]))
+            {
+                continue;
+            }
+            best = Some((rank, out_and_back(path, None)));
+        }
+    }
+    best.map(|(_, route)| route)
+}
+
+fn out_and_back(path: &[Position], junction: Option<usize>) -> Vec<Position> {
+    let last = path.len() - 1;
+    let mut route: Vec<_> = (0..=last)
+        .filter(|&i| i % WAYPOINT_STEP == 0 || Some(i) == junction || i == last)
+        .map(|i| path[i])
+        .collect();
+    let leg_len = route.len();
+    route.extend_from_within(1..leg_len - 1);
+    route[leg_len..].reverse();
+    route
 }
 
 /// Extend the outbound leg of a local circuit along the existing road surface.
@@ -104,6 +157,16 @@ pub(crate) fn extend_road_pack_route(
     world: &World,
     route: &mut Vec<Position>,
     reserved: impl IntoIterator<Item = Position>,
+) {
+    extend_road_encounter_route(world, route, reserved, ROAM_DISTANCE, |_| true);
+}
+
+pub(crate) fn extend_road_encounter_route(
+    world: &World,
+    route: &mut Vec<Position>,
+    reserved: impl IntoIterator<Item = Position>,
+    distance: u16,
+    permitted: impl Fn(Position) -> bool,
 ) {
     let leg_len = route.len() / 2 + 1;
     let start = route[leg_len - 1];
@@ -117,7 +180,7 @@ pub(crate) fn extend_road_pack_route(
     blocked.extend(route[..leg_len - 1].iter().copied());
 
     let mut best = (0, 0, start);
-    let previous = search_road_tiles(world, start, &blocked, ROAM_DISTANCE, |next| {
+    let previous = search_road_tiles(world, start, &blocked, distance, &permitted, |next| {
         let x = next.x - start.x;
         let y = next.y - start.y;
         let forward = x * heading.0 + y * heading.1;
@@ -141,7 +204,7 @@ pub(crate) fn extend_road_pack_route(
     let mut blocked = reserved;
     blocked.extend(route.iter().skip(1).copied());
     let home = route[0];
-    let return_path = search_road_tiles(world, home, &blocked, ROAM_DISTANCE * 2, |_| {});
+    let return_path = search_road_tiles(world, home, &blocked, distance * 2, &permitted, |_| {});
     if let Some((turn, first_return)) =
         route
             .iter()
@@ -179,6 +242,7 @@ fn search_road_tiles(
     start: Position,
     blocked: &HashSet<Position>,
     max_distance: u16,
+    permitted: &impl Fn(Position) -> bool,
     mut visit: impl FnMut(Position),
 ) -> HashMap<Position, Position> {
     let mut previous = HashMap::from([(start, start)]);
@@ -189,6 +253,7 @@ fn search_road_tiles(
         }
         for next in road_neighbors(pos) {
             if blocked.contains(&next)
+                || !permitted(next)
                 || previous.contains_key(&next)
                 || !open_road(world, next)
                 || !walkable_grade(world, pos, next)

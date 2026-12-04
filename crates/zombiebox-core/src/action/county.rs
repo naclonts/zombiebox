@@ -298,6 +298,7 @@ pub struct CountyStage {
     visibility_key: Option<(i32, i32, Floor, u64)>,
     terrain_version: u64,
     pending_collapses: Vec<Tile3D>,
+    mech_roof_openings: HashSet<Tile3D>,
     starter_open_door: Option<Position>,
     suppress_ambient_monsters: bool,
     next_monster_id: u64,
@@ -363,6 +364,7 @@ impl CountyStage {
             visibility_key: None,
             terrain_version: 1,
             pending_collapses: Vec::new(),
+            mech_roof_openings: HashSet::new(),
             starter_open_door: None,
             suppress_ambient_monsters,
             // Generated infected use the low ID range; reserve the high range for runtime spawns.
@@ -3179,6 +3181,61 @@ impl CountyStage {
         &self.all_buildings
     }
 
+    pub(super) fn clear_mech_window(&mut self, tile: Tile3D) {
+        if let Some(cell) = self.cell_mut_world(tile)
+            && cell.kind == TileKind::BrokenWindow
+        {
+            cell.set_kind(TileKind::Rubble, Material::None);
+            self.mark_chunk_dirty(tile.pos());
+            self.terrain_version += 1;
+        }
+    }
+
+    pub(super) fn mech_roof_open_at(&self, tile: Tile3D) -> bool {
+        self.mech_roof_openings.contains(&tile)
+    }
+
+    pub(super) fn clear_mech_overhang(
+        &mut self,
+        building_id: BuildingId,
+        at: Vec2,
+        direction: Vec2,
+        floor: Floor,
+        is_roof: bool,
+    ) {
+        let center = at + direction * 0.45;
+        let origin = Tile3D::from_vec2(center, if is_roof { floor.saturating_sub(1) } else { floor });
+        let mut changed = false;
+        for y in -2..=2 {
+            for x in -2..=2 {
+                let tile = Tile3D::new(origin.x + x, origin.y + y, origin.floor);
+                if tile.center().distance(center) > 1.4
+                    || !self.in_window(tile.pos())
+                    || !self.cell_at_world(tile).is_some_and(|cell| {
+                        cell.building_id == building_id && cell.surface != Surface::Air
+                    })
+                {
+                    continue;
+                }
+                if is_roof {
+                    if !self.mech_roof_openings.insert(tile) {
+                        continue;
+                    }
+                    self.pending_collapses.push(tile);
+                } else if tile.floor > 0 {
+                    self.collapse_stack_from(tile.x, tile.y, tile.floor, 0);
+                } else {
+                    continue;
+                }
+                self.mark_chunk_dirty(tile.pos());
+                changed = true;
+            }
+        }
+        if changed {
+            self.terrain_version += 1;
+        }
+    }
+
     fn clear_collapsed_cell(
         &mut self,
         wx: i32,
@@ -3238,6 +3295,10 @@ impl SpatialStageSource for CountyStage {
 
     fn playable_bounds(&self) -> (Position, Position) {
         self.playable_bounds()
+    }
+
+    fn roof_open_at(&self, tile: Tile3D) -> bool {
+        self.mech_roof_open_at(tile)
     }
 
     fn spatial_cell(&self, tile: Tile3D) -> Option<SpatialCell> {

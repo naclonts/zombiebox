@@ -9,8 +9,9 @@ use crate::{
 };
 use glam::Vec3;
 use zombiebox_core::{
-    ActionEvent, ActionGame, FLOOR_H, Floor, MaterialCategory, MotorcyclePhase, ProjectileKind,
-    ScavengerCueKind, TileVisibility, Vec2 as SimVec2, Vec3 as SimVec3, VehicleView, Weapon,
+    ActionEvent, ActionGame, FLOOR_H, Floor, MaterialCategory, MechWeapon, MotorcyclePhase,
+    ProjectileKind, ScavengerCueKind, TileVisibility, Vec2 as SimVec2, Vec3 as SimVec3,
+    VehicleView, Weapon,
 };
 
 #[derive(Clone, Copy)]
@@ -131,7 +132,7 @@ impl Effects {
         Self::default()
     }
     pub fn prepare(&mut self, frame: &FrameSnapshot, dt: f32) -> MeshBuffer {
-        self.prepare_with_muzzles(frame, dt, None, &[], None)
+        self.prepare_with_muzzles(frame, dt, None, &[], &[], None)
     }
     pub(crate) fn prepare_with_muzzles(
         &mut self,
@@ -139,6 +140,7 @@ impl Effects {
         dt: f32,
         muzzle: Option<MuzzlePose>,
         scavenger_muzzles: &[(u64, MuzzlePose)],
+        mech_muzzles: &[(u64, MuzzlePose)],
         game: Option<&ActionGame>,
     ) -> MeshBuffer {
         let dt = if dt.is_finite() {
@@ -260,6 +262,13 @@ impl Effects {
                 ActionEvent::Flame { from, to, floor }
                 | ActionEvent::ScavengerFlame {
                     from, to, floor, ..
+                }
+                | ActionEvent::MechShot {
+                    weapon: MechWeapon::Flamethrower,
+                    from,
+                    to,
+                    floor,
+                    ..
                 } => {
                     // Each emitter uses its own posed socket, never the player socket.
                     let socket = match *event {
@@ -270,6 +279,11 @@ impl Effects {
                                 .find(|(key, _)| *key == id)
                                 .map(|(_, p)| p.pos)
                         }),
+                        ActionEvent::MechShot { id, .. } => mech_muzzles
+                            .iter()
+                            .find(|(key, _)| *key == id)
+                            .map(|(_, pose)| pose.pos)
+                            .filter(|p| (to - *p).dot(to - from) > 0.01),
                         _ => None,
                     };
                     let from = socket
@@ -291,6 +305,24 @@ impl Effects {
                             molten: false,
                         });
                     }
+                }
+                ActionEvent::MechShot {
+                    id,
+                    weapon: MechWeapon::Gatling,
+                    from,
+                    floor,
+                    ..
+                } => {
+                    let pose = mech_muzzles
+                        .iter()
+                        .find(|(key, _)| *key == id)
+                        .map(|(_, pose)| *pose);
+                    recent_shots.push(RecentShot {
+                        sim_muzzle: from,
+                        weapon: Weapon::AssaultRifle,
+                        floor,
+                        pose,
+                    });
                 }
                 ActionEvent::ThermalReaction { at, pos, melted } => {
                     self.flames.push(Flame {
@@ -396,6 +428,7 @@ impl Effects {
                     }
                 }
                 ActionEvent::RocketBlast { at, floor, radius }
+                | ActionEvent::MechBlast { at, floor, radius, .. }
                 | ActionEvent::FuelPumpBlast { at, floor, radius } => self.blasts.push(Blast {
                     at,
                     floor,
@@ -1892,7 +1925,8 @@ mod tests {
                 floor: 0,
                 radius: 2.4,
             }];
-            let mesh = Effects::new().prepare_with_muzzles(&frame, 0.0, None, &[], Some(&game));
+            let mesh =
+                Effects::new().prepare_with_muzzles(&frame, 0.0, None, &[], &[], Some(&game));
             assert_eq!(!mesh.is_empty(), visible);
         }
     }
@@ -1961,6 +1995,7 @@ mod tests {
                 forward: SimVec3::X,
                 is_first_person: false,
             }),
+            &[],
             &[],
             None,
         );
@@ -2135,7 +2170,7 @@ mod tests {
             },
         ];
         let mut effects = Effects::new();
-        let shot_mesh = effects.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], None);
+        let shot_mesh = effects.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], &[], None);
         shot_mesh.validate().unwrap();
         assert_eq!(effects.traces.len(), 1);
         assert_eq!(effects.traces[0].from, posed.pos);
@@ -2146,7 +2181,7 @@ mod tests {
 
         // After one 60fps frame, the tracer tail is already well ahead of the muzzle.
         frame.events.clear();
-        let next = effects.prepare_with_muzzles(&frame, 1.0 / 60.0, Some(posed), &[], None);
+        let next = effects.prepare_with_muzzles(&frame, 1.0 / 60.0, Some(posed), &[], &[], None);
         next.validate().unwrap();
         let trace = effects.traces[0];
         let raw_head = (trace.age + TRACER_INITIAL_ADVANCE) * trace.speed;
@@ -2173,7 +2208,7 @@ mod tests {
             },
         ];
         let mut close_fx = Effects::new();
-        let close_mesh = close_fx.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], None);
+        let close_mesh = close_fx.prepare_with_muzzles(&frame, 0.0, Some(posed), &[], &[], None);
         close_mesh.validate().unwrap();
         assert_eq!(close_fx.traces.len(), 1);
         let dir = close_fx.traces[0].to - close_fx.traces[0].from;
@@ -2208,7 +2243,7 @@ mod tests {
             dir: SimVec3::X,
         }];
         let mut fp_fx = Effects::new();
-        let fp_mesh = fp_fx.prepare_with_muzzles(&frame, 0.0, Some(fp_muzzle), &[], None);
+        let fp_mesh = fp_fx.prepare_with_muzzles(&frame, 0.0, Some(fp_muzzle), &[], &[], None);
         fp_mesh.validate().unwrap();
         assert!(
             fp_mesh
@@ -2261,7 +2296,7 @@ mod tests {
         ];
         let mut multi_fx = Effects::new();
         let multi_mesh =
-            multi_fx.prepare_with_muzzles(&frame, 0.0, Some(shooter_muzzle), &[], None);
+            multi_fx.prepare_with_muzzles(&frame, 0.0, Some(shooter_muzzle), &[], &[], None);
         multi_mesh.validate().unwrap();
         assert_eq!(multi_fx.traces.len(), 2);
         for trace in &multi_fx.traces {

@@ -87,6 +87,8 @@ fn human_replans_in_execution_order_in_seed_42() {
 #[test]
 fn seed_42_live_action_squad_trip() {
     let mut game = crate::action::ActionGame::county(42);
+    // Hold the conditions for the full expedition so mech combat cannot end the run early.
+    game.mechs = Default::default();
     let crate::action::Stage::County(stage) = &game.stage else {
         unreachable!()
     };

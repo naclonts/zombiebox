@@ -4,7 +4,7 @@ use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
 use crate::action::groups::{GroupId, GroupMovement, GroupRoster, PatrolCursor};
 use crate::action::{DT, MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
-use crate::world::encounters::{extend_road_pack_route, road_pack_route};
+use crate::world::encounters::{COUNTY_ROAD_ENCOUNTER_COUNT, extend_road_pack_route, road_pack_route};
 use crate::{Position, World};
 
 // Generated chunk IDs use bits 0..62. Keep named road packs in the reserved
@@ -14,7 +14,6 @@ const PACK_ID_PREFIX: u64 = (1 << 63) | (1 << 60); // 1001
 const EXTRA_PACK_ID_PREFIX: u64 = (1 << 63) | (2 << 60); // 1010
 const PACK_ID_MASK: u64 = 15 << 60;
 const ARRIVAL_RADIUS: f32 = 0.55;
-const COUNTY_PACK_COUNT: usize = 3;
 const ROAMING_PERCENT: usize = 60;
 
 #[cfg(test)]
@@ -46,6 +45,10 @@ enum MemberLocation {
 }
 
 impl CountyStage {
+    pub(in crate::action) fn road_pack_routes(&self) -> impl Iterator<Item = &[Tile3D]> {
+        self.road_packs.iter().map(|pack| pack.route.as_slice())
+    }
+
     /// Install a sparse, deterministic set of independent road encounters.
     /// Route selection is repeated with prior route tiles reserved, so each
     /// successful pack gets a distinct connected circuit when the county has
@@ -59,7 +62,7 @@ impl CountyStage {
     ) {
         let mut blocked = reserved.to_vec();
         let mut routes = Vec::new();
-        for _ in 0..COUNTY_PACK_COUNT {
+        for _ in 0..COUNTY_ROAD_ENCOUNTER_COUNT {
             let Some(route) = road_pack_route(world, start, &blocked) else {
                 break;
             };
@@ -469,7 +472,7 @@ mod tests {
         let Stage::County(county) = &game.stage else {
             panic!("expected county")
         };
-        assert_eq!(county.road_packs.len(), COUNTY_PACK_COUNT);
+        assert_eq!(county.road_packs.len(), COUNTY_ROAD_ENCOUNTER_COUNT);
         for pack in &county.road_packs {
             let begin = pack.route[0];
             let end = pack

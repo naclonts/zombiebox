@@ -23,7 +23,7 @@ pub use action::{
     FloorTransition, FortBlueprint, FortCacheSpec, FortDialogue, FortGate, FortLayout, FortPostRole,
     FortPostSpec, InteractPrompt, Inventory, KEEP_OFFSET, KEEP_SIZE, LightKind, LightSourceView,
     LookInput, MAX_BUILDING_WINGS, MAX_CONCURRENT_SIEGE_MONSTERS, MAX_COUNTY_FLOORS, MIN_GLOW_HEAT,
-    MIN_REACTIVE_HEAT, Material, MaterialCategory, MonsterId, MonsterKind, MonsterSpec,
+    MIN_REACTIVE_HEAT, Material, MaterialCategory, MechView, MechWeapon, MonsterId, MonsterKind, MonsterSpec,
     MonsterView, MotorcycleCrashKind, MotorcycleInput, MotorcyclePhase, MotorcycleView, MountedHud,
     NUM_FLOORS, NoiseEvent, NoiseKind, ObjectiveKind, PLAYER_HEIGHT, PLAYER_MAX_HEALTH,
     PLAYER_RADIUS, PLAYER_SHAPE, PlayerRenderState, Pose, ProjectileId, ProjectileKind,

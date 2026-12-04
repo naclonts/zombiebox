@@ -527,6 +527,17 @@ impl Monster {
 /// Apply damage, knockback, and hitstun to a monster.
 /// Returns `true` iff a `Bloater` was killed explosively (or hit explosively while swelling)
 /// and requires an immediate chain detonation via [`detonate_bloater`].
+pub(super) fn retaliate_against_mech(monster: &mut Monster, id: u64, from: Vec2) {
+    if monster.is_targetable() {
+        monster.target = ActorId::Mech(id);
+        monster.state = AwarenessState::Alert {
+            last_seen: Tile3D::from_vec2(from, monster.floor),
+            lose_sight_ticks: 0,
+        };
+        monster.invalidate_path();
+    }
+}
+
 pub fn damage_monster(
     monster: &mut Monster,
     damage: u8,
@@ -1798,7 +1809,8 @@ impl AiSystem {
                     .chain(self.human_targets.iter().copied())
                     .filter(|target| {
                         (!is_attacking || target.id == monster.target)
-                            && Faction::Infected.hostile_to(target.id.faction())
+                            && (Faction::Infected.hostile_to(target.id.faction())
+                                || matches!(target.id, ActorId::Mech(_)) && target.id == monster.target)
                             && can_see_target(
                                 world,
                                 monster,
@@ -2398,7 +2410,7 @@ fn prepare_attack(
         // Melee requires vertical overlap, horizontal reach, and clear chest-height line of sight.
         if (monster_foot.z - target_foot.z).abs() > 0.78
             || monster.pos.distance(target_pose.position)
-                > spec.attack_range + target.shape.radius * 0.25
+                > spec.attack_range + target.shape.radius * if matches!(target.id, ActorId::Mech(_)) { 0.55 } else { 0.25 }
         {
             return false;
         }
@@ -2571,11 +2583,16 @@ fn step_monster_attack(
                     };
                     let chest = monster_foot + Vec3::Z * WEAPON_MUZZLE_HEIGHT;
                     if (monster_foot.z - target_foot.z).abs() <= 0.78
-                        && distance <= range
+                        && distance <= range + if matches!(target.id, ActorId::Mech(_)) { target.shape.radius * 0.45 } else { 0.0 }
                         && (radial || distance <= 0.55 || direction.dot(aim_dir) >= 0.0)
                         && line_of_sight(world, chest, target.chest())
                     {
-                        SurvivorDamage {
+                        if let ActorId::Mech(id) = target.id {
+                            events.push(ActionEvent::MechHurt {
+                                id, damage: spec.attack_damage, source: Some(monster.id),
+                            });
+                        } else {
+                            SurvivorDamage {
                             health: player_health,
                             iframes: player_iframes,
                             knockback: player_knockback,
@@ -2588,7 +2605,8 @@ fn step_monster_attack(
                             direction * spec.attack_knockback,
                             true,
                             events,
-                        );
+                            );
+                        }
                     }
                 }
             }
