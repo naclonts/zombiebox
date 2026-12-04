@@ -42,12 +42,13 @@ pub use spatial::{
     QueryFilter, Ray3, SLAB_THICKNESS, STAIR_RAILING_HEIGHT, STAIR_RAILING_THICKNESS,
     STAIR_SLAB_TRIM, SpatialWorld, StairCellInfo, StairGeometry, StairWallBox, SupportId,
     SupportSurface, SurfaceQuad, TERRAIN_GRID_SIDE, TerrainGrid, TerrainSample, TerrainTriangle,
-    Vec2, Vec3, WALL_HALF_THICKNESS, WALL_HEIGHT, WALL_THICKNESS, WATER_SURFACE_Z, WINDOW_LINTEL_Z,
-    WINDOW_SILL_HEIGHT, WorldSpatialView, floor_elevation, move_kinematic_with_horizontal_vel,
-    raycast_world, resolve_actor_support, resolve_stair_geometry_with, resolve_tile_support,
-    sample_quad_00_11, select_grounded_support, semantic_floor_for_body, should_trim_stair_slab,
-    sphere_cast_world, stair_enclosure_boxes, stairwell_railing_boxes, step_kinematic_body,
-    support_normal_at, sweep_airborne_support, world_to_tile_coord,
+    Vec2, Vec3, WALL_HALF_THICKNESS, WALL_HEIGHT, WALL_THICKNESS, WATER_SURFACE_Z,
+    WINDOW_HALF_WIDTH, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, WorldSpatialView, floor_elevation,
+    move_kinematic_with_horizontal_vel, raycast_world, resolve_actor_support,
+    resolve_stair_geometry_with, resolve_tile_support, sample_quad_00_11, select_grounded_support,
+    semantic_floor_for_body, should_trim_stair_slab, sphere_cast_world, stair_enclosure_boxes,
+    stairwell_railing_boxes, step_kinematic_body, support_normal_at, sweep_airborne_support,
+    world_to_tile_coord,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};

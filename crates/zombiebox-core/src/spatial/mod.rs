@@ -51,6 +51,9 @@ pub const WINDOW_SILL_HEIGHT: f32 = 0.38;
 /// Window lintel bottom offset above floor `z` (aperture spans `[0.38, 1.02]`).
 pub const WINDOW_LINTEL_Z: f32 = 1.02;
 
+/// Half the clear window width measured from the center of the wall tile.
+pub const WINDOW_HALF_WIDTH: f32 = 0.41;
+
 /// Clear doorway opening height above floor `z` (`1.15 > Bloater height 1.12`).
 pub const DOOR_OPENING_HEIGHT: f32 = 1.15;
 

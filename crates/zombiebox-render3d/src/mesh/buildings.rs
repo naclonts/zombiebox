@@ -8,8 +8,9 @@ use glam::Vec3;
 use zombiebox_core::{
     CHUNK_SIZE, DOOR_OPENING_HEIGHT, FLOOR_H, Position, SLAB_THICKNESS, StairCellInfo,
     StairGeometry, StairSegment, StairWallBox, Surface, Tile3D, TileKind, WALL_HALF_THICKNESS,
-    WALL_HEIGHT, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, WallOrientation, resolve_stair_geometry_with,
-    should_trim_stair_slab, stair_enclosure_boxes, stairwell_railing_boxes,
+    WALL_HEIGHT, WINDOW_HALF_WIDTH, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, WallOrientation,
+    resolve_stair_geometry_with, should_trim_stair_slab, stair_enclosure_boxes,
+    stairwell_railing_boxes,
 };
 
 fn cell(s: &ChunkSnapshot, p: Position, f: u8) -> Option<&FloorCellSnapshot> {
@@ -559,7 +560,6 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                 let wallmeta = meta(GeometryTag::WallLower, f, slot);
                 let floormeta = meta(GeometryTag::InteriorFloor, f, slot);
                 let roofmeta = meta(GeometryTag::Roof, f + 1, slot);
-                let openingmeta = meta(GeometryTag::DoorOrWindow, f, slot);
                 let (mut x0, mut x1, mut y0, mut y1) = footprint(s, p, f, c.building_id as u32);
                 if f > 0 && !matches!(c.kind, TileKind::StairsDown | TileKind::StairsBoth) {
                     for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
@@ -877,7 +877,7 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                             palette.trim.to_array(),
                             wallmeta,
                         );
-                        for (a, b) in [(-0.5, -0.38), (0.38, 0.5)] {
+                        for (a, b) in [(-0.5, -WINDOW_HALF_WIDTH), (WINDOW_HALF_WIDTH, 0.5)] {
                             part(
                                 a,
                                 b,
@@ -888,14 +888,30 @@ pub(crate) fn build_chunk_building_shell(s: &ChunkSnapshot) -> MeshBuffer {
                             )
                         }
                         if c.kind == TileKind::Window {
-                            part(
-                                -0.38,
-                                0.38,
-                                z + WINDOW_SILL_HEIGHT,
-                                z + WINDOW_LINTEL_Z,
-                                [0.37, 0.57, 0.60, 1.0],
-                                openingmeta,
-                            )
+                            let sill = Vec3::new(x, z + WINDOW_SILL_HEIGHT, y);
+                            let width = if along_y { Vec3::Z } else { Vec3::X } * WINDOW_HALF_WIDTH;
+                            let height = Vec3::Y * (WINDOW_LINTEL_Z - WINDOW_SILL_HEIGHT);
+                            let left = sill - width;
+                            let right = sill + width;
+                            let glass = [0.37, 0.57, 0.60, 0.22];
+                            let glassmeta = meta(GeometryTag::WindowGlass, f, slot);
+                            // Two windings on one plane so each view sees a single layer of tint.
+                            out.push_quad(
+                                left,
+                                right,
+                                right + height,
+                                left + height,
+                                glass,
+                                glassmeta,
+                            );
+                            out.push_quad(
+                                right,
+                                left,
+                                left + height,
+                                right + height,
+                                glass,
+                                glassmeta,
+                            );
                         }
                     }
                     _ => {}

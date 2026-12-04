@@ -12,6 +12,8 @@ First Person is the default on foot. Isometric, overhead, orbit, and chase remai
 
 For visual changes, use Birch Street (and, as new regions and vehicles land, representative procedural district and road scenes from a fixed reference seed) as review scenes. During movement, riding, and combat, the player should be able to pick out the survivor, threats, entrances, loot, and hazards at a glance. Check substantial rendering changes on a modest physical Android handset and record the device and frame pacing during movement, aiming, repeated shots, and high-speed travel. Responsive touch input and smooth action are part of the target. [Device criteria](architecture.md#first-device-decision)
 
+Intact windows use lightly tinted translucent glass with narrow solid sides. In Birch Street and a seed `42` county building, look through intact panes from both sides, then break one and check that the tint disappears.
+
 ## Current build
 
 - [x] **Android first.** The native app runs offline in landscape and can be built as a sideloadable APK. The browser build remains available for playtesting. [Project README](../README.md) · [Android guide](../apps/mobile/README.md)

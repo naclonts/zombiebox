@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::coords::{ChunkCoord, RenderAabb};
-use crate::mesh::{MeshBuffer, VertexMeta, WorldVertex, zombie_asset::SkinnedZombieMesh};
+use crate::mesh::{
+    GeometryTag, MeshBuffer, VertexMeta, WorldVertex, zombie_asset::SkinnedZombieMesh,
+};
 
 /// 96-byte per-instance payload (`@location(4..=9)`).
 #[repr(C)]
@@ -326,6 +328,7 @@ pub struct ChunkGpuSlot {
     pub aabb: RenderAabb,
     pub gpu_mesh: Option<GpuMesh>,
     pub(super) sections: Vec<ChunkMeshSection>,
+    pub(super) glass_sections: Vec<ChunkMeshSection>,
     pub instance_buffer: wgpu::Buffer,
 }
 
@@ -354,43 +357,54 @@ pub(super) struct ChunkMeshSection {
     pub indices: Range<u32>,
 }
 
-fn partition_chunk_mesh(mesh: &mut MeshBuffer, anchor: Vec3) -> Vec<ChunkMeshSection> {
+fn partition_chunk_mesh(
+    mesh: &mut MeshBuffer,
+    anchor: Vec3,
+) -> (Vec<ChunkMeshSection>, Vec<ChunkMeshSection>) {
     // Smaller bounds let the view and light frusta reject off-screen geometry
     // in a chunk that straddles a frustum plane. Keep one GPU buffer per chunk.
     const SECTIONS_PER_AXIS: usize = 4;
     const SECTION_SIZE: f32 = zombiebox_core::CHUNK_SIZE as f32 / SECTIONS_PER_AXIS as f32;
-    let mut bins: [_; SECTIONS_PER_AXIS * SECTIONS_PER_AXIS] = std::array::from_fn(|_| {
-        (
-            Vec::new(),
-            Vec3::splat(f32::INFINITY),
-            Vec3::splat(f32::NEG_INFINITY),
-        )
+    const BIN_COUNT: usize = SECTIONS_PER_AXIS * SECTIONS_PER_AXIS;
+    let mut bins: [[_; BIN_COUNT]; 2] = std::array::from_fn(|_| {
+        std::array::from_fn(|_| {
+            (
+                Vec::new(),
+                Vec3::splat(f32::INFINITY),
+                Vec3::splat(f32::NEG_INFINITY),
+            )
+        })
     });
     let section_at = |v: f32| (((v + 0.5) / SECTION_SIZE) as usize).min(SECTIONS_PER_AXIS - 1);
     for triangle in mesh.indices.chunks_exact(3) {
         let [a, b, c] =
             std::array::from_fn(|i| Vec3::from(mesh.vertices[triangle[i] as usize].position));
         let center = (a + b + c) / 3.0;
-        let (indices, min, max) =
-            &mut bins[section_at(center.z) * SECTIONS_PER_AXIS + section_at(center.x)];
+        let glass =
+            mesh.vertices[triangle[0] as usize].unpacked_meta().tag == GeometryTag::WindowGlass;
+        let (indices, min, max) = &mut bins[usize::from(glass)]
+            [section_at(center.z) * SECTIONS_PER_AXIS + section_at(center.x)];
         indices.extend_from_slice(triangle);
         *min = min.min(a.min(b).min(c));
         *max = max.max(a.max(b).max(c));
     }
     mesh.indices.clear();
-    let mut sections = Vec::new();
-    for (indices, min, max) in bins {
-        if indices.is_empty() {
-            continue;
+    let [opaque, glass] = bins.map(|bins| {
+        let mut sections = Vec::new();
+        for (indices, min, max) in bins {
+            if indices.is_empty() {
+                continue;
+            }
+            let start = mesh.indices.len() as u32;
+            mesh.indices.extend(indices);
+            sections.push(ChunkMeshSection {
+                bounds: RenderAabb::new(min + anchor, max + anchor),
+                indices: start..mesh.indices.len() as u32,
+            });
         }
-        let start = mesh.indices.len() as u32;
-        mesh.indices.extend(indices);
-        sections.push(ChunkMeshSection {
-            bounds: RenderAabb::new(min + anchor, max + anchor),
-            indices: start..mesh.indices.len() as u32,
-        });
-    }
-    sections
+        sections
+    });
+    (opaque, glass)
 }
 
 #[derive(Debug, Default)]
@@ -446,7 +460,7 @@ impl ChunkMeshPool {
             vertex.position[2] -= anchor.y as f32;
         }
         let anchor = Vec3::new(anchor.x as f32, 0.0, anchor.y as f32);
-        let sections = partition_chunk_mesh(&mut local_mesh, anchor);
+        let (sections, glass_sections) = partition_chunk_mesh(&mut local_mesh, anchor);
         let gpu_mesh = GpuMesh::upload(
             device,
             &format!("chunk_{}_{}", coord.cx, coord.cy),
@@ -467,6 +481,7 @@ impl ChunkMeshPool {
                 aabb,
                 gpu_mesh,
                 sections,
+                glass_sections,
                 instance_buffer,
             },
         );

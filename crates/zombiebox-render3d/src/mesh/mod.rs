@@ -47,6 +47,7 @@ pub enum GeometryTag {
     Actor = 10,
     Effect = 11,
     Stair = 12,
+    WindowGlass = 13,
 }
 
 impl GeometryTag {
@@ -66,6 +67,7 @@ impl GeometryTag {
             10 => Self::Actor,
             11 => Self::Effect,
             12 => Self::Stair,
+            13 => Self::WindowGlass,
             _ => Self::Prop,
         }
     }
@@ -701,6 +703,7 @@ mod tests {
             GeometryTag::WallLower,
             GeometryTag::WallUpper,
             GeometryTag::DoorOrWindow,
+            GeometryTag::WindowGlass,
             GeometryTag::Roof,
             GeometryTag::Prop,
             GeometryTag::Actor,

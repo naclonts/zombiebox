@@ -3,9 +3,9 @@
 use glam::{Mat4, UVec2, Vec3};
 
 use super::buffers::{
-    ChunkMeshPool, GpuMesh, InstanceBatch, InstanceRaw, PreparedInstanceBatch, PrototypeMeshId,
-    SkinnedActorDraw, SkinnedGpuMesh, SkinnedPrototypeMeshId, instance_raw_layout,
-    skinned_vertex_layout, world_vertex_layout,
+    ChunkGpuSlot, ChunkMeshPool, ChunkMeshSection, GpuMesh, InstanceBatch, InstanceRaw,
+    PreparedInstanceBatch, PrototypeMeshId, SkinnedActorDraw, SkinnedGpuMesh,
+    SkinnedPrototypeMeshId, instance_raw_layout, skinned_vertex_layout, world_vertex_layout,
 };
 use super::instance_buffer::DynamicInstanceBuffer;
 use super::offscreen::download_texture_rgba8;
@@ -885,10 +885,11 @@ impl GpuRenderer {
         )
     }
 
-    fn draw_chunks(
-        &self,
+    fn draw_chunks<'a>(
+        &'a self,
         pass: &mut wgpu::RenderPass<'_>,
         camera: &CameraFrame,
+        glass: &mut Vec<(&'a ChunkGpuSlot, &'a GpuMesh, &'a ChunkMeshSection)>,
     ) -> (u32, u32, u64) {
         let mut drawn = 0;
         let mut culled = 0;
@@ -904,8 +905,15 @@ impl GpuRenderer {
             let Some(mesh) = &slot.gpu_mesh else {
                 continue;
             };
-            let ranges =
-                slot.visible_ranges(self.config.frustum_cull_chunks.then_some(&camera.frustum));
+            let frustum = self.config.frustum_cull_chunks.then_some(&camera.frustum);
+            let ranges = slot.visible_ranges(frustum);
+            let previous_glass_count = glass.len();
+            glass.extend(
+                slot.glass_sections
+                    .iter()
+                    .filter(|section| frustum.is_none_or(|f| f.intersects_aabb(section.bounds)))
+                    .map(|section| (slot, mesh, section)),
+            );
             let mut bound = false;
             for range in ranges {
                 if !bound {
@@ -917,10 +925,38 @@ impl GpuRenderer {
                 triangles += u64::from((range.end - range.start) / 3);
                 pass.draw_indexed(range, 0, 0..1);
             }
-            drawn += u32::from(bound);
-            culled += u32::from(!bound);
+            let visible = bound || glass.len() > previous_glass_count;
+            drawn += u32::from(visible);
+            culled += u32::from(!visible);
         }
         (drawn, culled, triangles)
+    }
+
+    fn draw_window_glass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &CameraFrame,
+        glass: &mut [(&ChunkGpuSlot, &GpuMesh, &ChunkMeshSection)],
+    ) -> u64 {
+        if glass.is_empty() {
+            return 0;
+        }
+        // Use the same depth test and alpha blending as transient effects.
+        // Draw distant sections first so nearby panes tint the scene behind them.
+        let depth =
+            |section: &ChunkMeshSection| (section.bounds.center() - camera.eye).dot(camera.forward);
+        glass.sort_by(|a, b| depth(b.2).total_cmp(&depth(a.2)));
+        pass.set_pipeline(&self.effects_pipeline);
+        pass.set_bind_group(0, &self.world_bind_group, &[]);
+        let mut triangles = 0;
+        for &(slot, mesh, section) in glass.iter() {
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, slot.instance_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(section.indices.clone(), 0, 0..1);
+            triangles += u64::from(section.indices.len() as u32 / 3);
+        }
+        triangles
     }
 
     pub fn render_offscreen_rgba8(
@@ -1058,8 +1094,9 @@ impl GpuRenderer {
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
+            let mut glass = Vec::new();
             (chunks_drawn, chunks_culled, triangles_submitted) =
-                self.draw_chunks(&mut pass, camera);
+                self.draw_chunks(&mut pass, camera, &mut glass);
 
             // Draw instanced batches from their own slices of the shared buffer
             if let Some(inst_buf) = self.dynamic_instance_buffer.buffer() {
@@ -1087,6 +1124,7 @@ impl GpuRenderer {
             prototype_batches_drawn += skinned_batches;
             instances_drawn += skinned_instances;
             triangles_submitted += skinned_triangles;
+            triangles_submitted += self.draw_window_glass(&mut pass, camera, &mut glass);
             triangles_submitted += self.draw_effects(ctx, &mut pass, transient_mesh);
         }
 
@@ -1312,8 +1350,9 @@ impl GpuRenderer {
             pass.set_pipeline(&self.world_pipeline);
             pass.set_bind_group(0, &self.world_bind_group, &[]);
 
+            let mut glass = Vec::new();
             (chunks_drawn, chunks_culled, triangles_submitted) =
-                self.draw_chunks(&mut pass, camera);
+                self.draw_chunks(&mut pass, camera, &mut glass);
 
             if let Some(inst_buf) = self.dynamic_instance_buffer.buffer() {
                 pass.set_vertex_buffer(1, inst_buf.slice(..));
@@ -1340,6 +1379,7 @@ impl GpuRenderer {
             prototype_batches_drawn += skinned_batches;
             instances_drawn += skinned_instances;
             triangles_submitted += skinned_triangles;
+            triangles_submitted += self.draw_window_glass(&mut pass, camera, &mut glass);
             triangles_submitted += self.draw_effects(ctx, &mut pass, transient_mesh);
         }
 
@@ -1474,6 +1514,63 @@ mod tests {
             blended[2] > 50 && blended[2] < baseline[2] - 50,
             "{blended:?}"
         );
+    }
+
+    #[test]
+    fn window_glass_blends_over_actors_and_respects_their_depth() {
+        use crate::mesh::{GeometryTag, MaterialFlags};
+
+        let ctx = GpuContext::new_headless().unwrap();
+        let mut renderer = GpuRenderer::new(&ctx, RenderPipelineConfig::default());
+        let mut rig = CameraRig::new(96, 96);
+        rig.set_mode(crate::CameraMode::Overhead);
+        let camera = rig.update(crate::camera::CameraTarget::default(), 0.0);
+        let lighting = SceneLightingUniforms::dusk_default();
+        let quad = |y, color, tag| {
+            let mut mesh = MeshBuilder::new();
+            mesh.push_quad(
+                Vec3::new(-0.5, y, -0.5),
+                Vec3::new(-0.5, y, 0.5),
+                Vec3::new(0.5, y, 0.5),
+                Vec3::new(0.5, y, -0.5),
+                color,
+                VertexMeta::DEFAULT
+                    .with_tag(tag)
+                    .with_flags(MaterialFlags::UNLIT),
+            );
+            mesh.build()
+        };
+        let actor = renderer.register_prototype(
+            &ctx,
+            "opaque_actor",
+            &quad(1.0, [0.0, 0.0, 1.0, 1.0], GeometryTag::Actor),
+        );
+        let actors = [InstanceBatch {
+            mesh: actor,
+            instances: &[InstanceRaw::IDENTITY],
+        }];
+        let mut render_center = |glass_height, revision| {
+            let pane = quad(
+                glass_height,
+                [1.0, 0.0, 0.0, 0.22],
+                GeometryTag::WindowGlass,
+            );
+            renderer.upload_chunk(
+                &ctx,
+                ChunkCoord::from_pos(zombiebox_core::Position::new(0, 0)),
+                revision,
+                pane.compute_aabb().unwrap(),
+                &pane,
+            );
+            renderer
+                .render_offscreen_rgba8(&ctx, &camera, &lighting, &actors, None)
+                .unwrap()
+                .pixel(48, 48)
+        };
+        assert_eq!(render_center(0.5, 1), [0, 0, 255, 255]);
+        let blended = render_center(1.5, 2);
+        assert!((50..=60).contains(&blended[0]), "{blended:?}");
+        assert!((195..=205).contains(&blended[2]), "{blended:?}");
     }
 
     #[test]

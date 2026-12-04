@@ -5,7 +5,8 @@ use super::support::StairGeometry;
 use super::{
     Aabb3, BRIDGE_PARAPET_HEIGHT, BRIDGE_SLAB_THICKNESS, BodyState, DOOR_OPENING_HEIGHT, FLOOR_H,
     MotionState, SLAB_THICKNESS, SupportId, TerrainSample, Vec2, Vec3, WALL_HALF_THICKNESS,
-    WALL_HEIGHT, WATER_SURFACE_Z, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT, floor_elevation,
+    WALL_HEIGHT, WATER_SURFACE_Z, WINDOW_HALF_WIDTH, WINDOW_LINTEL_Z, WINDOW_SILL_HEIGHT,
+    floor_elevation,
 };
 use crate::action::block::is_room_barrier;
 use crate::action::types::{CombatWorld, SpatialCell, StairSegment};
@@ -1153,8 +1154,7 @@ fn emit_tile_floor_colliders<S: SpatialStageSource + ?Sized>(
                     material: wall_mat,
                 },
             );
-            // Left & right 0.12 jamb piers leaving a 0.76-wide central opening.
-            for (a0, a1) in [(-0.5_f32, -0.38_f32), (0.38, 0.5)] {
+            for (a0, a1) in [(-0.5, -WINDOW_HALF_WIDTH), (WINDOW_HALF_WIDTH, 0.5)] {
                 let (jx0, jx1, jy0, jy1) = if along_y {
                     (
                         fx - WALL_HALF_THICKNESS,
@@ -1186,9 +1186,19 @@ fn emit_tile_floor_colliders<S: SpatialStageSource + ?Sized>(
             // Intact glass pane inside `[WINDOW_SILL_HEIGHT, WINDOW_LINTEL_Z]`.
             if !broken {
                 let (gx0, gx1, gy0, gy1) = if along_y {
-                    (fx - 0.02, fx + 0.02, fy - 0.38, fy + 0.38)
+                    (
+                        fx - 0.02,
+                        fx + 0.02,
+                        fy - WINDOW_HALF_WIDTH,
+                        fy + WINDOW_HALF_WIDTH,
+                    )
                 } else {
-                    (fx - 0.38, fx + 0.38, fy - 0.02, fy + 0.02)
+                    (
+                        fx - WINDOW_HALF_WIDTH,
+                        fx + WINDOW_HALF_WIDTH,
+                        fy - 0.02,
+                        fy + 0.02,
+                    )
                 };
                 push_if_intersects(
                     out,
