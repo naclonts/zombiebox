@@ -242,6 +242,7 @@ impl Inventory {
 
     pub(super) fn for_new_run() -> Self {
         let mut inventory = Self::new();
+        inventory.medkits = 3;
         if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") == Some("1") {
             const STARTING_AMMO: u16 = 20;
             inventory.equipped = Some(Weapon::Axe);

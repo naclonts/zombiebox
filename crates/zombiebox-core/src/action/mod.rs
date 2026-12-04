@@ -1203,9 +1203,9 @@ impl ActionGame {
             inventory.mag[pistol_slot] = weapon_spec(Weapon::Pistol).mag_capacity;
             inventory.reserve[pistol_slot] = 24;
             inventory.equipped = Some(Weapon::Pistol);
-            inventory.medkits = 1;
+            inventory.medkits = 3;
         } else {
-            inventory.medkits = inventory.medkits.max(1);
+            inventory.medkits = inventory.medkits.max(3);
         }
 
         let siege = SiegeController::fort_defense(seed, &layout, &county);
