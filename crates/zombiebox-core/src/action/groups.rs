@@ -4,7 +4,7 @@
 //! typed to that population. Member slots survive changes in simulation detail
 //! and remain vacant for the rest of the run after a casualty.
 
-use super::types::pack_chunk_slot_id;
+use super::types::{Tile3D, Vec2, mix64, pack_chunk_slot_id};
 
 /// Side length of a county population planning region, measured in chunks.
 pub const REGION_SIDE_CHUNKS: i32 = 8;
@@ -57,6 +57,91 @@ impl GroupMemberId {
                 }
                 Some(pack_chunk_slot_id(region.x, region.y, self.slot as u16))
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GroupMovement {
+    Roam,
+    Hold,
+}
+
+impl GroupMovement {
+    /// Allocate a fraction of the groups to roaming, using the seed to round
+    /// the fractional group and choose which groups move.
+    pub(crate) fn seeded_mix(seed: u64, count: usize, roaming_percent: usize) -> Vec<Self> {
+        let scaled_count = count * roaming_percent;
+        let mut roaming = scaled_count / 100;
+        if mix64(seed ^ 0x726f_616d_7765_6967) % 100 < (scaled_count % 100) as u64 {
+            roaming += 1;
+        }
+        if count > 1 && (1..100).contains(&roaming_percent) {
+            roaming = roaming.clamp(1, count - 1);
+        }
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_by_key(|&index| mix64(seed ^ 0x726f_616d_6f72_6465 ^ index as u64));
+        let mut movement = vec![Self::Hold; count];
+        for index in order.into_iter().take(roaming) {
+            movement[index] = Self::Roam;
+        }
+        movement
+    }
+}
+
+/// Follows a cyclic route. The detailed actor can use its own locomotion
+/// toward the goal, while a distant actor spends a simple distance budget.
+pub(crate) struct PatrolCursor(usize);
+
+impl PatrolCursor {
+    pub(crate) fn at(waypoint: usize) -> Self {
+        Self(waypoint)
+    }
+
+    pub(crate) fn goal(&self, route: &[Tile3D]) -> Tile3D {
+        route[self.0]
+    }
+
+    pub(crate) fn reach_goal(&mut self, route: &[Tile3D]) {
+        self.0 = (self.0 + 1) % route.len();
+    }
+
+    pub(crate) fn rejoin(&mut self, route: &[Tile3D], pos: Vec2) {
+        if let Some(offset) = (0..route.len()).min_by(|&a, &b| {
+            let distance = |offset: usize| {
+                (route[(self.0 + offset) % route.len()].center() - pos).length_squared()
+            };
+            distance(a).total_cmp(&distance(b))
+        }) {
+            self.0 = (self.0 + offset) % route.len();
+        }
+    }
+
+    pub(crate) fn near_segment(&self, route: &[Tile3D], pos: Vec2, radius: f32) -> bool {
+        let start = route[(self.0 + route.len() - 1) % route.len()].center();
+        let segment = self.goal(route).center() - start;
+        let length_sq = segment.length_squared();
+        if length_sq == 0.0 {
+            return pos.distance(start) <= radius;
+        }
+        let t = ((pos - start).dot(segment) / length_sq).clamp(0.0, 1.0);
+        pos.distance(start + segment * t) <= radius
+    }
+
+    pub(crate) fn advance(&mut self, route: &[Tile3D], pos: &mut Vec2, mut distance: f32) {
+        // Bound the loop even if a caller supplies a cyclic route with repeated
+        // points. Normal fixed ticks cover a small fraction of a segment.
+        for _ in 0..route.len() {
+            let goal = self.goal(route).center();
+            let delta = goal - *pos;
+            let length = delta.length();
+            if length > distance {
+                *pos += delta * (distance / length);
+                break;
+            }
+            *pos = goal;
+            distance -= length;
+            self.reach_goal(route);
         }
     }
 }
@@ -209,5 +294,31 @@ mod tests {
         });
         assert_eq!(visited, [(0, 0), (2, 2), (3, 3)]);
         assert_eq!(roster.slots(), &[Some(0), None, Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn seeded_movement_keeps_both_behaviors_and_matches_the_requested_share() {
+        let mut roaming = 0;
+        for seed in 0..1000 {
+            let movement = GroupMovement::seeded_mix(seed, 3, 60);
+            assert_eq!(movement, GroupMovement::seeded_mix(seed, 3, 60));
+            let count = movement
+                .iter()
+                .filter(|movement| **movement == GroupMovement::Roam)
+                .count();
+            assert!((1..=2).contains(&count));
+            roaming += count;
+        }
+        assert!(
+            (1750..=1850).contains(&roaming),
+            "roaming groups: {roaming}/3000"
+        );
+        assert_eq!(
+            GroupMovement::seeded_mix(42, 5, 60)
+                .iter()
+                .filter(|movement| **movement == GroupMovement::Roam)
+                .count(),
+            3
+        );
     }
 }

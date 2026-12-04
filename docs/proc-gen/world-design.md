@@ -47,7 +47,7 @@ Variation happens across four nested layers, each driven by deterministic sub-se
 
 ## Wandering road hordes
 
-Zombie hordes wander as groups along connected county roads, including through intersections and across chunk boundaries. Groups travel at a distance and resolve into individual infected near the survivor. Those infected can leave the road to investigate nearby disturbances. Track casualties as the group travels so returning to the area preserves the surviving threats.
+The county seed assigns roughly 60% of zombie hordes to shamble along connected roads and roughly 40% to wander near their starting posts. Roaming groups travel through intersections and across chunk boundaries even when distant. Both kinds resolve into individual infected near the survivor and can investigate nearby disturbances. Returning to an area preserves each pack's surviving members and their health.
 
 ## Navigation and the supply run
 

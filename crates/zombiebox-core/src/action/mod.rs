@@ -1874,6 +1874,7 @@ impl ActionGame {
         if let Stage::County(county) = &mut self.stage {
             let version = county.terrain_version();
             county.sync_active_window(&self.world, focus, &mut self.monsters);
+            county.step_distant_road_packs();
             if version != county.terrain_version() {
                 self.sync_county_blueprint_props();
                 self.sync_county_blueprint_readables();

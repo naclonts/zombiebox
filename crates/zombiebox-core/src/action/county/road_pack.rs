@@ -2,9 +2,9 @@
 
 use super::CountyStage;
 use crate::action::ai::{AwarenessState, Monster};
-use crate::action::groups::{GroupId, GroupRoster};
-use crate::action::{MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
-use crate::world::encounters::road_pack_route;
+use crate::action::groups::{GroupId, GroupMovement, GroupRoster, PatrolCursor};
+use crate::action::{DT, MonsterId, MonsterKind, Tile3D, Vec2, mix64, monster_spec};
+use crate::world::encounters::{extend_road_pack_route, road_pack_route};
 use crate::{Position, World};
 
 // Generated chunk IDs use bits 0..62. Keep named road packs in the reserved
@@ -15,6 +15,7 @@ const EXTRA_PACK_ID_PREFIX: u64 = (1 << 63) | (2 << 60); // 1010
 const PACK_ID_MASK: u64 = 15 << 60;
 const ARRIVAL_RADIUS: f32 = 0.55;
 const COUNTY_PACK_COUNT: usize = 3;
+const ROAMING_PERCENT: usize = 60;
 
 #[cfg(test)]
 pub(super) fn is_road_pack(id: MonsterId) -> bool {
@@ -27,18 +28,19 @@ pub(super) fn is_any_road_pack(id: MonsterId) -> bool {
 
 pub(super) struct RoadPack {
     pub(super) route: Vec<Tile3D>,
+    movement: GroupMovement,
     members: GroupRoster<Member>,
 }
 
 struct Member {
     id: MonsterId,
-    waypoint: usize,
+    patrol: PatrolCursor,
     interrupted: bool,
     location: MemberLocation,
 }
 
 enum MemberLocation {
-    Waiting,
+    Waiting(Vec2),
     Active,
     Sleeping(Monster),
 }
@@ -56,29 +58,40 @@ impl CountyStage {
         active: &mut Vec<Monster>,
     ) {
         let mut blocked = reserved.to_vec();
-        for ordinal in 0..COUNTY_PACK_COUNT {
-            let before = self.road_packs.len();
-            self.install_road_pack_number(world, start, &blocked, active, ordinal as u8);
-            if self.road_packs.len() == before {
+        let mut routes = Vec::new();
+        for _ in 0..COUNTY_PACK_COUNT {
+            let Some(route) = road_pack_route(world, start, &blocked) else {
                 break;
-            }
-            if let Some(pack) = self.road_packs.last() {
-                blocked.extend(pack.route.iter().map(|tile| tile.pos()));
-            }
+            };
+            blocked.extend_from_slice(&route);
+            routes.push(route);
         }
+        let movement = GroupMovement::seeded_mix(world.seed(), routes.len(), ROAMING_PERCENT);
+        for (ordinal, movement) in movement.into_iter().enumerate() {
+            let mut route = routes[ordinal].clone();
+            let first_leg_len = route.len() / 2 + 1;
+            if movement == GroupMovement::Roam {
+                let others = routes
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != ordinal)
+                    .flat_map(|(_, route)| route.iter().copied());
+                extend_road_pack_route(world, &mut route, reserved.iter().copied().chain(others));
+                routes[ordinal] = route.clone();
+            }
+            self.install_road_pack_number(world, route, first_leg_len, movement, ordinal as u8);
+        }
+        self.sync_road_packs(start, active);
     }
 
     fn install_road_pack_number(
         &mut self,
         world: &World,
-        start: Position,
-        reserved: &[Position],
-        active: &mut Vec<Monster>,
+        route: Vec<Position>,
+        first_leg_len: usize,
+        movement: GroupMovement,
         ordinal: u8,
     ) {
-        let Some(route) = road_pack_route(world, start, reserved) else {
-            return;
-        };
         // Named encounter and slot identities stay independent of chunk slots.
         let group_key = mix64(
             world.seed() ^ 0x726f_6164_7061_636b ^ u64::from(ordinal).wrapping_mul(0x9e37_79b9),
@@ -89,24 +102,53 @@ impl CountyStage {
             EXTRA_PACK_ID_PREFIX
         };
         let route: Vec<_> = route.into_iter().map(|p| Tile3D::from_pos(p, 0)).collect();
+        let first_leg_distance: f32 = route[..first_leg_len]
+            .windows(2)
+            .map(|pair| pair[0].center().distance(pair[1].center()))
+            .sum();
         let pack_size = seeded_pack_size(world.seed(), u64::from(ordinal));
-        let members = GroupRoster::new(GroupId::RoadPack(ordinal), pack_size, |member| Member {
-            id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | u64::from(member.slot)),
-            waypoint: usize::from(member.slot) * route.len() / pack_size,
-            interrupted: false,
-            location: MemberLocation::Waiting,
+        let members = GroupRoster::new(GroupId::RoadPack(ordinal), pack_size, |member| {
+            let mut patrol = PatrolCursor::at(1);
+            let mut pos = route[0].center();
+            patrol.advance(
+                &route,
+                &mut pos,
+                first_leg_distance * f32::from(member.slot) / pack_size as f32,
+            );
+            Member {
+                id: MonsterId(prefix | (group_key & ((1 << 60) - 32)) | u64::from(member.slot)),
+                patrol,
+                interrupted: false,
+                location: MemberLocation::Waiting(pos),
+            }
         });
-        let pack = RoadPack { route, members };
+        let pack = RoadPack {
+            route,
+            movement,
+            members,
+        };
         self.total_monsters_spawned += pack_size;
         self.road_packs.push(pack);
-        self.sync_road_packs(start, active);
+    }
+
+    /// The coarse movement clock only runs on gameplay ticks. Streaming and
+    /// atlas visits reconcile ownership without advancing the pack.
+    pub(in crate::action) fn step_distant_road_packs(&mut self) {
+        for pack in &mut self.road_packs {
+            if pack.movement == GroupMovement::Roam {
+                for (_, member) in pack.members.iter_mut() {
+                    member.step_distant(&pack.route);
+                }
+            }
+        }
     }
 
     pub(super) fn sync_road_packs(&mut self, focus: Position, active: &mut Vec<Monster>) {
         let mut packs = std::mem::take(&mut self.road_packs);
         for pack in &mut packs {
-            pack.members
-                .retain_mut(|_, member| member.sync(self, &pack.route, focus, active));
+            pack.members.retain_mut(|_, member| {
+                member.sync(self, &pack.route, pack.movement, focus, active)
+            });
         }
         self.road_packs = packs;
     }
@@ -130,38 +172,69 @@ fn seeded_pack_size(seed: u64, ordinal: u64) -> usize {
 }
 
 impl Member {
+    fn step_distant(&mut self, route: &[Tile3D]) {
+        let distance = monster_spec(MonsterKind::Shambler).wander_speed * DT;
+        match &mut self.location {
+            MemberLocation::Waiting(pos) => self.patrol.advance(route, pos, distance),
+            MemberLocation::Sleeping(monster)
+                if !self.interrupted
+                    && monster.floor == 0
+                    && self.patrol.near_segment(route, monster.pos, 0.75) =>
+            {
+                let before = monster.pos;
+                self.patrol.advance(route, &mut monster.pos, distance);
+                let moved = monster.pos - before;
+                if moved.length_squared() > 0.0 {
+                    monster.facing = moved.normalized();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn sync(
         &mut self,
         stage: &CountyStage,
         route: &[Tile3D],
+        movement: GroupMovement,
         focus: Position,
         active: &mut Vec<Monster>,
     ) -> bool {
-        let tile = match &self.location {
+        let roaming = movement == GroupMovement::Roam;
+        let goal_in_window = !roaming || stage.contains_world_tile(self.patrol.goal(route).pos());
+        let (pos, floor) = match &self.location {
             MemberLocation::Active => {
                 let Some(index) = active.iter().position(|m| m.id == self.id) else {
                     return false;
                 };
                 let monster = &mut active[index];
+                // The action tick records a pending casualty and its drop
+                // before compacting the active actors.
+                if !monster.is_alive() {
+                    return true;
+                }
                 let at = Tile3D::from_vec2(monster.pos, monster.floor);
-                if stage.contains_world_tile(at.pos()) {
-                    self.set_route_goal(monster, route);
+                if roaming && !matches!(monster.state, AwarenessState::Wander { .. }) {
+                    self.interrupted = true;
+                }
+                if stage.contains_world_tile(at.pos()) && (goal_in_window || self.interrupted) {
+                    if roaming {
+                        self.set_route_goal(monster, route);
+                    }
                 } else {
+                    monster.invalidate_path();
                     self.location = MemberLocation::Sleeping(active.remove(index));
                 }
                 return true;
             }
-            MemberLocation::Waiting => route[self.waypoint],
-            MemberLocation::Sleeping(monster) => Tile3D::from_vec2(monster.pos, monster.floor),
+            MemberLocation::Waiting(pos) => (*pos, 0),
+            MemberLocation::Sleeping(monster) => (monster.pos, monster.floor),
         };
 
-        if !stage.contains_world_tile(tile.pos()) {
+        let tile = Tile3D::from_vec2(pos, floor);
+        if !stage.contains_world_tile(tile.pos()) || (!goal_in_window && !self.interrupted) {
             return true;
         }
-        let pos = match &self.location {
-            MemberLocation::Sleeping(monster) => monster.pos,
-            _ => tile.center(),
-        };
         let radius = monster_spec(MonsterKind::Shambler).radius;
         let player = Tile3D::from_pos(focus, tile.floor).center();
         let clear = |p: Vec2| {
@@ -185,7 +258,7 @@ impl Member {
         };
         let mut monster = match std::mem::replace(&mut self.location, MemberLocation::Active) {
             MemberLocation::Sleeping(monster) => monster,
-            MemberLocation::Waiting => {
+            MemberLocation::Waiting(_) => {
                 let mut monster = Monster::new_in_world(
                     self.id,
                     MonsterKind::Shambler,
@@ -193,20 +266,24 @@ impl Member {
                     tile,
                     stage,
                 );
-                monster.state = AwarenessState::Wander {
-                    goal: None,
-                    pause_ticks: 0,
-                };
+                if roaming {
+                    monster.state = AwarenessState::Wander {
+                        goal: None,
+                        pause_ticks: 0,
+                    };
+                }
                 monster
             }
             _ => unreachable!("only dormant road pack members can activate"),
         };
         if monster.pos != spawn_pos {
             monster.pos = spawn_pos;
-            monster.ensure_body_synced(stage);
             monster.invalidate_path();
         }
-        self.set_route_goal(&mut monster, route);
+        monster.ensure_body_synced(stage);
+        if roaming {
+            self.set_route_goal(&mut monster, route);
+        }
         active.push(monster);
         true
     }
@@ -220,24 +297,15 @@ impl Member {
             return;
         }
         if self.interrupted {
-            let offset = (0..route.len())
-                .min_by(|&a, &b| {
-                    let distance = |offset: usize| {
-                        let tile = route[(self.waypoint + offset) % route.len()];
-                        (tile.center() - monster.pos).length_squared()
-                    };
-                    distance(a).total_cmp(&distance(b))
-                })
-                .unwrap_or(0);
-            self.waypoint = (self.waypoint + offset) % route.len();
+            self.patrol.rejoin(route, monster.pos);
             self.interrupted = false;
         }
         if monster.floor == 0
-            && monster.pos.distance(route[self.waypoint].center()) <= ARRIVAL_RADIUS
+            && monster.pos.distance(self.patrol.goal(route).center()) <= ARRIVAL_RADIUS
         {
-            self.waypoint = (self.waypoint + 1) % route.len();
+            self.patrol.reach_goal(route);
         }
-        let next = Some(route[self.waypoint]);
+        let next = Some(self.patrol.goal(route));
         if goal != next {
             monster.state = AwarenessState::Wander {
                 goal: next,
@@ -293,7 +361,6 @@ mod tests {
         let mut game = ActionGame::county(0);
         let start = game.player_tile();
         let route = pack(&game).route.clone();
-        eprintln!("road pack start {start:?}, road pack waypoints {route:?}");
         let initial = live_members(&game);
         assert_eq!(initial.len(), pack(&game).members.slots().len());
         game.monsters.retain(|m| is_road_pack(m.id));
@@ -404,6 +471,21 @@ mod tests {
         };
         assert_eq!(county.road_packs.len(), COUNTY_PACK_COUNT);
         for pack in &county.road_packs {
+            let begin = pack.route[0];
+            let end = pack
+                .route
+                .iter()
+                .max_by_key(|&&tile| begin.manhattan_2d(tile))
+                .unwrap();
+            let last_start = pack.members.iter().last().and_then(|(_, member)| {
+                game.monsters.iter().find(|monster| monster.id == member.id)
+            });
+            eprintln!(
+                "{:?} horde of {}: {begin:?} to {end:?}, last starting member {:?}",
+                pack.movement,
+                pack.members.total_slots(),
+                last_start.map(|monster| monster.pos)
+            );
             assert!(pack.route.len() >= 8);
             assert!(pack.route.windows(2).all(|pair| {
                 let dx = pair[0].x.abs_diff(pair[1].x);
@@ -420,6 +502,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn seed_42_roaming_members_cross_the_county_while_holding_members_remain_near_home() {
+        let mut game = ActionGame::county(42);
+        let Stage::County(county) = &game.stage else {
+            panic!("expected county");
+        };
+        let roster: Vec<_> = county
+            .road_packs
+            .iter()
+            .flat_map(|pack| {
+                pack.members
+                    .iter()
+                    .map(|(_, member)| (member.id, pack.movement))
+            })
+            .collect();
+        assert!(
+            roster
+                .iter()
+                .any(|&(_, movement)| movement == GroupMovement::Hold)
+        );
+        assert!(
+            roster
+                .iter()
+                .any(|&(_, movement)| movement == GroupMovement::Roam)
+        );
+        game.monsters.retain(|monster| is_any_road_pack(monster.id));
+        let start: Vec<_> = game.monsters.iter().map(|m| (m.id, m.pos)).collect();
+        for _ in 0..1_200 {
+            game.step(ActionInput::default());
+        }
+        let mut travelers = 0;
+        let mut holders = 0;
+        for ((id, movement), before) in roster.iter().filter_map(|slot| {
+            start
+                .iter()
+                .find(|(id, _)| slot.0 == *id)
+                .map(|(_, pos)| (slot, pos))
+        }) {
+            let Some(monster) = game.monsters.iter().find(|m| m.id == *id) else {
+                continue;
+            };
+            let displacement = monster.pos.distance(*before);
+            match movement {
+                GroupMovement::Roam => travelers += usize::from(displacement > 8.0),
+                GroupMovement::Hold => {
+                    holders += 1;
+                    assert!(displacement < 7.0, "holding member traveled {displacement}");
+                }
+            }
+        }
+        assert!(
+            travelers >= 3,
+            "roaming packs should travel together over several tiles"
+        );
+        assert!(
+            holders >= 3,
+            "the holding pack should remain near its posts"
+        );
+    }
+
+    #[test]
+    fn dormant_roamers_advance_on_game_ticks_and_wake_with_their_wounds() {
+        fn sleeping_pose(game: &ActionGame, id: MonsterId) -> Vec2 {
+            let Stage::County(county) = &game.stage else {
+                panic!("expected county");
+            };
+            county
+                .road_packs
+                .iter()
+                .find_map(|pack| {
+                    pack.members.iter().find_map(|(_, member)| {
+                        if member.id != id {
+                            return None;
+                        }
+                        match &member.location {
+                            MemberLocation::Sleeping(monster) => Some(monster.pos),
+                            _ => panic!("expected a dormant group member"),
+                        }
+                    })
+                })
+                .expect("member should still be in its group")
+        }
+
+        let mut game = ActionGame::county(42);
+        let start = game.player_tile();
+        let Stage::County(county) = &game.stage else {
+            panic!("expected county");
+        };
+        let first_member = |movement| {
+            county
+                .road_packs
+                .iter()
+                .find(|pack| pack.movement == movement)
+                .and_then(|pack| pack.members.iter().next())
+                .unwrap()
+                .1
+                .id
+        };
+        let roamer = first_member(GroupMovement::Roam);
+        let holder = first_member(GroupMovement::Hold);
+        game.monsters
+            .iter_mut()
+            .find(|m| m.id == roamer)
+            .unwrap()
+            .hp = 1;
+
+        let destination = game
+            .teleport(Tile3D::new(700, 700, 0))
+            .expect("distant atlas target");
+        let old_roamer = sleeping_pose(&game, roamer);
+        let old_holder = sleeping_pose(&game, holder);
+        assert_eq!(game.teleport(destination), Some(destination));
+        assert_eq!(sleeping_pose(&game, roamer), old_roamer);
+        game.monsters.retain(|monster| is_any_road_pack(monster.id));
+        for _ in 0..240 {
+            game.step(ActionInput::default());
+        }
+        let traveled = sleeping_pose(&game, roamer);
+        assert!(traveled.distance(old_roamer) > 2.0);
+        assert_eq!(sleeping_pose(&game, holder), old_holder);
+
+        assert_eq!(game.teleport(start), Some(start));
+        let mut restored = game.monsters.iter().filter(|monster| monster.id == roamer);
+        let monster = restored.next().expect("roamer should rematerialize");
+        assert!(restored.next().is_none());
+        assert_eq!(monster.hp, 1);
+        assert_eq!(monster.pos, traveled);
+    }
+
+    #[test]
+    fn roaming_members_can_pass_at_the_turnaround() {
+        let mut game = ActionGame::county(42);
+        game.teleport(Tile3D::new(89, 257, 0))
+            .expect("western road view");
+        let Stage::County(county) = &mut game.stage else {
+            unreachable!();
+        };
+        let pack = county
+            .road_packs
+            .iter_mut()
+            .find(|p| p.movement == GroupMovement::Roam)
+            .unwrap();
+        let end = pack
+            .route
+            .iter()
+            .position(|tile| tile.x <= 75)
+            .expect("west end of the roaming route");
+        let mut kept = Vec::new();
+        for ((_, member), offset) in pack.members.iter_mut().zip([2, 6]) {
+            let start = end - offset;
+            member.patrol = PatrolCursor::at(start + 1);
+            member.interrupted = false;
+            member.location = MemberLocation::Active;
+            kept.push(Monster::new(
+                member.id,
+                MonsterKind::Shambler,
+                0,
+                pack.route[start],
+            ));
+        }
+        game.monsters = kept;
+        for _ in 0..1_440 {
+            game.step(ActionInput::default());
+        }
+        assert_eq!(game.monsters.len(), 2);
+        assert!(
+            game.monsters.iter().all(|m| m.pos.x > 80.0),
+            "infected trying to turn cannot pass each other: {:?}",
+            game.monsters.iter().map(|m| m.pos).collect::<Vec<_>>(),
+        );
     }
 
     #[test]
