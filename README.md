@@ -18,7 +18,9 @@ From the repository root, start the dev server with stable Rust 1.87 or newer. T
 cargo run --locked -p zombiebox-web
 ```
 
-Open `http://127.0.0.1:8765` and choose **Enter the county**. Play starts in **First Person**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, use the mouse to look and click or hold to fire, and press **Space** to jump. **C** cycles the camera. In **Chase** or **First Person**, click once to capture the mouse without firing; **Escape** releases it. **Iso**, **Top**, and **Orbit** keep screen-relative aiming. Use **E** to interact, **1–6** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas. Near a motorcycle, **E** mounts or dismounts. While riding, **A/D** steer, **W/S** throttle and brake (hold **S** at a stop to push backward), **J/L** lean, and **E** dismounts even while rolling. **Chase** smoothly follows the bike around turns and **First Person** looks ahead along the bike with a level horizon. Touch devices have on-screen controls.
+Open `http://127.0.0.1:8765` and choose **Enter the county**. Play starts in **First Person**. Move with **WASD** or the **arrow keys**, hold **Shift** to walk quietly, use the mouse to look and click or hold to fire, and press **Space** to jump. **C** cycles the camera. In **Chase** or **First Person**, click once to capture the mouse without firing. **Escape** releases it. **Iso**, **Top**, and **Orbit** keep screen-relative aiming. Use **E** to interact, **1–6** to equip a weapon, **R** to reload, **Q** or **H** to heal, and **M** for the atlas.
+
+Near a motorcycle, **E** mounts or dismounts, even while rolling. Use **A/D** to steer and **W/S** for throttle and brake, or use the arrow keys. Hold **S** at a stop to push backward. The bike leans into turns automatically, and **J/L** lets you adjust the lean. On touch devices, the left stick steers and controls speed, and the right stick adjusts lean. Carry speed over a steep crest to get air. **Chase** follows the bike around turns, and **First Person** looks along the bike with a level horizon.
 
 The original tile-command playtest is available at `http://127.0.0.1:8765/legacy`. Stand on the marked crate and press **L** to scavenge. **Fire** highlights when the pistol has a clear shot, and **Space** fires.
 
@@ -107,7 +109,7 @@ cargo run --locked -p zombiebox-core --example survival -- 42
 | [docs/goals.md](docs/goals.md) | Directional guidance for upcoming gameplay, procedural world, vehicle, AI, and audio goals |
 | [docs/architecture.md](docs/architecture.md) | Stack decision, runtime ownership, procedural streaming, rendering plan, and device criteria |
 | [docs/world-design.md](docs/world-design.md) | Seed-driven procedural county design, plausible district rules, loot/infected ecology, and vehicles |
-| [docs/motorcycle-plan.md](docs/motorcycle-plan.md) | Motorcycle gameplay, shared vehicle types, and implementation handoff |
+| [Motorcycle riding](docs/goals.md#vehicles-and-motorcycle-riding) | Motorcycle controls, handling, and camera goals |
 | [docs/living-buildings-plan.md](docs/living-buildings-plan.md) | Realistic multi-floor buildings, interior furnishing, signage, themed zombies, and extensible compounds |
 | [docs/world-and-town-layout-plan.md](docs/world-and-town-layout-plan.md) | Organic town morphologies, freeways/roadside stops, and scaling to a practically-infinite world |
 

@@ -144,8 +144,6 @@
     jumpPulse: false,
     mouseAimX: 0,
     mouseAimY: 0,
-    mouseClientX: 0,
-    mouseClientY: 0,
     hasMouseAim: false,
     mouseLookYaw: 0,
     mouseLookPitch: 0,
@@ -653,9 +651,11 @@
       stickAimEl.style.left = input.touchAim.ox + "px";
       stickAimEl.style.top = input.touchAim.oy + "px";
       stickAimEl.classList.toggle("is-firing", input.touchAim.fireHold);
-      const kx = input.touchAim.hasAim ? input.touchAim.ax * Math.min(44, Math.max(14, input.touchAim.maxDist * 0.7)) : 0;
-      const ky = input.touchAim.hasAim ? input.touchAim.ay * Math.min(44, Math.max(14, input.touchAim.maxDist * 0.7)) : 0;
-      stickAimKnob.style.transform = `translate(${kx}px, ${ky}px)`;
+      const travel = Math.min(44, Math.max(14, input.touchAim.maxDist * 0.7));
+      const kx = state.controlMode === 1 ? input.touchAim.lookX * 40 : input.touchAim.ax * travel;
+      const ky = state.controlMode === 1 ? 0 : input.touchAim.ay * travel;
+      stickAimKnob.style.transform = input.touchAim.hasAim || state.controlMode === 1
+        ? `translate(${kx}px, ${ky}px)` : "";
     } else {
       stickAimEl.hidden = true;
     }
@@ -1097,9 +1097,9 @@
       if (input.keysDown.has("s") || input.keysDown.has("ArrowDown")) ky += 1;
       const len = Math.hypot(kx, ky);
       if (len > 0) {
-        const scale = input.shiftHeld ? 0.45 : 1.0;
-        mx = (kx / len) * scale;
-        my = (ky / len) * scale;
+        const scale = (input.shiftHeld ? 0.45 : 1.0) / (state.controlMode === 1 ? 1 : len);
+        mx = kx * scale;
+        my = ky * scale;
       }
     }
 
@@ -1272,30 +1272,7 @@
       ay = vec.ay;
       if (state.controlMode === 1) {
         const keyboardLean = (input.keysDown.has("l") ? 1 : 0) - (input.keysDown.has("j") ? 1 : 0);
-        if (input.touchAim.id !== null) {
-          ax = input.touchAim.lookX;
-        } else if (keyboardLean !== 0) {
-          ax = keyboardLean;
-        } else if (input.hasMouseAim) {
-          const rect = canvas.getBoundingClientRect();
-          if (rect.width > 0) {
-            const cx = rect.left + rect.width / 2;
-            const dx = input.mouseClientX - cx;
-            const deadZone = rect.width * 0.03;
-            if (Math.abs(dx) <= deadZone) {
-              ax = 0;
-            } else {
-              const maxDist = rect.width * 0.35;
-              const sign = Math.sign(dx);
-              const mag = Math.min(1, (Math.abs(dx) - deadZone) / (maxDist - deadZone));
-              ax = sign * mag;
-            }
-          } else {
-            ax = input.mouseAimX;
-          }
-        } else {
-          ax = 0;
-        }
+        ax = input.touchAim.id !== null ? input.touchAim.lookX : keyboardLean;
         ay = 0;
       }
       if (isLookCamera()) {
@@ -1636,8 +1613,6 @@
   }
 
   function updateMouseAim(clientX, clientY) {
-    input.mouseClientX = clientX;
-    input.mouseClientY = clientY;
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const cx = rect.left + rect.width / 2;
@@ -1692,7 +1667,7 @@
         // The first click only captures the pointer. It must not fire a shot.
         if (requestMouseLock()) return;
       }
-      if (isLookCamera() && document.pointerLockElement !== canvas) {
+      if (isLookCamera() && state.controlMode === 0 && document.pointerLockElement !== canvas) {
         try { canvas.setPointerCapture(e.pointerId); } catch { /* optional fallback */ }
         input.mouseTracking = true;
         input.mouseLastClientX = e.clientX;

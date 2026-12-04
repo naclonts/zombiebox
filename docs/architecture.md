@@ -67,4 +67,4 @@ The headless example exercises legacy game rules, core action tests cover the na
 | Stress a street with 100 visible zombies and repeated shots | Target 60 Hz. Record p95 frame time against 16.7 ms, tick CPU cost, memory, and sustained behavior over ten minutes. These numbers are budgets to test. |
 | Stream procedural chunks at motorcycle speed | Target 60 Hz without streaming hitches while riding across district and chunk seams, including camera rotation/transitions and wipeout physics. |
 
-Next, validate the expanded Birch Street block on a physical Android handset, prototype semi-realistic motorcycles (controls, physics, and behind-overhead camera), and then layer in persistent supply runs, road hordes, and additional vehicles (jeeps, motorboats, and planes). [World design and milestones](world-design.md)
+Next, validate the expanded Birch Street block on a physical Android handset, refine motorcycle controls, hill traversal, and camera feel, and then layer in persistent supply runs, road hordes, and additional vehicles (jeeps, motorboats, and planes). [World design and milestones](world-design.md)

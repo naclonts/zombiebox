@@ -1863,12 +1863,13 @@ impl ActionGame {
             }
         }
         // 3. Route movement by the authoritative mode at the start of the tick.
+        let ridden_vehicle = self.vehicles.mounted();
         if start_mode == ControlMode::Motorcycle {
             self.step_mounted_movement(input.ride);
         } else {
             self.step_player_movement(input);
         }
-        self.step_unmounted_vehicles();
+        self.step_unmounted_vehicles(ridden_vehicle);
         let focus = self.player_tile().pos();
         if let Stage::County(county) = &mut self.stage {
             let version = county.terrain_version();
@@ -2633,7 +2634,12 @@ impl ActionGame {
                     at: body.position,
                     velocity: body.velocity,
                 });
-                let damage = if step.pre_impact_speed > 16.0 { 2 } else { 1 };
+                let landing_speed = step.landing_impact.map_or(0.0, |(speed, _)| speed);
+                let damage = if step.pre_impact_speed.max(landing_speed) > 16.0 {
+                    2
+                } else {
+                    1
+                };
                 self.health = self.health.saturating_sub(damage);
                 self.hurt_iframes = 24;
                 self.events.push(ActionEvent::PlayerHurt {
@@ -2644,7 +2650,11 @@ impl ActionGame {
                     from: body.position - body.velocity * 0.04,
                 });
                 self.drop_recovery_ticks = 45;
-                self.player_knockback = body.velocity.xy() * 0.55;
+                self.player_knockback = if step.impact && body.velocity.xy().length() < 2.0 {
+                    -body.facing_xy() * step.pre_impact_speed * 0.25
+                } else {
+                    body.velocity.xy() * 0.55
+                };
             } else {
                 self.drop_recovery_ticks = 24;
                 self.player_knockback = body.velocity.xy() * 0.1;
@@ -2679,6 +2689,7 @@ impl ActionGame {
                 damage,
             });
         }
+        self.emit_motorcycle_landing(id, body.position, step.landing_impact);
         self.player.position = body.position.xy();
         self.player.floor = 0;
         self.player.facing = body.facing_xy();
@@ -2724,14 +2735,28 @@ impl ActionGame {
         }
     }
 
-    fn step_unmounted_vehicles(&mut self) {
+    fn emit_motorcycle_landing(&mut self, id: VehicleId, at: Vec3, impact: Option<(f32, u8)>) {
+        if let Some((speed, damage)) = impact {
+            self.events.push(ActionEvent::VehicleImpact {
+                id,
+                at,
+                target: None,
+                speed,
+                damage,
+            });
+        }
+    }
+
+    fn step_unmounted_vehicles(&mut self, ridden_vehicle: Option<VehicleId>) {
         let ids: Vec<_> = self
             .vehicles
             .iter()
             .filter_map(|(id, v)| {
-                (Some(id) != self.vehicles.mounted()
-                    && v.motorcycle()
-                        .is_some_and(|b| !b.is_stopped() || b.recovery_ticks > 0))
+                (Some(id) != ridden_vehicle
+                    && Some(id) != self.vehicles.mounted()
+                    && v.motorcycle().is_some_and(|b| {
+                        !b.is_stopped() || !b.body.motion.is_grounded() || b.recovery_ticks > 0
+                    }))
                 .then_some(id)
             })
             .collect();
@@ -2745,6 +2770,7 @@ impl ActionGame {
                 let step = step_motorcycle(bike, None, &self.stage, &contacts, &tuning);
                 (step, bike.body)
             };
+            self.emit_motorcycle_landing(id, body.position, step.landing_impact);
             if step.impact {
                 let mut target = None;
                 if let Some(target_id) = step.contact_target
@@ -2851,7 +2877,10 @@ impl ActionGame {
             let Some(bike) = state.motorcycle() else {
                 continue;
             };
-            if bike.phase != MotorcyclePhase::Tipped || !bike.is_operable() {
+            if bike.phase != MotorcyclePhase::Tipped
+                || !bike.is_operable()
+                || !bike.body.motion.is_grounded()
+            {
                 continue;
             }
             if bike.recovery_ticks > 0 {

@@ -796,7 +796,11 @@ body.action-body {
   bottom: 84px;
   z-index: 4;
   display: flex;
-  gap: 14px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 14px;
   align-items: center;
   padding: 8px 12px;
   color: #e8f1df;
@@ -812,7 +816,12 @@ body.action-body {
 .ride-readout[hidden] { display: none; }
 .ride-readout strong { color: #f5d984; }
 .ride-grip.is-slipping { color: #ff986e; }
-.ride-controls { color: rgb(232 241 223 / 70%); white-space: nowrap; }
+.ride-controls { color: rgb(232 241 223 / 70%); text-align: center; }
+.ride-controls-touch { display: none; }
+@media (pointer: coarse) {
+  .ride-controls-keys { display: none; }
+  .ride-controls-touch { display: inline; }
+}
 .action-toast[hidden] {
   display:none;
 }

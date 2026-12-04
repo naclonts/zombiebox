@@ -49,13 +49,14 @@ Directional guidance for upcoming milestones. Keep implementation choices flexib
 
 - **Long-term vehicle lineup:** **motorcycles**, **jeeps**, **motorboats**, and **planes**—giving land, off-road, water (rivers/lakes), and air (mountains/long-range) traversal across the procedural county.
 - **Start with motorcycles.** Prototype motorcycles first to test vehicle feel, physics, camera behavior, and fast chunk streaming. Generate one usable bike near the normal county start and a few more throughout the county from the seed.
-- **Semi-realistic dual-stick motorcycle controls (to prototype and tune):**
+- **Assisted motorcycle controls.**
   - **Left virtual stick:** horizontal input turns the **handlebars**, up applies throttle, and down brakes. Tune the axes together so steering and speed control feel comfortable with one thumb.
-  - **Right virtual stick:** controls rider **leaning** (shifting body weight left/right, and potentially forward/back pitch/tuck).
+  - **Right virtual stick:** optionally shifts the rider's weight left or right to adjust the turn.
   - Keep exact throttle/brake curves, assist levels, and deadzones flexible—expect to iterate and play-test extensively until the controls feel physical, learnable, and fun on a touchscreen.
-- **Physical consequences & mastery:**
-  - **Speed-dependent stability:** handlebars and leaning must work in concert with speed.
-  - **High-speed handlebar yank (above ~35 mph):** snapping the handlebars hard right or left in one tick at very high speed—regardless of lean—breaks traction or violently upsets the bike, ejecting the survivor off the bike to tumble and take **injury**, while the **unmanned motorcycle skids onward** on its momentum (scraping sparks, knocking props, or plowing into zombies). Gradual steering and leaning, however much of the speed-scaled lock is used, stay recoverable at any road speed.
+- **Handling and crashes.**
+  - **Speed-dependent steering:** the bike leans automatically and turns more gently at high speed. Full steering input and quick reversals stay controllable.
+  - **Hills and airtime:** throttle pulls the bike up steep terrain, and speed carries the rider off distinct crests. Airborne steering has reduced authority and ordinary landings are forgiving.
+  - **Ejection:** a severe impact or hard landing can injure the survivor and send the unmanned motorcycle skidding onward.
   - **Low-speed excessive lean (e.g., ~2 mph):** leaning sharply with too little forward speed lacks centrifugal force to hold the bike upright—causing the bike to **tip/fall over** on the spot.
   - **Bike damage:** Crashes and impacts wear down the bike's condition. A bike with zero condition stays where it comes to rest and can no longer be ridden.
   - **Rewarding riding feel:** smooth low-speed handlebar maneuvering, coordinated lean-into-turns at road speed, surface traction differences (asphalt vs gravel/grass), braking/drifting, and mounting/dismounting cleanly.

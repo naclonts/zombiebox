@@ -777,7 +777,7 @@ internal class ZombieboxSurfaceView(private val reactContext: ThemedReactContext
         canvas.drawLine(x - radius * 0.82f, y, x + radius * 0.82f, y, controlPaint)
         controlPaint.style = Paint.Style.FILL
         canvas.drawCircle(x + leanStick.rawX * radius * 0.58f, y, radius * 0.24f, controlPaint)
-        drawStickLabel(canvas, "LEAN", x, y + radius + 16f * density, 0xFFF1EAE0.toInt())
+        drawStickLabel(canvas, "OPTIONAL LEAN", x, y + radius + 16f * density, 0xFFF1EAE0.toInt())
     }
 
     private fun drawAimStick(canvas: Canvas, nowMs: Long) {

@@ -1,15 +1,10 @@
-//! Fixed-tick motorcycle handling prototype.
-//!
-//! Slice one keeps the model intentionally small: throttle, brake, drag,
-//! steering, rider lean tracking, and continuous support/collision response.
-//! Grip loss, impacts, wipeouts, and rider recovery extend this module in the
-//! next slice.
+//! Fixed-tick motorcycle handling and terrain response.
 
 use std::f32::consts::TAU;
 
 use crate::spatial::{
-    Aabb3, BodyShape, BodyState, MoveParams, SpatialWorld, Vec2, Vec3,
-    move_kinematic_with_horizontal_vel,
+    Aabb3, BodyShape, BodyState, MotionState, MoveParams, SpatialWorld, SupportId, Vec2, Vec3,
+    move_kinematic_with_horizontal_vel, support_normal_at,
 };
 
 use super::MotorcyclePhase;
@@ -26,13 +21,13 @@ pub(crate) const MOTORCYCLE_STOP_SPEED: f32 = 0.28;
 /// Sanitized rider controls. Values are finite and clamped by [`sanitize`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MotorcycleInput {
-    /// Handlebar steer in `[-1, 1]`, positive is rider-right.
+    /// Steering in `[-1, 1]`, positive is rider-right. Bikes lean into the turn at speed.
     pub steer: f32,
     /// Throttle in `[0, 1]`.
     pub throttle: f32,
     /// Brake in `[0, 1]`. Holding it at rest pushes the bike backward at walking pace.
     pub brake: f32,
-    /// Rider weight shift in `[-1, 1]`, positive is rider-right.
+    /// Optional rider weight shift in `[-1, 1]`, positive is rider-right.
     pub lean: f32,
 }
 
@@ -103,12 +98,12 @@ impl Default for MotorcycleTuning {
             wheelbase: 1.50,
             low_speed_steer: 0.62,
             high_speed_steer: 0.13,
-            steer_response: 6.5,
+            steer_response: 13.0,
             lean_response: 5.5,
             max_lean: 0.62,
             support_step_up: 0.28,
             support_step_down: 0.42,
-            max_slope: 0.80,
+            max_slope: 1.35,
         }
     }
 }
@@ -127,11 +122,12 @@ pub(crate) struct MotorcycleStep {
     pub contact_point: Vec3,
     pub contact_normal: Vec3,
     pub pre_impact_speed: f32,
+    /// Closing speed normal to the surface and bike damage from a hard landing.
+    pub landing_impact: Option<(f32, u8)>,
     pub wipeout: Option<MotorcycleWipeout>,
     pub impact: bool,
 }
 
-#[allow(dead_code)] // populated by the crash/recovery slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MotorcycleWipeout {
     LowSpeedTip,
@@ -158,11 +154,9 @@ pub(crate) struct MotorcycleState {
     pub traction_use: f32,
     last_throttle: f32,
     wheel_travel: f32,
-    last_raw_steer: f32,
-    overload_ticks: u16,
     tip_ticks: u16,
+    launch_cooldown: u8,
     pub recovery_ticks: u16,
-    pending_crash_damage: u8,
     contact_cooldown: u8,
     contact_latched: bool,
 }
@@ -178,11 +172,9 @@ impl MotorcycleState {
             traction_use: 0.0,
             last_throttle: 0.0,
             wheel_travel: 0.0,
-            last_raw_steer: 0.0,
-            overload_ticks: 0,
             tip_ticks: 0,
+            launch_cooldown: 0,
             recovery_ticks: 0,
-            pending_crash_damage: 0,
             contact_cooldown: 0,
             contact_latched: false,
         }
@@ -220,7 +212,6 @@ impl MotorcycleState {
         self.rider_lean = 0.0;
         self.traction_use = 0.0;
         self.last_throttle = 0.0;
-        self.overload_ticks = 0;
         self.tip_ticks = 0;
     }
 
@@ -233,11 +224,8 @@ impl MotorcycleState {
         self.rider_lean = 0.0;
         self.traction_use = 0.0;
         self.last_throttle = 0.0;
-        self.last_raw_steer = 0.0;
-        self.overload_ticks = 0;
         self.tip_ticks = 0;
         self.recovery_ticks = 0;
-        self.pending_crash_damage = 0;
         self.contact_cooldown = 0;
         self.contact_latched = false;
         self.body.pitch = 0.0;
@@ -266,55 +254,53 @@ pub(crate) fn step_motorcycle(
     contacts: &[VehicleContactBody],
     tuning: &MotorcycleTuning,
 ) -> MotorcycleStep {
-    let mounted = input.is_some();
-    let input = input.unwrap_or_default().sanitized();
     let dt = crate::action::DT;
     let pre_impact_speed = bike.speed();
     let condition_before = bike.condition;
     let travel_before = bike.body.position;
-    if bike.recovery_ticks > 0 {
-        bike.recovery_ticks -= 1;
-    }
-    if bike.contact_cooldown > 0 {
-        bike.contact_cooldown -= 1;
-    }
+    bike.recovery_ticks = bike.recovery_ticks.saturating_sub(1);
+    bike.contact_cooldown = bike.contact_cooldown.saturating_sub(1);
+    bike.launch_cooldown = bike.launch_cooldown.saturating_sub(1);
+    let mounted = input.is_some();
+    let powered = mounted && bike.is_operable() && bike.recovery_ticks == 0;
+    let input = if powered {
+        input.unwrap_or_default().sanitized()
+    } else {
+        MotorcycleInput::default()
+    };
+    let grounded = bike.body.motion.is_grounded();
 
     let speed = bike.speed();
     let speed_t = (speed / tuning.max_speed).clamp(0.0, 1.0);
     let steer_limit =
         tuning.low_speed_steer + (tuning.high_speed_steer - tuning.low_speed_steer) * speed_t;
-    let target_steer = if bike.is_operable() && bike.recovery_ticks == 0 {
-        input.steer * steer_limit
-    } else {
-        0.0
-    };
-    bike.steer_angle = approach(bike.steer_angle, target_steer, tuning.steer_response * dt);
-
-    let target_lean = input.lean * tuning.max_lean;
-    bike.rider_lean = approach(bike.rider_lean, target_lean, tuning.lean_response * dt);
-    bike.last_throttle = if bike.is_operable() {
-        input.throttle
-    } else {
-        0.0
-    };
+    let steer_response = tuning.steer_response * (1.0 - 0.4 * speed_t);
+    bike.steer_angle +=
+        (input.steer * steer_limit - bike.steer_angle) * (1.0 - (-steer_response * dt).exp());
+    let steer = (bike.steer_angle / steer_limit).clamp(-1.0, 1.0);
+    bike.last_throttle = input.throttle;
 
     let mut velocity = bike.body.velocity.xy();
     let heading = bike.body.facing_xy();
 
-    // Slope gravity effect: on Seattle-level hills, gravity acts along the terrain gradient.
-    const SLOPE_GRAVITY: f32 = 4.5;
-    let slope_normal = world
-        .terrain_at(bike.body.position.xy())
-        .map_or(Vec3::Z, |t| t.normal);
-    let slope_accel = if bike.body.motion.is_grounded() && slope_normal.z > 0.01 {
-        Vec2::new(slope_normal.x, slope_normal.y) * (SLOPE_GRAVITY * slope_normal.z)
+    // Use the contact surface so a bridge rides flat even over sloping riverbed terrain.
+    let slope_accel = if grounded {
+        let normal = support_normal_at(
+            world,
+            bike.body.position.xy(),
+            bike.body.motion.support(),
+            0,
+        );
+        normal.xy() * (4.5 * normal.z)
     } else {
         Vec2::ZERO
     };
 
-    if bike.is_operable() && bike.recovery_ticks == 0 {
+    if powered && grounded {
         if input.throttle > 0.0 {
-            velocity += heading * (tuning.throttle_accel * input.throttle * dt);
+            let uphill_load = (-heading.dot(slope_accel)).max(0.0);
+            let drive = tuning.throttle_accel + uphill_load * 0.55 * (1.0 - speed_t);
+            velocity += heading * (drive * input.throttle * dt);
         }
         if input.brake > 0.0 {
             let forward_speed = velocity.dot(heading);
@@ -334,104 +320,71 @@ pub(crate) fn step_motorcycle(
         velocity += slope_accel * dt;
     }
 
-    // Forward drive and leg-powered reverse have independent speed caps.
-    // Downhill momentum allows a modest speed boost beyond nominal engine cap.
-    let forward_speed = velocity.dot(heading);
-    let downhill_component = heading.dot(slope_accel).max(0.0);
-    let effective_max_speed = tuning.max_speed + downhill_component * 0.35;
-    if forward_speed > effective_max_speed {
-        velocity -= heading * (forward_speed - effective_max_speed);
-    } else if forward_speed < -tuning.reverse_max_speed {
-        velocity -= heading * (forward_speed + tuning.reverse_max_speed);
-    }
-    let mut current_speed = velocity.length();
-    if current_speed > tuning.max_speed {
-        velocity *= tuning.max_speed / current_speed;
-        current_speed = tuning.max_speed;
-    }
-    let drag = (tuning.aero_drag * current_speed + tuning.rolling_resistance) * dt;
-    velocity = decelerate(velocity, drag);
-    current_speed = velocity.length();
-    if current_speed <= 0.001 {
-        velocity = Vec2::ZERO;
+    if grounded {
+        // Forward drive and leg-powered reverse have independent caps. Coasting
+        // downhill allows a small speed boost beyond the nominal engine cap.
+        let forward_speed = velocity.dot(heading);
+        let top_speed = if forward_speed < 0.0 {
+            tuning.reverse_max_speed
+        } else {
+            tuning.max_speed + heading.dot(slope_accel).max(0.0) * 0.35
+        };
+        let speed = velocity.length();
+        if speed > top_speed {
+            velocity *= top_speed / speed;
+        }
+        let slide_drag = if bike.phase == MotorcyclePhase::Skidding {
+            2.0
+        } else {
+            0.0
+        };
+        let drag = tuning.aero_drag * speed + tuning.rolling_resistance + slide_drag;
+        velocity = decelerate(velocity, drag * dt);
     }
 
-    // Yaw follows forward motion.
-    // Low-speed regime (~0-8 mph): Handlebars drive yaw rate via standard bicycle kinematics.
-    // High-speed regime (~15+ mph): Lean angle is primary steering driver (psi_dot = g * tan(theta) / v).
-    // Transition: Smoothstep blend factor between low- and high-speed thresholds.
-    const GRAVITY: f32 = 9.81;
+    let current_speed = velocity.length();
     const LOW_SPEED_MPH: f32 = 8.0;
-    const HIGH_SPEED_MPH: f32 = 15.0;
-
+    const ROAD_STEERING_MPH: f32 = 19.0;
     let speed_mph = current_speed * MPH_PER_UNIT_PER_SECOND;
     let forward_speed = velocity.dot(heading);
-    let yaw_rate = if current_speed > 0.02 {
-        let yaw_rate_steer = forward_speed * bike.steer_angle.tan() / tuning.wheelbase;
-        let v_safe = current_speed.max(0.1);
-        let yaw_rate_lean = (GRAVITY * bike.rider_lean.tan() / v_safe).clamp(-1.8, 1.8);
-
-        let t = ((speed_mph - LOW_SPEED_MPH) / (HIGH_SPEED_MPH - LOW_SPEED_MPH)).clamp(0.0, 1.0);
-        let blend = t * t * (3.0 - 2.0 * t);
-        if forward_speed < 0.0 {
-            // Reversing steers from the handlebars; leaning cannot balance a
-            // backward bicycle-style maneuver at walking pace.
-            yaw_rate_steer
-        } else {
-            (1.0 - blend) * yaw_rate_steer + blend * yaw_rate_lean
-        }
+    // Blend from direct low-speed steering to speed-limited cornering with automatic lean.
+    let blend = smoothstep((speed_mph - LOW_SPEED_MPH) / (ROAD_STEERING_MPH - LOW_SPEED_MPH));
+    let turn = (steer + input.lean * 0.55).clamp(-1.0, 1.0);
+    let lean = if grounded && forward_speed < 0.0 {
+        input.lean
     } else {
-        0.0
+        (steer * blend + input.lean * (1.0 - 0.6 * blend)).clamp(-1.0, 1.0)
     };
-    if current_speed > 0.02 {
+    if !matches!(
+        bike.phase,
+        MotorcyclePhase::Tipped | MotorcyclePhase::Skidding
+    ) {
+        bike.rider_lean = approach(
+            bike.rider_lean,
+            lean * tuning.max_lean,
+            tuning.lean_response * dt,
+        );
+    }
+
+    bike.traction_use = 0.0;
+    if grounded && current_speed > 0.02 && bike.phase != MotorcyclePhase::Skidding {
+        let bicycle_yaw = forward_speed * bike.steer_angle.tan() / tuning.wheelbase;
+        let yaw_rate = if forward_speed < 0.0 {
+            bicycle_yaw
+        } else {
+            let road_yaw = turn * 13.0 / (current_speed + 3.0);
+            bicycle_yaw * (1.0 - blend) + road_yaw * blend
+        };
         bike.body.heading = wrap_angle(bike.body.heading + yaw_rate * dt);
         let heading = bike.body.facing_xy();
         let right = Vec2::new(-heading.y, heading.x);
         let lateral = velocity.dot(right);
-        let demand = (current_speed * yaw_rate.abs() / 8.0).clamp(0.0, 1.5);
-        let target_lean =
-            (yaw_rate.signum() * demand * 0.68).clamp(-tuning.max_lean, tuning.max_lean);
-        let mismatch = (target_lean - bike.rider_lean).abs() / tuning.max_lean.max(0.01);
-        bike.traction_use = (demand * (0.55 + mismatch * 0.65)).clamp(0.0, 1.0);
-        // Lateral velocity follows the turn while grip is available; excess demand
-        // leaves a readable, persistent slip instead of snapping the bike sideways.
-        let grip = (1.0 - bike.traction_use * 0.78).clamp(0.18, 1.0);
-        velocity -= right * (lateral * (1.0 - (-grip * 9.0 * dt).exp()));
-        if bike.traction_use > 0.92 {
-            bike.overload_ticks = bike.overload_ticks.saturating_add(1);
-        } else {
-            bike.overload_ticks = bike.overload_ticks.saturating_sub(2);
-        }
-    }
-    // Fast yank ejection: the only handlebar-steering wipeout. A sudden snap of
-    // the bars (most of the input range crossed in one fixed tick, e.g. digital
-    // input slamming to full lock) above `EJECT_YANK_MPH` throws the rider.
-    // Gradual steering and leaning stay recoverable at any road speed, however
-    // much of the speed-scaled lock is used.
-    const STEER_YANK_DELTA: f32 = 0.85;
-    const EJECT_YANK_MPH: f32 = 35.0;
-    let raw_steer = input.steer;
-    let steer_yank = (raw_steer - bike.last_raw_steer).abs() > STEER_YANK_DELTA;
-    bike.last_raw_steer = raw_steer;
-
-    let high_speed_crash =
-        steer_yank && speed_mph > EJECT_YANK_MPH && bike.is_operable() && bike.recovery_ticks == 0;
-
-    if high_speed_crash {
-        bike.phase = MotorcyclePhase::Skidding;
-        bike.condition = bike.condition.saturating_sub(22);
-        bike.pending_crash_damage = 2;
-        bike.recovery_ticks = 110;
-        bike.body.roll = bike.rider_lean;
-        bike.last_throttle = 0.0;
-        return MotorcycleStep {
-            contact_target: None,
-            contact_point: bike.body.position,
-            contact_normal: Vec3::Z,
-            pre_impact_speed,
-            wipeout: Some(MotorcycleWipeout::HighSpeedEjection),
-            impact: false,
-        };
+        bike.traction_use = (current_speed * yaw_rate.abs() / 13.8).min(1.0);
+        let grip_response = 16.0 - 5.0 * bike.traction_use;
+        velocity -= right * (lateral * (1.0 - (-grip_response * dt).exp()));
+    } else if !grounded {
+        // Limited pose adjustment in the air. Travel keeps its takeoff momentum.
+        bike.body.heading = wrap_angle(bike.body.heading + turn * 0.35 * dt);
     }
 
     // Low-speed regime (~0-8 mph): Track speed-dependent maximum safe lean angle.
@@ -444,9 +397,10 @@ pub(crate) fn step_motorcycle(
         0.15 + (tuning.max_lean - 0.15) * t_lean
     };
 
-    let unsafe_lean = (bike.rider_lean.abs() > max_safe_lean
-        || (speed_mph < 2.5 && input.lean.abs() > 0.6))
-        && bike.is_operable();
+    let unsafe_lean = grounded
+        && powered
+        && (input.lean.abs() * tuning.max_lean > max_safe_lean
+            || (speed_mph < 2.5 && input.lean.abs() > 0.6));
 
     if unsafe_lean {
         bike.tip_ticks = bike.tip_ticks.saturating_add(1);
@@ -462,7 +416,6 @@ pub(crate) fn step_motorcycle(
         bike.phase = MotorcyclePhase::Tipped;
         bike.condition = bike.condition.saturating_sub(5);
         bike.recovery_ticks = 45;
-        bike.pending_crash_damage = 1;
         bike.body.velocity = velocity.extend(0.0);
         bike.body.roll = if bike.rider_lean.abs() > 0.05 {
             bike.rider_lean.signum() * 1.2
@@ -470,19 +423,22 @@ pub(crate) fn step_motorcycle(
             1.2
         };
         return MotorcycleStep {
-            contact_target: None,
             contact_point: bike.body.position,
             contact_normal: Vec3::Z,
             pre_impact_speed,
             wipeout: Some(MotorcycleWipeout::LowSpeedTip),
-            impact: false,
+            ..MotorcycleStep::default()
         };
     }
-    bike.body.velocity = velocity.extend(0.0);
     bike.body.roll = bike.rider_lean;
-    bike.body.pitch = 0.0;
-    if current_speed <= 0.02 {
-        bike.traction_use = 0.0;
+    if mounted
+        && bike.launch_cooldown == 0
+        && bike.body.motion == MotionState::Grounded(SupportId::Terrain)
+        && let Some(launch_speed) =
+            crest_launch_speed(world, bike.body.position.xy(), velocity, forward_speed)
+    {
+        bike.body.velocity.z = launch_speed;
+        bike.body.pitch = (launch_speed / current_speed).atan().min(0.45);
     }
 
     let params = MoveParams {
@@ -492,6 +448,7 @@ pub(crate) fn step_motorcycle(
         can_vault_broken_windows: false,
         avoid_water: true,
         doorway_assist: false,
+        gravity: 17.0,
         ..MoveParams::default()
     };
     let moved = move_kinematic_with_horizontal_vel(
@@ -503,6 +460,23 @@ pub(crate) fn step_motorcycle(
         &params,
     );
     bike.body = moved.state;
+    let solid_impact_speed = if moved.blocked_xy && !moved.hit_colliders.is_empty() {
+        (velocity - bike.body.velocity.xy()).length()
+    } else {
+        0.0
+    };
+    let landing_speed = if moved.landed_impact_speed > 0.0 && bike.body.motion.is_grounded() {
+        bike.launch_cooldown = 24;
+        let normal = support_normal_at(
+            world,
+            bike.body.position.xy(),
+            bike.body.motion.support(),
+            0,
+        );
+        (-normal.dot(bike.body.velocity.xy().extend(-moved.landed_impact_speed))).max(0.0)
+    } else {
+        0.0
+    };
     let mut hit_target = None;
     for contact in contacts {
         let p = bike.body.position;
@@ -544,16 +518,35 @@ pub(crate) fn step_motorcycle(
             bike.contact_cooldown = 14;
         }
     }
+    const HARD_LANDING_SPEED: f32 = 10.0;
+    let landing_impact = if landing_speed >= HARD_LANDING_SPEED {
+        let damage = ((landing_speed - HARD_LANDING_SPEED) * 2.5 + 3.0)
+            .round()
+            .min(22.0) as u8;
+        bike.condition = bike.condition.saturating_sub(damage);
+        bike.body.velocity.x *= 0.75;
+        bike.body.velocity.y *= 0.75;
+        Some((landing_speed, damage))
+    } else {
+        None
+    };
     let mut wipeout = None;
-    if condition_before > 0 && bike.condition == 0 && mounted {
+    if mounted
+        && condition_before > 0
+        && (bike.condition == 0
+            || (new_contact && solid_impact_speed >= 12.0)
+            || landing_speed >= 14.0)
+    {
         bike.phase = MotorcyclePhase::Skidding;
-        bike.pending_crash_damage = 2;
-        bike.recovery_ticks = 110;
+        bike.recovery_ticks = 70;
         bike.last_throttle = 0.0;
         wipeout = Some(MotorcycleWipeout::HighSpeedEjection);
     }
     if !bike.body.motion.is_grounded() {
-        bike.body.pitch = (bike.body.velocity.z * 0.08).clamp(-0.25, 0.25);
+        let flight_angle = bike.body.velocity.z.atan2(bike.speed().max(1.0));
+        bike.body.pitch = approach(bike.body.pitch, flight_angle.clamp(-0.55, 0.45), 2.3 * dt);
+    } else {
+        bike.body.pitch = 0.0;
     }
     bike.wheel_travel += (bike.body.position - travel_before).xy().length();
 
@@ -562,7 +555,7 @@ pub(crate) fn step_motorcycle(
         bike.phase,
         MotorcyclePhase::Skidding | MotorcyclePhase::Tipped
     ) {
-        if now_speed <= MOTORCYCLE_STOP_SPEED {
+        if now_speed <= MOTORCYCLE_STOP_SPEED && bike.body.motion.is_grounded() {
             bike.phase = MotorcyclePhase::Tipped;
             bike.body.velocity = Vec3::ZERO;
         }
@@ -579,9 +572,46 @@ pub(crate) fn step_motorcycle(
         contact_point: bike.body.position,
         contact_normal: Vec3::Z,
         pre_impact_speed,
+        landing_impact,
         wipeout,
         impact,
     }
+}
+
+/// Estimate the ramp lip over roughly one wheelbase, ignoring triangle seams
+/// on a constant climb. Small rolls in the ground stay in suspension travel.
+fn crest_launch_speed(
+    world: &dyn SpatialWorld,
+    xy: Vec2,
+    velocity: Vec2,
+    forward_speed: f32,
+) -> Option<f32> {
+    if forward_speed < 8.5 {
+        return None;
+    }
+    let direction = velocity.normalized();
+    let offset = direction * 0.7;
+    let before = world.terrain_at(xy - offset)?;
+    let center = world.terrain_at(xy)?;
+    let ahead = world.terrain_at(xy + offset)?;
+    if ahead.water_z.is_some_and(|water| water > ahead.z + 0.05) {
+        return None;
+    }
+    let incoming_rise = center.z - before.z;
+    let outgoing_rise = ahead.z - center.z;
+    let crest = incoming_rise >= 0.08 && incoming_rise - outgoing_rise >= 0.12;
+    let ledge = incoming_rise >= -0.07 && outgoing_rise <= -0.30;
+    if !crest && !ledge {
+        return None;
+    }
+    let at_lip = (-center.normal.xy().dot(direction) / center.normal.z.max(0.01)).max(0.0);
+    let launch_speed = velocity.length() * at_lip.max(incoming_rise / 0.7) + 0.6;
+    Some(launch_speed.clamp(2.8, 10.0))
+}
+
+fn smoothstep(value: f32) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
@@ -669,6 +699,162 @@ mod tests {
         }
     }
 
+    struct TerrainProfile(fn(f32) -> (f32, f32));
+
+    impl SpatialWorld for TerrainProfile {
+        fn terrain_at(&self, xy: Vec2) -> Option<TerrainSample> {
+            let (z, grade) = self.0(xy.x);
+            Some(TerrainSample {
+                z,
+                normal: Vec3::new(-grade, 0.0, 1.0).normalized_or_up(),
+                tile: Position::new(xy.x.floor() as i32, xy.y.floor() as i32),
+                water_z: None,
+                triangle: TerrainTriangle::UpperLeft,
+            })
+        }
+
+        fn supports_at(&self, xy: Vec2, out: &mut Vec<SupportSurface>) {
+            let terrain = self.terrain_at(xy).unwrap();
+            out.clear();
+            out.push(SupportSurface {
+                normal: terrain.normal,
+                ..support(SupportId::Terrain, terrain.z, true, Surface::Grass, None)
+            });
+        }
+
+        fn colliders_in(&self, _bounds: Aabb3, out: &mut Vec<Collider>) {
+            out.clear();
+        }
+    }
+
+    fn bike_on_profile(world: &TerrainProfile, x: f32, speed: f32) -> MotorcycleState {
+        let xy = Vec2::new(x, 0.0);
+        let mut bike = MotorcycleState::parked(BodyState::from_pose_2d(
+            xy,
+            Vec2::new(1.0, 0.0),
+            world.terrain_at(xy).unwrap().z,
+            SupportId::Terrain,
+        ));
+        bike.body.velocity.x = speed;
+        bike
+    }
+
+    #[test]
+    fn throttle_climbs_a_continuous_steep_grade_from_rest() {
+        let world = TerrainProfile(|x| (x * 1.04, 1.04));
+        let mut bike = bike_on_profile(&world, 0.0, 0.0);
+        let throttle = MotorcycleInput {
+            throttle: 1.0,
+            ..MotorcycleInput::default()
+        };
+        for _ in 0..90 {
+            let step = step_motorcycle(
+                &mut bike,
+                Some(throttle),
+                &world,
+                &[],
+                &MotorcycleTuning::default(),
+            );
+            assert!(bike.body.motion.is_grounded());
+            assert!(!step.impact);
+        }
+        assert!(
+            bike.body.position.x > 5.0,
+            "bike climbed from rest: {:?}",
+            bike.body
+        );
+        assert!(bike.body.position.z > 5.0);
+        assert_eq!(bike.condition, 100);
+    }
+
+    #[test]
+    fn full_lock_near_the_speed_cap_stays_planted_on_clear_ground() {
+        let world = TerrainProfile(|_| (0.0, 0.0));
+        let tuning = MotorcycleTuning::default();
+        let mut bike = bike_on_profile(&world, 0.0, tuning.max_speed);
+        for tick in 1..=120 {
+            let input = MotorcycleInput {
+                steer: (tick as f32 / 12.0).min(1.0),
+                throttle: 1.0,
+                ..MotorcycleInput::default()
+            };
+            let step = step_motorcycle(&mut bike, Some(input), &world, &[], &tuning);
+            assert!(step.wipeout.is_none());
+        }
+        assert_eq!(bike.condition, 100);
+        assert!(bike.body.motion.is_grounded());
+        assert!(bike.body.heading > 0.5);
+        assert!(bike.traction_use > 0.85);
+    }
+
+    #[test]
+    fn rolling_over_a_crest_at_speed_launches_and_lands_without_damage() {
+        let world = TerrainProfile(|x| {
+            if x < 0.0 {
+                (x * 0.30, 0.30)
+            } else {
+                (-x * 0.15, -0.15)
+            }
+        });
+        let tuning = MotorcycleTuning::default();
+        for speed in [3.0, 16.0] {
+            let mut bike = bike_on_profile(&world, -0.6, speed);
+            let mut air_ticks = 0;
+            let mut peak_clearance = 0.0_f32;
+            for _ in 0..90 {
+                let step = step_motorcycle(
+                    &mut bike,
+                    Some(MotorcycleInput::default()),
+                    &world,
+                    &[],
+                    &tuning,
+                );
+                if !bike.body.motion.is_grounded() {
+                    air_ticks += 1;
+                    let ground = world.terrain_at(bike.body.position.xy()).unwrap().z;
+                    peak_clearance = peak_clearance.max(bike.body.position.z - ground);
+                }
+                assert!(step.wipeout.is_none());
+                assert!(step.landing_impact.is_none());
+            }
+            assert_eq!(bike.condition, 100);
+            assert!(bike.body.motion.is_grounded());
+            if speed > 10.0 {
+                assert!(air_ticks > 12, "airtime: {air_ticks} ticks");
+                assert!(peak_clearance > 0.5, "clearance: {peak_clearance}");
+            } else {
+                assert_eq!(air_ticks, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn hard_landings_damage_then_severe_landings_eject() {
+        let world = TerrainProfile(|_| (0.0, 0.0));
+        let tuning = MotorcycleTuning::default();
+        for fall_speed in [11.0, 16.0] {
+            let mut bike = bike_on_profile(&world, 0.0, 9.0);
+            bike.body.position.z = 0.12;
+            bike.body.motion = MotionState::Airborne;
+            bike.body.velocity.z = -fall_speed;
+            let step = step_motorcycle(
+                &mut bike,
+                Some(MotorcycleInput::default()),
+                &world,
+                &[],
+                &tuning,
+            );
+            assert!(bike.body.motion.is_grounded());
+            assert!(step.landing_impact.is_some());
+            assert!(
+                !step.impact,
+                "landing damage is separate from solid-object impacts"
+            );
+            assert!(bike.condition < 100);
+            assert_eq!(step.wipeout.is_some(), fall_speed > 14.0);
+        }
+    }
+
     #[test]
     fn closer_solid_wall_prevents_contact_with_infected_behind_it() {
         let wall_tile = Tile3D::new(2, 0, 0);
@@ -706,6 +892,7 @@ mod tests {
         );
 
         assert!(result.impact, "bike should hit the nearer wall");
+        assert_eq!(result.wipeout, Some(MotorcycleWipeout::HighSpeedEjection));
         assert_eq!(
             result.contact_target, None,
             "wall occludes the infected contact"

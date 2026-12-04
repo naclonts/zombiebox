@@ -389,7 +389,7 @@ fn dismounting_at_speed_leaves_the_bike_rolling_and_it_can_be_remounted() {
 }
 
 #[test]
-fn sharp_steer_at_road_speed_ejects_rider_and_keeps_skidding_bike() {
+fn full_steering_and_reversal_at_road_speed_turn_without_ejection() {
     let mut game = ActionGame::county(42);
     let (id, pos) = starter_bike(&game);
     assert!(game.teleport(Tile3D::from_vec2(pos, 0)).is_some());
@@ -402,80 +402,39 @@ fn sharp_steer_at_road_speed_ejects_rider_and_keeps_skidding_bike() {
     }
     assert!(
         game.hud().mounted.unwrap().speed_mph_x10 > 350,
-        "must exceed 35 mph before a steering yank can eject"
+        "exercise a sudden digital turn at road speed"
     );
     let hp = game.hud().health;
-    game.step(ride(0.0, 0.0, 1.0, -1.0));
-    assert_eq!(game.control_mode(), ControlMode::OnFoot);
-    assert!(game.hud().health < hp);
-    assert!(game.events().iter().any(|e| matches!(e, zombiebox_core::ActionEvent::VehicleSkidStarted { id: got, .. } if *got == id)));
-    let rider_before_tumble = game.player_pose().position;
-    game.step(ActionInput::default());
+    let initial_heading = game.player_body().facing_xy();
+    for _ in 0..18 {
+        game.step(ride(0.0, 0.0, 1.0, 0.0));
+        assert_eq!(game.control_mode(), ControlMode::Motorcycle);
+    }
+    let right_heading = game.player_body().facing_xy();
+    let VehicleView::Motorcycle(bike) = game.vehicle_views().find(|(got, _)| *got == id).unwrap().1;
     assert!(
-        game.player_pose().position.distance(rider_before_tumble) > 0.05,
-        "crash knockback should carry the ejected rider into recovery"
+        right_heading.distance(initial_heading) > 0.10,
+        "handlebars turn the bike at road speed without a separate lean input"
     );
-    let before = game.vehicle_views().find(|(got, _)| *got == id).unwrap().1;
     assert!(
-        matches!(before, VehicleView::Motorcycle(b) if b.phase == zombiebox_core::MotorcyclePhase::Skidding && b.condition < 100)
+        bike.rider_lean > 0.25,
+        "the bike leans into the turn for the rider"
     );
-    // At 90 mph the ejected rider launches far; sample the skid before streaming drops it.
-    for _ in 0..5 {
-        game.step(ActionInput::default());
+    for _ in 0..24 {
+        game.step(ride(0.0, 0.0, -1.0, 0.0));
+        assert_eq!(game.control_mode(), ControlMode::Motorcycle);
     }
-    let after = game.vehicle_views().find(|(got, _)| *got == id).unwrap().1;
-    let (VehicleView::Motorcycle(a), VehicleView::Motorcycle(b)) = (before, after);
-    assert_ne!(a.body.position, b.body.position);
-}
-
-#[test]
-fn full_handlebar_steer_wound_on_gradually_never_ejects() {
-    let mut game = ActionGame::county(42);
-    let (id, bike_pos) = starter_bike(&game);
-    assert!(game.teleport(Tile3D::from_vec2(bike_pos, 0)).is_some());
-    game.step(ActionInput {
-        interact: true,
-        ..ActionInput::default()
-    });
-    // Keep the run on the seed-42 clear road now that the bike tops out at 90 mph.
-    for _ in 0..170 {
-        game.step(ride(1.0, 0.0, 0.0, 0.0));
-    }
+    assert!(game.player_body().facing_xy().distance(right_heading) > 0.08);
     assert!(
-        game.hud().mounted.unwrap().speed_mph_x10 > 350,
-        "must exceed the yank speed before steering"
+        game.player_body().facing_xy().distance(initial_heading)
+            < right_heading.distance(initial_heading)
     );
-    // Wind the bars on in small increments: no single tick crosses the yank range.
-    for _ in 0..20 {
-        game.step(ride(0.9, 0.0, 0.05, 0.0));
-    }
-    for _ in 0..20 {
-        for steer in [0.25, 0.5, 0.75, 1.0] {
-            game.step(ride(0.9, 0.0, steer, 0.0));
-        }
-    }
-    assert_eq!(game.control_mode(), ControlMode::Motorcycle);
+    assert_eq!(game.hud().health, hp);
     assert_eq!(game.hud().mounted.unwrap().condition_pct, 100);
-    assert!(!game.events().iter().any(|e| matches!(
-        e,
-        zombiebox_core::ActionEvent::VehicleCrash {
-            kind: zombiebox_core::MotorcycleCrashKind::HighSpeedEjection,
-            ..
-        }
-    )));
-    let bike = game
-        .vehicle_views()
-        .find(|(got, _)| *got == id)
-        .map(|(_, view)| view)
-        .unwrap();
-    assert!(matches!(
-        bike,
-        VehicleView::Motorcycle(b) if b.phase != zombiebox_core::MotorcyclePhase::Skidding
-    ));
 }
 
 #[test]
-fn lean_is_primary_steering_mechanism_at_high_speed_without_crashing() {
+fn optional_lean_can_steer_at_road_speed_without_crashing() {
     let mut game = ActionGame::county(42);
     let (_, bike_pos) = starter_bike(&game);
     assert!(game.teleport(Tile3D::from_vec2(bike_pos, 0)).is_some());

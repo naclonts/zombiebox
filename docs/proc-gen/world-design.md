@@ -64,7 +64,7 @@ Because no two seeds share the same county map, players orient themselves throug
 ## Vehicles in the world
 
 The full county is designed for traversal by land, water, and air:
-- **Motorcycles (first vehicle milestone):** Fast, nimble two-wheeled road and dirt-track traversal with semi-realistic dual-stick handlebar steering and body-lean physics, high-risk wipeouts, and skidding crash dynamics. Road widths, intersections, driveways, and rural trails should accommodate two-wheelers cleanly.
+- **Motorcycles (first vehicle milestone):** Fast road and dirt-track traversal with assisted steering, optional rider lean, steep climbs, and airtime off fast crests. Severe impacts can cause wipeouts. Road widths, intersections, driveways, and rural trails should accommodate two-wheelers cleanly.
 - **Jeeps (later):** Four-wheel road and light off-road vehicles with cargo capacity and more forgiving handling for hauling supplies between town, country, and the army base.
 - **Motorboats (later):** Water traversal along generated rivers and lakes, launching from docks or gentle shorelines to bypass choked roads or reach remote lakeside cabins.
 - **Planes (later):** Fixed-wing takeoff and landing from army base airstrips or open rural flats for long-range flight over mountains and across the county.

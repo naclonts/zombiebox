@@ -23,6 +23,7 @@ impl MotorcycleTransforms {
         // Pack forward is +Z; renderer heading orientation is +X.
         let upright =
             heading_to_render_quat(b.heading) * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let pitch = if b.motion.is_grounded() { 0.0 } else { b.pitch };
         let lean = match view.phase {
             MotorcyclePhase::Tipped => {
                 if view.rider_lean.abs() > 0.01 {
@@ -36,7 +37,10 @@ impl MotorcycleTransforms {
         };
         let root = Mat4::from_translation(pos)
             * Mat4::from_quat(
-                ground_align_quat(view.ground_normal) * upright * Quat::from_rotation_z(lean),
+                ground_align_quat(view.ground_normal)
+                    * upright
+                    * Quat::from_rotation_x(-pitch)
+                    * Quat::from_rotation_z(lean),
             )
             * Mat4::from_scale(Vec3::splat(MOTORCYCLE_SCALE));
         let s = motorcycle_part_pivot(MotorcyclePart::Steering);
@@ -150,6 +154,28 @@ mod tests {
         let flat_front = flat.body.transform_point3(Vec3::new(0.0, 0.0, 0.835));
         let flat_rear = flat.body.transform_point3(Vec3::new(0.0, 0.0, -0.835));
         assert!((flat_front.y - flat_rear.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn airborne_pitch_tilts_both_wheels_at_bike_height() {
+        let mut view = sample(0.7);
+        view.steer_angle = 0.0;
+        view.rider_lean = 0.0;
+        view.body.motion = zombiebox_core::spatial::MotionState::Airborne;
+        view.body.position.z = 2.0;
+        view.body.pitch = 0.35;
+        let lift = MotorcycleTransforms::from_view(view, 0.0);
+        let front = lift.front_wheel.transform_point3(Vec3::ZERO);
+        let rear = lift.rear_wheel.transform_point3(Vec3::ZERO);
+        assert!(front.y > rear.y);
+        assert_eq!(lift.body.transform_point3(Vec3::ZERO).y, 2.0);
+
+        view.body.pitch = -0.35;
+        let dive = MotorcycleTransforms::from_view(view, 0.0);
+        assert!(
+            dive.front_wheel.transform_point3(Vec3::ZERO).y
+                < dive.rear_wheel.transform_point3(Vec3::ZERO).y
+        );
     }
 
     #[test]
