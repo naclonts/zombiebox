@@ -3,6 +3,7 @@
 node_modules/
 .DS_Store
 .vscode/
+tmp/
 
 # Local credentials and Android distribution files
 /.aws/
