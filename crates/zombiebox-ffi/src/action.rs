@@ -1036,7 +1036,7 @@ mod tests {
             run.output_v3(0).base.status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
             0
         );
-        assert_eq!(&run.game.siege_status()[0..3], &[1, 3, 8]);
+        assert_eq!(&run.game.siege_status()[0..3], &[1, 5, 8]);
     }
 }
 

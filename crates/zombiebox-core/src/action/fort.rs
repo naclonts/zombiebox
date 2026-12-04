@@ -846,19 +846,14 @@ fn north_gate_apron(origin: Position) -> Tile3D {
     Tile3D::new(origin.x + FORT_SIZE / 2, origin.y - 1, 0)
 }
 
-/// Select one compound near a scavenger home in a subset of county regions.
-/// Resolve the home only for a region eligible to host a fort.
+/// Select one fortified compound near a scavenger home in a county region.
+/// Returns `None` when the region has no scavenger home or no suitable site.
 pub(crate) fn plan_county_fort(
     world: &World,
     region: RegionKey,
     home: impl FnOnce() -> Option<Tile3D>,
 ) -> Option<CountyFortSite> {
     let wake = world.wake_position();
-    let starter = RegionKey::from_chunk(wake.x.div_euclid(CHUNK_SIZE), wake.y.div_euclid(CHUNK_SIZE));
-    let region_seed = region.scavenger_seed(world.seed());
-    if region != starter && !super::mix64(region_seed ^ 0x666f_7274_7369_7465).is_multiple_of(3) {
-        return None;
-    }
     let home = home()?;
     let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
     let region_x = region.x * side;
@@ -1726,5 +1721,71 @@ mod tests {
         }
         // Restore original door state
         let _ = game.toggle_door(door);
+    }
+
+    #[test]
+    fn plan_county_fort_places_across_eligible_regions_deterministically_without_overlap() {
+        for seed in [42u64, 7, 99] {
+            let world = World::new(seed);
+            let wake = world.wake_position();
+            let starter = RegionKey::from_chunk(
+                wake.x.div_euclid(CHUNK_SIZE),
+                wake.y.div_euclid(CHUNK_SIZE),
+            );
+            let mut sites = Vec::new();
+            let mut bypassed_old_filter = 0usize;
+            for ry in -2..4 {
+                for rx in -2..4 {
+                    let region = RegionKey { x: rx, y: ry };
+                    let plan = crate::world::scavengers::describe_region(&world, region);
+                    let home_tile = plan.home.as_ref().map(|home| home.shelter_slots[0]);
+                    let site = plan_county_fort(&world, region, || home_tile);
+                    let repeat = plan_county_fort(&world, region, || home_tile);
+                    assert_eq!(
+                        site.map(|s| (s.origin, s.foundation_z.to_bits())),
+                        repeat.map(|s| (s.origin, s.foundation_z.to_bits())),
+                        "seed {seed} region {region:?} fort placement must be deterministic"
+                    );
+                    if let Some(site) = site {
+                        assert!(
+                            home_tile.is_some(),
+                            "seed {seed} region {region:?} placed fort without scavenger home"
+                        );
+                        let region_seed = region.scavenger_seed(world.seed());
+                        if region != starter
+                            && !crate::mix64(region_seed ^ 0x666f_7274_7369_7465).is_multiple_of(3)
+                        {
+                            bypassed_old_filter += 1;
+                        }
+                        sites.push((region, site));
+                    }
+                }
+            }
+            assert!(
+                bypassed_old_filter > 0,
+                "seed {seed} should place forts in regions formerly excluded by the 1-in-3 filter"
+            );
+            assert!(
+                sites.len() >= 4,
+                "seed {seed} should place multiple forts across -2..4 x -2..4, got {}",
+                sites.len()
+            );
+            for i in 0..sites.len() {
+                for j in (i + 1)..sites.len() {
+                    let (ra, a) = sites[i];
+                    let (rb, b) = sites[j];
+                    let overlaps_x =
+                        a.origin.x < b.origin.x + FORT_SIZE && b.origin.x < a.origin.x + FORT_SIZE;
+                    let overlaps_y =
+                        a.origin.y < b.origin.y + FORT_SIZE && b.origin.y < a.origin.y + FORT_SIZE;
+                    assert!(
+                        !(overlaps_x && overlaps_y),
+                        "seed {seed} forts in {ra:?} ({:?}) and {rb:?} ({:?}) overlap",
+                        a.origin,
+                        b.origin
+                    );
+                }
+            }
+        }
     }
 }

@@ -8,32 +8,13 @@ use super::*;
 
 const HAIL_RADIUS: f32 = 1.5;
 const SIEGE_RANGE: i32 = 56;
-const COUNTY_WAVES: [WaveSpec; 3] = [
-    WaveSpec {
-        shamblers: 8,
-        brisks: 0,
-        bloaters: 0,
-        shooters: 0,
-        breather_before_ticks: 480,
-        spawn_interval_ticks: 30,
-    },
-    WaveSpec {
-        shamblers: 8,
-        brisks: 4,
-        bloaters: 0,
-        shooters: 0,
-        breather_before_ticks: 240,
-        spawn_interval_ticks: 26,
-    },
-    WaveSpec {
-        shamblers: 8,
-        brisks: 4,
-        bloaters: 2,
-        shooters: 2,
-        breather_before_ticks: 300,
-        spawn_interval_ticks: 24,
-    },
-];
+const COUNTY_RALLY_TICKS: u16 = 480;
+
+fn county_fort_waves() -> Vec<WaveSpec> {
+    let mut waves = FORT_DEFENSE_WAVES.to_vec();
+    waves[0].breather_before_ticks = COUNTY_RALLY_TICKS;
+    waves
+}
 
 pub(super) fn within_siege_range(focus: Position, origin: Position) -> bool {
     let center = Position::new(origin.x + FORT_SIZE / 2, origin.y + FORT_SIZE / 2);
@@ -255,7 +236,13 @@ impl ActionGame {
         };
         county.set_county_defense(Some((region, config)));
         let seed = self.seed ^ pack_chunk_slot_id(region.x, region.y, 0);
-        let controller = SiegeController::new(seed, COUNTY_WAVES.to_vec(), 12, layout, county);
+        let controller = SiegeController::new(
+            seed,
+            county_fort_waves(),
+            MAX_CONCURRENT_SIEGE_MONSTERS,
+            layout,
+            county,
+        );
         self.county_forts.active = Some(CountySiege {
             region,
             controller,
@@ -580,8 +567,18 @@ mod tests {
             panic!()
         };
         assert!(county.take_cache(cache.id).is_some());
+        assert_eq!(game.siege_status()[1], 5);
+        let wave_specs = county_fort_waves();
+        let scheduled_ticks: usize = wave_specs
+            .iter()
+            .map(|wave| {
+                usize::from(wave.breather_before_ticks)
+                    + wave.total_count() * (usize::from(wave.spawn_interval_ticks) + 1)
+            })
+            .sum();
         let mut waves = std::collections::BTreeSet::new();
-        for _ in 0..2600 {
+        let mut wave_totals = BTreeMap::new();
+        for _ in 0..(scheduled_ticks + scheduled_ticks / 3) {
             let Some(siege) = &game.county_forts.active else {
                 break;
             };
@@ -590,12 +587,22 @@ mod tests {
                 monster.hp = 0;
             }
             if siege.controller.is_active_wave() {
-                waves.insert(siege.controller.current_wave_number());
+                let wave_num = siege.controller.current_wave_number();
+                waves.insert(wave_num);
+                wave_totals
+                    .entry(wave_num)
+                    .or_insert_with(|| siege.controller.active_wave_total());
             }
             game.hurt_iframes = 255;
             game.step(ActionInput::default());
         }
-        assert_eq!(waves.len(), 3);
+        assert_eq!(waves.len(), 5);
+        for (idx, spec) in FORT_DEFENSE_WAVES.iter().enumerate() {
+            assert_eq!(
+                wave_totals.get(&((idx + 1) as u8)).copied(),
+                Some(spec.total_count())
+            );
+        }
         assert_eq!(game.fort_dialogue(), FortDialogue::Thanks);
         assert_eq!(game.outcome(), ActionOutcome::Playing);
         assert!(game.respond_to_fort_dialogue(false));
