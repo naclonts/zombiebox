@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use super::actors::{CombatTarget, SurvivorDamage};
-use super::elements::{ElementField, FLAME_HEAT_PULSE, FireTarget, ThermalProfile};
+use super::elements::{
+    ElementField, FLAME_HEAT_PULSE, FireTarget, MIN_REACTIVE_HEAT, ThermalProfile,
+};
 use super::{
     ActionEvent, ActionGame, CombatWorld, DamageKind, Floor, Material, PLAYER_RADIUS, PropAnchor,
     PropId, Tile3D, TileDamageResult, Vec2, Vec3, ai, block, weapons,
@@ -12,7 +14,6 @@ use crate::spatial::{FLOOR_H, resolve_tile_support};
 
 // A rocket-sized pulse alone does not ignite an object. Thermal injury and
 // structural damage accrue at the field update rate, independent of frame rate.
-const MIN_REACTIVE_HEAT: u16 = 140;
 
 impl ActionGame {
     pub(super) fn apply_elemental_flame(&mut self, from: Vec3, to: Vec3, floor: Floor) {
@@ -360,6 +361,11 @@ impl ActionGame {
     /// Flames are run-local and remain visible while their surface fuel burns.
     pub fn burning_tiles(&self) -> Vec<Tile3D> {
         self.elements.burning_tiles()
+    }
+
+    /// Heated tiles at or above `minimum` heat, sorted by `(floor, y, x)`.
+    pub fn heated_tiles(&self, minimum: u16) -> Vec<(Tile3D, u16)> {
+        self.elements.heated_tiles(minimum)
     }
 
     fn step_fire(&mut self) {
@@ -1086,6 +1092,256 @@ mod tests {
             game.element_sample(Tile3D::new(target.x, target.y, target.floor + 1))
                 .heat,
             0
+        );
+    }
+
+    #[test]
+    fn heat_cooling_step_is_monotonic_and_matches_cooldown_timeline() {
+        use super::super::elements::{
+            ELEMENT_MAX_VALUE, MIN_GLOW_HEAT, MIN_REACTIVE_HEAT, heat_cooling_step,
+        };
+
+        assert_eq!(heat_cooling_step(0), 0);
+        let mut prev = 0;
+        for heat in 1..=ELEMENT_MAX_VALUE {
+            let step = heat_cooling_step(heat);
+            assert!(step >= 1, "heat={heat} must lose at least 1 per pulse");
+            assert!(
+                step >= prev,
+                "heat_cooling_step must be monotonically non-decreasing at heat={heat}: {step} < {prev}"
+            );
+            prev = step;
+        }
+
+        let mut heat = ELEMENT_MAX_VALUE;
+        let mut pulses = 0u32;
+        let mut below_reactive = None;
+        let mut below_glow = None;
+        while heat > 0 {
+            pulses += 1;
+            heat = heat.saturating_sub(heat_cooling_step(heat));
+            if below_reactive.is_none() && heat < MIN_REACTIVE_HEAT {
+                below_reactive = Some(pulses);
+            }
+            if below_glow.is_none() && heat < MIN_GLOW_HEAT {
+                below_glow = Some(pulses);
+            }
+        }
+        let below_reactive = below_reactive.expect("cools below MIN_REACTIVE_HEAT");
+        let below_glow = below_glow.expect("cools below MIN_GLOW_HEAT");
+        // Each pulse is 6 ticks (0.1s at 60 Hz): ~11.5s to <140, ~21.3s to 0.
+        assert!(
+            (110..=120).contains(&below_reactive),
+            "expected ~115 pulses (~11.5s) to cool below MIN_REACTIVE_HEAT, got {below_reactive}"
+        );
+        assert!(
+            below_glow > below_reactive && below_glow < pulses,
+            "expected MIN_GLOW_HEAT crossing between reactive and zero: reactive={below_reactive} glow={below_glow} zero={pulses}"
+        );
+        assert!(
+            (205..=220).contains(&pulses),
+            "expected ~213 pulses (~21.3s) to cool to 0, got {pulses}"
+        );
+    }
+
+    #[test]
+    fn active_burning_tile_stays_hot_then_cools_gradually_after_burnout() {
+        use super::super::elements::{MIN_GLOW_HEAT, MIN_REACTIVE_HEAT};
+
+        let mut game = ActionGame::residential(7);
+        game.monsters.clear();
+        let spawn = Tile3D::from_vec2(game.player.position, 0);
+        // Find a sheltered combustible indoor tile (WoodFloor or Carpet) so rain never interferes.
+        let burn_tile = (spawn.y - 30..=spawn.y + 30)
+            .flat_map(|y| (spawn.x - 30..=spawn.x + 30).map(move |x| Tile3D::new(x, y, 0)))
+            .find(|&t| {
+                !game.rain_exposed(t)
+                    && game.stage.has_floor(t)
+                    && game.prop_anchor_at(t).is_none()
+                    && game.spatial_cell(t).is_some_and(|c| {
+                        !blocks_fire(c.kind)
+                            && matches!(
+                                c.surface,
+                                super::super::Surface::WoodFloor | super::super::Surface::Carpet
+                            )
+                            && c.material == Material::None
+                    })
+            })
+            .expect("sheltered combustible indoor floor tile in Birch Street");
+
+        // Give the tile finite surface fuel (5 pulses) and ignite it.
+        game.elements.set_fuel(burn_tile, 5);
+        game.deposit_heat(burn_tile, 500);
+        for _ in 0..5 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+            assert!(
+                game.burning_tiles().contains(&burn_tile),
+                "tile should stay burning while fuel lasts"
+            );
+            assert!(
+                game.elements.is_burning(burn_tile),
+                "ElementField::is_burning should track active burning tile"
+            );
+            assert!(
+                game.element_sample(burn_tile).heat >= MIN_REACTIVE_HEAT,
+                "burning tile should remain hot while fuel lasts"
+            );
+        }
+
+        // Fuel is now exhausted; next pulse clears burning status and begins gradual cooling.
+        for _ in 0..6 {
+            game.step(ActionInput::default());
+        }
+        assert!(
+            !game.burning_tiles().contains(&burn_tile),
+            "burned-out tile must leave burning_tiles"
+        );
+        assert!(!game.elements.is_burning(burn_tile));
+        let post_burn_heat = game.element_sample(burn_tile).heat;
+        assert!(
+            post_burn_heat >= MIN_REACTIVE_HEAT,
+            "burned-out ground should still start hot before cooling: {post_burn_heat}"
+        );
+
+        let mut saw_cooling_tail = false;
+        let mut cooled_to_ambient = false;
+        for _ in 0..300 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+            let h = game.element_sample(burn_tile).heat;
+            if (MIN_GLOW_HEAT..MIN_REACTIVE_HEAT).contains(&h) {
+                saw_cooling_tail = true;
+            }
+            if h == 0 {
+                cooled_to_ambient = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cooling_tail,
+            "burned-out tile should pass smoothly through the safe cooling glow regime"
+        );
+        assert!(
+            cooled_to_ambient,
+            "burned-out tile should eventually cool all the way to ambient"
+        );
+    }
+
+    #[test]
+    fn non_burning_heated_ground_cools_gradually_and_rain_accelerates_cooling() {
+        use super::super::elements::{MIN_GLOW_HEAT, MIN_REACTIVE_HEAT};
+
+        let mut game = ActionGame::residential(7);
+        game.monsters.clear();
+        let spawn = Tile3D::from_vec2(game.player.position, 0);
+        // Find a sheltered non-combustible tile (e.g. gas station canopy or kitchen tile)
+        // and a nearby rain-exposed non-combustible road/sidewalk tile within the player rain window.
+        let sheltered = (spawn.y - 40..=spawn.y + 40)
+            .flat_map(|y| (spawn.x - 40..=spawn.x + 40).map(move |x| Tile3D::new(x, y, 0)))
+            .find(|&t| {
+                !game.rain_exposed(t)
+                    && game.stage.has_floor(t)
+                    && game.prop_anchor_at(t).is_none()
+                    && game.spatial_cell(t).is_some_and(|c| {
+                        !blocks_fire(c.kind)
+                            && c.surface.thermal_profile().ignition.is_none()
+                            && c.material == Material::None
+                    })
+            })
+            .expect("sheltered non-combustible tile");
+        let exposed = (-4..=4)
+            .flat_map(|dy| (-4..=4).map(move |dx| Tile3D::new(spawn.x + dx, spawn.y + dy, 0)))
+            .find(|&t| {
+                t != spawn
+                    && t != sheltered
+                    && (t.x - sheltered.x).abs() + (t.y - sheltered.y).abs() > 3
+                    && game.rain_exposed(t)
+                    && game.stage.has_floor(t)
+                    && game.prop_anchor_at(t).is_none()
+                    && game.spatial_cell(t).is_some_and(|c| {
+                        !blocks_fire(c.kind)
+                            && c.surface.thermal_profile().ignition.is_none()
+                            && c.material == Material::None
+                    })
+            })
+            .expect("rain-exposed non-combustible tile near spawn");
+
+        game.deposit_heat(sheltered, 600);
+        game.deposit_heat(exposed, 600);
+        // Ensure exposed tile receives rain cancellation while both cool.
+        for _ in 0..24 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+        }
+        let dry_heat = game.element_sample(sheltered).heat;
+        let rain_heat = game.element_sample(exposed).heat;
+        assert!(
+            dry_heat < 600 && dry_heat > MIN_GLOW_HEAT,
+            "dry non-burning ground should cool gradually, got {dry_heat}"
+        );
+        assert!(
+            rain_heat < dry_heat,
+            "rain must accelerate ground cooling: rain={rain_heat} dry={dry_heat}"
+        );
+
+        // Continue stepping until sheltered tile crosses MIN_REACTIVE_HEAT and cools to ambient.
+        for _ in 0..250 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+            if game.element_sample(sheltered).heat == 0 {
+                break;
+            }
+        }
+        assert!(game.element_sample(sheltered).heat < MIN_REACTIVE_HEAT);
+        assert_eq!(game.element_sample(sheltered).heat, 0);
+    }
+
+    #[test]
+    fn heated_tiles_returns_sorted_entries_and_drops_cooled_tiles() {
+        use super::super::elements::MIN_GLOW_HEAT;
+
+        let mut game = ActionGame::residential(7);
+        game.monsters.clear();
+        let spawn = Tile3D::from_vec2(game.player.position, 0);
+        let t_cool = Tile3D::new(spawn.x + 2, spawn.y + 1, 0);
+        let t_hot = Tile3D::new(spawn.x - 1, spawn.y - 1, 0);
+        let t_upper = Tile3D::new(spawn.x, spawn.y, 1);
+
+        // Deposit in unsorted order.
+        game.deposit_heat(t_upper, 300);
+        game.deposit_heat(t_cool, MIN_GLOW_HEAT + 2);
+        game.deposit_heat(t_hot, 500);
+
+        let list = game.heated_tiles(MIN_GLOW_HEAT);
+        assert_eq!(list.len(), 3);
+        assert!(
+            list.windows(2)
+                .all(|w| (w[0].0.floor, w[0].0.y, w[0].0.x) < (w[1].0.floor, w[1].0.y, w[1].0.x)),
+            "heated_tiles must be sorted by (floor, y, x): {list:?}"
+        );
+        assert_eq!(list[0], (t_hot, 500));
+        assert_eq!(list[1], (t_cool, MIN_GLOW_HEAT + 2));
+        assert_eq!(list[2], (t_upper, 300));
+
+        // Step enough pulses for t_cool (at MIN_GLOW_HEAT + 2) to drop below MIN_GLOW_HEAT.
+        for _ in 0..3 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+        }
+        let after = game.heated_tiles(MIN_GLOW_HEAT);
+        assert!(
+            !after.iter().any(|(tile, _)| *tile == t_cool),
+            "cooled tile below MIN_GLOW_HEAT must be dropped: {after:?}"
+        );
+        assert!(
+            after.iter().any(|(tile, _)| *tile == t_hot),
+            "hotter tile must remain in heated_tiles: {after:?}"
         );
     }
 }

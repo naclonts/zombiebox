@@ -40,8 +40,8 @@ pub use mesh::{
 pub use scene::{
     BuildingCutawayState, BuildingSnapshot, CacheSnapshot, CacheSyncMode, CachedChunk,
     ChunkSnapshot, ChunkTerrainSnapshot, DirtyChunkDelta, DynamicSceneState, FloorCellSnapshot,
-    FrameSnapshot, LocalVisibilityGrid, PlayerSnapshot, SceneCache, SceneConfig, SceneManager,
-    TileSnapshot, VisibilityCell, halo_affected_chunks,
+    FrameSnapshot, HeatedTileSnapshot, LocalVisibilityGrid, PlayerSnapshot, SceneCache,
+    SceneConfig, SceneManager, TileSnapshot, VisibilityCell, halo_affected_chunks,
 };
 
 #[cfg(feature = "gpu")]

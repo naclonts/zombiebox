@@ -5,7 +5,7 @@ use crate::{
     mesh::{
         FaceMask, GeometryTag, MaterialFlags, MeshBuffer, MeshBuilder, VertexMeta, emit_box_min_max,
     },
-    scene::{BlastSnapshotKind, point_has_line_of_sight},
+    scene::{BlastSnapshotKind, HeatedTileSnapshot, point_has_line_of_sight},
 };
 use glam::Vec3;
 use zombiebox_core::{
@@ -530,6 +530,13 @@ impl Effects {
                         tile.floor,
                     );
                 }
+            }
+        }
+        for heated in &frame.dynamic.heated {
+            if heated.heat >= zombiebox_core::MIN_GLOW_HEAT
+                && tile_visible(frame, heated.position, heated.tile.floor)
+            {
+                emit_heated_ground(&mut mesh, *heated, frame.dynamic.sim_tick);
             }
         }
         for &(tile, pos) in &frame.dynamic.burning {
@@ -1547,6 +1554,192 @@ fn emit_flame(mesh: &mut MeshBuilder, flame: Flame) {
         }
     }
 }
+fn ground_render_normal(normal: SimVec3) -> Vec3 {
+    let raw = Vec3::new(normal.x, normal.z, normal.y);
+    if raw.length_squared() > 1e-4 {
+        let unit = raw.normalize();
+        if unit.y < 0.0 { -unit } else { unit }
+    } else {
+        Vec3::Y
+    }
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn lerp_rgb3(low: [f32; 3], mid: [f32; 3], high: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.5 {
+        lerp_rgb(low, mid, t * 2.0)
+    } else {
+        lerp_rgb(mid, high, (t - 0.5) * 2.0)
+    }
+}
+
+/// Emits multi-layered glowing hot ground aligned to the tile's surface normal.
+///
+/// Two regimes anchored at `MIN_REACTIVE_HEAT` (140):
+/// - Cooling safe tail (`MIN_GLOW_HEAT..MIN_REACTIVE_HEAT`): dim crimson outer halo only.
+/// - Lethal hazard (`MIN_REACTIVE_HEAT..=ELEMENT_MAX_VALUE`): vivid outer halo, inner hot coal
+///   core, and subtle stateless rising ember flecks.
+fn emit_heated_ground(mesh: &mut MeshBuilder, heated: HeatedTileSnapshot, sim_tick: u64) {
+    use zombiebox_core::{ELEMENT_MAX_VALUE, MIN_GLOW_HEAT, MIN_REACTIVE_HEAT, mix64};
+
+    if heated.heat < MIN_GLOW_HEAT {
+        return;
+    }
+
+    let n = ground_render_normal(heated.normal);
+    let hint = if n.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+    let t_a = n.cross(hint).normalize_or(Vec3::X);
+    let t_b = n.cross(t_a).normalize_or(Vec3::Z);
+
+    let key = (heated.tile.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (heated.tile.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (heated.tile.floor as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let hash = mix64(key);
+    let hash_phase = ((hash & 0xFFFF) as f32 / 65535.0) * std::f32::consts::TAU;
+    let hash_u = (((hash >> 16) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+    let hash_v = (((hash >> 32) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+    let pulse = 0.92 + 0.08 * (sim_tick as f32 * 0.14 + hash_phase).sin();
+
+    let base = render_point(heated.position);
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(heated.tile.floor)
+        .with_flags(MaterialFlags::UNLIT);
+
+    const FAN_SEGMENTS: usize = 8;
+    let emit_radial_fan = |mesh: &mut MeshBuilder,
+                           center: Vec3,
+                           radius: f32,
+                           angle_offset: f32,
+                           center_color: [f32; 4],
+                           rim_color: [f32; 4]| {
+        for i in 0..FAN_SEGMENTS {
+            let a0 = angle_offset + i as f32 * std::f32::consts::TAU / FAN_SEGMENTS as f32;
+            let a1 = angle_offset + (i + 1) as f32 * std::f32::consts::TAU / FAN_SEGMENTS as f32;
+            let v0 = center + (t_a * a0.cos() + t_b * a0.sin()) * radius;
+            let v1 = center + (t_a * a1.cos() + t_b * a1.sin()) * radius;
+            mesh.push_colored_triangle(center, center_color, v0, rim_color, v1, rim_color, meta);
+        }
+    };
+
+    const LAYER1_OFFSET: f32 = 0.030;
+    const LAYER2_OFFSET: f32 = 0.036;
+
+    if heated.heat < MIN_REACTIVE_HEAT {
+        // Cooling safe tail: Layer 1 soft radial fan only, fading smoothly to 0 at MIN_GLOW_HEAT.
+        let cool_t = ((heated.heat - MIN_GLOW_HEAT) as f32
+            / (MIN_REACTIVE_HEAT - MIN_GLOW_HEAT) as f32)
+            .clamp(0.0, 1.0);
+        let radius = 0.26 + 0.16 * cool_t;
+        let rgb = lerp_rgb([0.24, 0.04, 0.02], [0.62, 0.11, 0.03], cool_t);
+        let alpha = (0.04 + 0.38 * cool_t) * pulse;
+        let center_color = [rgb[0], rgb[1], rgb[2], alpha];
+        let rim_color = [rgb[0] * 0.45, rgb[1] * 0.25, rgb[2] * 0.20, 0.0];
+        emit_radial_fan(
+            mesh,
+            base + n * LAYER1_OFFSET,
+            radius,
+            hash_phase,
+            center_color,
+            rim_color,
+        );
+        return;
+    }
+
+    // Lethal hazard regime: MIN_REACTIVE_HEAT..=ELEMENT_MAX_VALUE.
+    let hot_t = ((heated.heat.min(ELEMENT_MAX_VALUE) - MIN_REACTIVE_HEAT) as f32
+        / (ELEMENT_MAX_VALUE - MIN_REACTIVE_HEAT) as f32)
+        .clamp(0.0, 1.0);
+    let intensity = hot_t.powf(0.65);
+
+    // Layer 1: outer radial heat halo.
+    let outer_radius = 0.42 + 0.16 * intensity;
+    let outer_rgb = lerp_rgb3(
+        [0.62, 0.11, 0.03],
+        [0.96, 0.34, 0.04],
+        [1.00, 0.58, 0.10],
+        intensity,
+    );
+    let outer_alpha = (0.42 + 0.40 * intensity) * pulse;
+    emit_radial_fan(
+        mesh,
+        base + n * LAYER1_OFFSET,
+        outer_radius,
+        hash_phase,
+        [outer_rgb[0], outer_rgb[1], outer_rgb[2], outer_alpha],
+        [
+            outer_rgb[0] * 0.65,
+            outer_rgb[1] * 0.30,
+            outer_rgb[2] * 0.15,
+            0.0,
+        ],
+    );
+
+    // Layer 2: inner hot coal core with slight deterministic tangent offset & rotation.
+    let core_radius = 0.14 + 0.20 * intensity;
+    let core_center =
+        base + n * LAYER2_OFFSET + (t_a * hash_u + t_b * hash_v) * (0.05 * (0.4 + 0.6 * intensity));
+    let core_rgb = lerp_rgb3(
+        [0.96, 0.36, 0.05],
+        [1.00, 0.72, 0.18],
+        [1.00, 0.95, 0.72],
+        intensity,
+    );
+    let core_alpha = (0.28 + 0.64 * intensity) * pulse;
+    emit_radial_fan(
+        mesh,
+        core_center,
+        core_radius,
+        hash_phase + 0.39,
+        [core_rgb[0], core_rgb[1], core_rgb[2], core_alpha],
+        [
+            core_rgb[0] * 0.85,
+            core_rgb[1] * 0.45,
+            core_rgb[2] * 0.10,
+            0.0,
+        ],
+    );
+
+    // Layer 3: subtle stateless rising ember flecks (1 for 140..450, 2 for 450..=1000).
+    let fleck_count = if heated.heat >= 450 { 2 } else { 1 };
+    let max_rise = 0.22 + 0.16 * intensity;
+    for idx in 0..fleck_count {
+        let speed = 0.018 + 0.004 * idx as f32;
+        let life = (sim_tick as f32 * speed + hash_phase * 0.16 + idx as f32 * 0.53).fract();
+        let angle = hash_phase + idx as f32 * 2.4 + life * 2.5;
+        let lateral_r = (0.10 + 0.14 * intensity) * (0.55 + 0.45 * (angle * 0.7).cos().abs());
+        let lateral = (t_a * angle.cos() + t_b * angle.sin()) * lateral_r;
+        let ember_center = base + n * 0.04 + Vec3::Y * ((max_rise - 0.04) * life) + lateral;
+        let fade = (life * 6.0).min(1.0) * (1.0 - life).powf(1.3);
+        let alpha = fade * (0.48 + 0.48 * intensity);
+        let half_h = (0.026 + 0.016 * intensity) * (1.0 - 0.35 * life);
+        let half_w = (0.018 + 0.010 * intensity) * (1.0 - 0.30 * life);
+        let body_col = [1.0, 0.84 + 0.14 * intensity, 0.30 + 0.48 * intensity, alpha];
+        let tip_col = [1.0, 0.44, 0.08, alpha * 0.35];
+        emit_tapered_ribbon(
+            mesh,
+            ember_center - Vec3::Y * half_h,
+            ember_center + Vec3::Y * half_h,
+            half_w,
+            0.5,
+            tip_col,
+            body_col,
+            tip_col,
+            hash_phase + idx as f32 * 1.1,
+            meta,
+        );
+    }
+}
+
 fn cube(mesh: &mut MeshBuilder, p: SimVec3, r: f32, color: [f32; 4], floor: Floor) {
     let center = Vec3::new(p.x, p.z, p.y);
     let meta = VertexMeta::DEFAULT
@@ -2119,5 +2312,119 @@ mod tests {
                 "{material:?} dust puff expectation mismatch"
             );
         }
+    }
+
+    #[test]
+    fn heated_ground_emits_valid_layered_geometry_scaling_with_heat_and_normal() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        frame.dynamic.burning.clear();
+        frame.dynamic.heated.clear();
+        frame.dynamic.sim_tick = 18;
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+
+        let tile = game.player_tile();
+        let pos = SimVec3::new(
+            tile.x as f32,
+            tile.y as f32,
+            frame.dynamic.player.foot_pos.z,
+        );
+
+        let build = |frame: &mut FrameSnapshot, heat: u16, normal: SimVec3| -> MeshBuffer {
+            frame.dynamic.heated = vec![HeatedTileSnapshot {
+                tile,
+                position: pos,
+                normal,
+                heat,
+            }];
+            let mesh = Effects::new().prepare(frame, 0.0);
+            mesh.validate().unwrap();
+            mesh
+        };
+
+        // Below MIN_GLOW_HEAT emits nothing.
+        let cold = build(&mut frame, zombiebox_core::MIN_GLOW_HEAT - 1, SimVec3::Z);
+        assert!(cold.is_empty());
+
+        // Cooling safe tail (80): Layer 1 only (8 triangles), no core or ember flecks.
+        let cooling = build(&mut frame, 80, SimVec3::Z);
+        assert_eq!(cooling.triangle_count(), 8);
+
+        // Lethal threshold (140): Layer 1 (8) + Layer 2 (8) + 1 fleck (8) = 24 triangles.
+        let threshold = build(&mut frame, zombiebox_core::MIN_REACTIVE_HEAT, SimVec3::Z);
+        assert_eq!(threshold.triangle_count(), 24);
+
+        // Mid-hot (400): Layer 1 + Layer 2 + 1 fleck = 24 triangles.
+        let warm = build(&mut frame, 400, SimVec3::Z);
+        assert_eq!(warm.triangle_count(), 24);
+
+        // Peak hot (1000): Layer 1 + Layer 2 + 2 flecks = 32 triangles.
+        let peak = build(&mut frame, zombiebox_core::ELEMENT_MAX_VALUE, SimVec3::Z);
+        assert_eq!(peak.triangle_count(), 32);
+
+        // Every vertex carries Effect tag, UNLIT flag, and the tile's floor.
+        for v in &peak.vertices {
+            let meta = v.unpacked_meta();
+            assert_eq!(meta.tag, GeometryTag::Effect);
+            assert!(meta.flags.contains(MaterialFlags::UNLIT));
+            assert_eq!(meta.floor, tile.floor);
+        }
+
+        // Layer 1 radial extent, peak brightness (RGB sum), and peak alpha decrease smoothly as heat cools.
+        let max_radial = |mesh: &MeshBuffer| -> f32 {
+            mesh.vertices.iter().take(24).fold(0.0_f32, |acc, v| {
+                acc.max((v.position[0] - pos.x).hypot(v.position[2] - pos.y))
+            })
+        };
+        let peak_luma = |mesh: &MeshBuffer| -> f32 {
+            mesh.vertices
+                .iter()
+                .map(|v| v.color[0] + v.color[1] + v.color[2])
+                .fold(0.0_f32, f32::max)
+        };
+        let peak_alpha = |mesh: &MeshBuffer| -> f32 {
+            mesh.vertices
+                .iter()
+                .map(|v| v.color[3])
+                .fold(0.0_f32, f32::max)
+        };
+
+        assert!(max_radial(&peak) > max_radial(&warm));
+        assert!(max_radial(&warm) > max_radial(&threshold));
+        assert!(max_radial(&threshold) > max_radial(&cooling));
+
+        assert!(peak_luma(&peak) > peak_luma(&warm));
+        assert!(peak_luma(&warm) > peak_luma(&threshold));
+        assert!(peak_luma(&threshold) > peak_luma(&cooling));
+
+        assert!(peak_alpha(&peak) > peak_alpha(&warm));
+        assert!(peak_alpha(&warm) > peak_alpha(&threshold));
+        assert!(peak_alpha(&threshold) > peak_alpha(&cooling));
+
+        // Conforms to a sloped tile normal with upward/normal-aligned CCW winding.
+        let sloped_normal = SimVec3::new(0.35, -0.25, 0.90).normalized();
+        let expected_n = ground_render_normal(sloped_normal);
+        let sloped = build(&mut frame, 600, sloped_normal);
+        // First 16 triangles are Layer 1 & Layer 2 ground fans.
+        for tri in sloped.indices.chunks_exact(3).take(16) {
+            let p0 = Vec3::from_array(sloped.vertices[tri[0] as usize].position);
+            let p1 = Vec3::from_array(sloped.vertices[tri[1] as usize].position);
+            let p2 = Vec3::from_array(sloped.vertices[tri[2] as usize].position);
+            let face_n = (p1 - p0).cross(p2 - p0).normalize();
+            assert!(
+                face_n.dot(expected_n) > 0.99,
+                "ground fan must align CCW with sloped normal: face={face_n:?} expected={expected_n:?}"
+            );
+        }
+
+        // Respects TileVisibility::Hidden.
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Hidden;
+        }
+        let hidden = Effects::new().prepare(&frame, 0.0);
+        assert!(hidden.is_empty());
     }
 }

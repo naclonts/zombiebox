@@ -418,6 +418,14 @@ pub enum BlastSnapshotKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeatedTileSnapshot {
+    pub tile: zombiebox_core::Tile3D,
+    pub position: SimVec3,
+    pub normal: SimVec3,
+    pub heat: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlastSnapshot {
     pub id: u32,
     pub kind: BlastSnapshotKind,
@@ -519,6 +527,8 @@ pub struct DynamicSceneState {
     pub blasts: Vec<BlastSnapshot>,
     /// Visible positions of surfaces with ongoing combustion.
     pub burning: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
+    /// Local heated ground/floor tiles at or above `MIN_GLOW_HEAT`.
+    pub heated: Vec<HeatedTileSnapshot>,
     pub rain: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
     pub sprinkler: Vec<(zombiebox_core::Tile3D, zombiebox_core::Vec3)>,
     pub building_cutaways: Vec<BuildingCutawayState>,

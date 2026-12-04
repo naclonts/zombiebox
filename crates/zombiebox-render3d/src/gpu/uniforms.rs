@@ -248,6 +248,73 @@ impl SceneLightingUniforms {
             camera.focus.distance_squared(Vec3::new(x, y, z)) <= (18.0 + radius).powi(2)
         });
         candidates.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        candidates.truncate(MAX_POINT_LIGHTS);
+
+        // Allocate up to 6 leftover slots to spatially spaced visible heated tiles above
+        // MIN_REACTIVE_HEAT so hot ground subtly warms nearby surfaces without ever starving
+        // static lights or dynamic weapon/blast flashes.
+        const MAX_HEATED_POINT_LIGHTS: usize = 6;
+        const HEATED_LIGHT_MIN_SPACING_SQ: f32 = 2.5 * 2.5;
+        let remaining_slots = MAX_POINT_LIGHTS
+            .saturating_sub(candidates.len())
+            .min(MAX_HEATED_POINT_LIGHTS);
+        if remaining_slots > 0 && !scene.heated.is_empty() {
+            use zombiebox_core::{ELEMENT_MAX_VALUE, MIN_REACTIVE_HEAT, TileVisibility};
+            let mut heated_candidates = Vec::new();
+            for heated in &scene.heated {
+                if heated.heat <= MIN_REACTIVE_HEAT
+                    || scene.local_visibility.visibility_at(heated.tile) != TileVisibility::Visible
+                {
+                    continue;
+                }
+                let hot_t = ((heated.heat.min(ELEMENT_MAX_VALUE) - MIN_REACTIVE_HEAT) as f32
+                    / (ELEMENT_MAX_VALUE - MIN_REACTIVE_HEAT) as f32)
+                    .clamp(0.0, 1.0);
+                let curve = hot_t.powf(0.75);
+                let radius = 3.6 * curve;
+                let intensity = 0.65 * curve;
+                if radius <= 0.02 || intensity <= 0.005 {
+                    continue;
+                }
+                let render_pos = sim_to_render_point(heated.position) + Vec3::Y * 0.35;
+                if camera.focus.distance_squared(render_pos) > (18.0 + radius).powi(2) {
+                    continue;
+                }
+                let color = [1.0, 0.44 + 0.18 * curve, 0.10 + 0.06 * curve];
+                let mut point = PointLightGpu::new(render_pos, radius, color, intensity);
+                point.color_and_floor[3] = f32::from(heated.tile.floor);
+                heated_candidates.push(point);
+            }
+            heated_candidates.sort_by(|a, b| score(b).total_cmp(&score(a)));
+            let mut chosen: Vec<PointLightGpu> = Vec::with_capacity(remaining_slots);
+            for light in heated_candidates {
+                if chosen.len() >= remaining_slots {
+                    break;
+                }
+                let pos = Vec3::new(
+                    light.pos_and_radius[0],
+                    light.pos_and_radius[1],
+                    light.pos_and_radius[2],
+                );
+                let floor = light.color_and_floor[3];
+                let too_close = chosen.iter().any(|existing| {
+                    if (existing.color_and_floor[3] - floor).abs() > 0.5 {
+                        return false;
+                    }
+                    let epos = Vec3::new(
+                        existing.pos_and_radius[0],
+                        existing.pos_and_radius[1],
+                        existing.pos_and_radius[2],
+                    );
+                    pos.distance_squared(epos) < HEATED_LIGHT_MIN_SPACING_SQ
+                });
+                if !too_close {
+                    chosen.push(light);
+                }
+            }
+            candidates.extend(chosen);
+        }
+
         result.set_point_lights(&candidates);
         result
     }
@@ -280,4 +347,94 @@ impl SceneLightingUniforms {
 pub struct UpscaleUniforms {
     pub output_is_srgb: u32,
     pub _pad: [u32; 3],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::{CameraRig, CameraTarget};
+    use crate::scene::{FlashSnapshot, HeatedTileSnapshot, SceneManager};
+    use zombiebox_core::{
+        ActionGame, ELEMENT_MAX_VALUE, MIN_REACTIVE_HEAT, Tile3D, TileVisibility, Vec3 as SimVec3,
+    };
+
+    #[test]
+    fn heated_point_lights_fade_to_zero_at_threshold_space_out_and_never_starve_existing_lights() {
+        let game = ActionGame::residential(42);
+        let mut manager = SceneManager::new();
+        let mut rig = CameraRig::new(640, 360);
+        let focus_pos = game.player_body().position;
+        let cam = rig.update(
+            CameraTarget {
+                position: focus_pos,
+                ..Default::default()
+            },
+            0.016,
+        );
+        let mut frame = manager.prepare(&game, &cam, 0.016);
+        frame.dynamic.lights.clear();
+        frame.dynamic.dynamic_flashes.clear();
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        let origin = game.player_tile();
+
+        // At MIN_REACTIVE_HEAT (140), heated light fades to zero and emits nothing.
+        frame.dynamic.heated = vec![HeatedTileSnapshot {
+            tile: origin,
+            position: SimVec3::new(origin.x as f32, origin.y as f32, focus_pos.z),
+            normal: SimVec3::Z,
+            heat: MIN_REACTIVE_HEAT,
+        }];
+        let at_threshold = SceneLightingUniforms::for_scene(&frame.dynamic, &cam);
+        assert_eq!(at_threshold.counts_and_flags[0], 0);
+
+        // Hot tile emits warm orange floor-scoped light that strengthens with heat.
+        frame.dynamic.heated[0].heat = 400;
+        let mid = SceneLightingUniforms::for_scene(&frame.dynamic, &cam);
+        assert_eq!(mid.counts_and_flags[0], 1);
+        frame.dynamic.heated[0].heat = ELEMENT_MAX_VALUE;
+        let peak = SceneLightingUniforms::for_scene(&frame.dynamic, &cam);
+        assert_eq!(peak.counts_and_flags[0], 1);
+        let mid_l = mid.point_lights[0];
+        let peak_l = peak.point_lights[0];
+        assert!(peak_l.pos_and_radius[3] > mid_l.pos_and_radius[3]);
+        assert!(peak_l.color_and_floor[0] > mid_l.color_and_floor[0]);
+        assert_eq!(peak_l.color_and_floor[3], f32::from(origin.floor));
+
+        // Adjacent hot tiles are spatially spaced and capped to 6 slots.
+        frame.dynamic.heated.clear();
+        for i in 0..16 {
+            let t = Tile3D::new(origin.x + i, origin.y, origin.floor);
+            frame.dynamic.heated.push(HeatedTileSnapshot {
+                tile: t,
+                position: SimVec3::new(t.x as f32, t.y as f32, focus_pos.z),
+                normal: SimVec3::Z,
+                heat: ELEMENT_MAX_VALUE,
+            });
+        }
+        let dense = SceneLightingUniforms::for_scene(&frame.dynamic, &cam);
+        assert!(dense.counts_and_flags[0] <= 6 && dense.counts_and_flags[0] >= 3);
+
+        // When 32 flashes already fill the budget, heated tiles never starve them.
+        frame.dynamic.dynamic_flashes = (0..MAX_POINT_LIGHTS)
+            .map(|i| FlashSnapshot {
+                position: SimVec3::new(
+                    origin.x as f32 + (i % 4) as f32,
+                    origin.y as f32,
+                    focus_pos.z + 0.8,
+                ),
+                floor: origin.floor,
+                radius: 4.0,
+                intensity: 180,
+                ttl_ticks: 4,
+            })
+            .collect();
+        let full = SceneLightingUniforms::for_scene(&frame.dynamic, &cam);
+        assert_eq!(full.counts_and_flags[0] as usize, MAX_POINT_LIGHTS);
+        // Every light in `full` comes from the flashes (intensity 180/60 = 3.0 > heated max 0.65).
+        for light in &full.point_lights {
+            assert!(light.color_and_floor[0] > 2.0);
+        }
+    }
 }

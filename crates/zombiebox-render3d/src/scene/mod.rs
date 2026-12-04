@@ -19,9 +19,9 @@ pub use snapshot::{
     BlastSnapshot, BlastSnapshotKind, BuildingCutawayState, BuildingSnapshot, CHUNK_HALO_LEN,
     CHUNK_HALO_SIDE, CacheSnapshot, ChunkSnapshot, ChunkTerrainSnapshot,
     DEFAULT_VISIBILITY_HALF_EXTENT, DynamicSceneState, FlashSnapshot, FloorCellSnapshot,
-    FrameSnapshot, LightSnapshot, LocalVisibilityGrid, MAX_SNAPSHOT_FLOORS, PlayerSnapshot,
-    TileSnapshot, VisibilityCell, build_chunk_snapshot, compute_chunk_fingerprint_from_game,
-    hash_chunk_static_state,
+    FrameSnapshot, HeatedTileSnapshot, LightSnapshot, LocalVisibilityGrid, MAX_SNAPSHOT_FLOORS,
+    PlayerSnapshot, TileSnapshot, VisibilityCell, build_chunk_snapshot,
+    compute_chunk_fingerprint_from_game, hash_chunk_static_state,
 };
 
 pub const CUTAWAY_FADE_S: f32 = 0.16;
@@ -504,6 +504,28 @@ impl SceneManager {
             .map(|survivor| survivor.id)
             .collect();
 
+        let mut heated_supports = Vec::new();
+        let heated = game
+            .heated_tiles(zombiebox_core::MIN_GLOW_HEAT)
+            .into_iter()
+            .filter_map(|(tile, heat)| {
+                local_visibility.sample(tile)?;
+                heated_supports.clear();
+                game.spatial()
+                    .supports_at(tile.center(), &mut heated_supports);
+                let support = heated_supports
+                    .iter()
+                    .filter(|s| s.floor == tile.floor)
+                    .max_by(|a, b| a.z.total_cmp(&b.z))?;
+                Some(HeatedTileSnapshot {
+                    tile,
+                    position: SimVec3::new(tile.x as f32, tile.y as f32, support.z),
+                    normal: support.normal,
+                    heat,
+                })
+            })
+            .collect();
+
         let dynamic = DynamicSceneState {
             sim_tick: tick,
             mode: game.mode(),
@@ -548,6 +570,7 @@ impl SceneManager {
                     ))
                 })
                 .collect(),
+            heated,
             rain,
             sprinkler: if game.sprinkler_active() {
                 game.sprinkler_tiles()
@@ -1385,5 +1408,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scene_snapshot_tracks_burning_and_cooling_heated_tiles_and_drops_below_glow_threshold() {
+        let mut game = ActionGame::residential(42);
+        let focus = game.player_tile();
+        let burn_tile = (focus.y - 24..=focus.y + 24)
+            .flat_map(|y| (focus.x - 24..=focus.x + 24).map(move |x| Tile3D::new(x, y, 0)))
+            .find(|&t| {
+                !game.rain_exposed(t)
+                    && game.tile_render_info(t.pos(), t.floor).is_some_and(|info| {
+                        matches!(
+                            info.surface,
+                            zombiebox_core::Surface::WoodFloor | zombiebox_core::Surface::Carpet
+                        ) && info.kind == TileKind::Empty
+                    })
+            })
+            .expect("sheltered combustible indoor tile");
+        let cooling_tile = Tile3D::new(focus.x + 1, focus.y, focus.floor);
+        assert!(game.deposit_heat(burn_tile, 500));
+        assert!(game.deposit_heat(cooling_tile, zombiebox_core::MIN_GLOW_HEAT + 2));
+
+        // Step one elemental pulse so burn_tile ignites and cooling_tile stays just above MIN_GLOW_HEAT.
+        for _ in 0..6 {
+            game.step(ActionInput::default());
+        }
+        let mut manager = SceneManager::new();
+        let frame = manager.prepare_at_focus(&game, focus.pos(), 0.016);
+        assert!(
+            frame.dynamic.burning.iter().any(|(t, _)| *t == burn_tile),
+            "burning tile should be present in burning"
+        );
+        let burn_snap = frame
+            .dynamic
+            .heated
+            .iter()
+            .find(|h| h.tile == burn_tile)
+            .expect("burning tile should also appear in heated");
+        assert!(burn_snap.heat >= zombiebox_core::MIN_REACTIVE_HEAT);
+        assert!(burn_snap.normal.length() > 0.9);
+
+        let cool_snap = frame
+            .dynamic
+            .heated
+            .iter()
+            .find(|h| h.tile == cooling_tile)
+            .expect("non-burning cooling tile above MIN_GLOW_HEAT should appear in heated");
+        assert!(cool_snap.heat >= zombiebox_core::MIN_GLOW_HEAT);
+        assert!(
+            !frame
+                .dynamic
+                .burning
+                .iter()
+                .any(|(t, _)| *t == cooling_tile)
+        );
+
+        // Step a few more pulses so cooling_tile drops below MIN_GLOW_HEAT while burn_tile remains.
+        for _ in 0..4 {
+            for _ in 0..6 {
+                game.step(ActionInput::default());
+            }
+        }
+        let later = manager.prepare_at_focus(&game, focus.pos(), 0.016);
+        assert!(
+            !later.dynamic.heated.iter().any(|h| h.tile == cooling_tile),
+            "cooled tile below MIN_GLOW_HEAT must drop from dynamic.heated"
+        );
+        assert!(
+            later.dynamic.heated.iter().any(|h| h.tile == burn_tile),
+            "burning tile must remain in dynamic.heated"
+        );
     }
 }

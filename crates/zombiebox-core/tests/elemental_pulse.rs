@@ -1,6 +1,6 @@
 use zombiebox_core::{
     ActionEvent, ActionGame, ActionInput, BuildingKind, ELEMENT_MAX_ACTIVE_CELLS,
-    ELEMENT_MAX_VALUE, ElementSample, ROCKET_HEAT_PULSE, Tile3D, Vec2, Weapon,
+    ELEMENT_MAX_VALUE, ElementSample, ROCKET_HEAT_PULSE, Tile3D, Vec2, Weapon, heat_cooling_step,
 };
 
 #[test]
@@ -64,7 +64,11 @@ fn elemental_field_cancels_cools_is_floor_scoped_and_bounds_capacity() {
     for _ in 0..6 {
         game.step(ActionInput::default());
     }
-    assert_eq!(game.element_sample(tile).heat, ELEMENT_MAX_VALUE - 3);
+    let initial_tile_heat = ELEMENT_MAX_VALUE - 2;
+    assert_eq!(
+        game.element_sample(tile).heat,
+        initial_tile_heat - heat_cooling_step(initial_tile_heat)
+    );
     assert_eq!(game.element_sample(tile).wetness, 0);
     assert_eq!(game.element_sample(upper).heat, 9);
     assert_eq!(game.element_sample(puddle).wetness, ELEMENT_MAX_VALUE - 1);

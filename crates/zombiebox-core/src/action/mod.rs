@@ -29,8 +29,8 @@ pub use actors::ActorId;
 pub use ai::{MonsterSpec, monster_spec};
 pub use block::VISIBILITY_RANGE;
 pub use elements::{
-    ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE,
-    ROCKET_HEAT_PULSE, ThermalProfile,
+    ELEMENT_MAX_ACTIVE_CELLS, ELEMENT_MAX_VALUE, ElementSample, FLAME_HEAT_PULSE, MIN_GLOW_HEAT,
+    MIN_REACTIVE_HEAT, ROCKET_HEAT_PULSE, ThermalProfile, heat_cooling_step,
 };
 pub use fort::{
     CardinalSide, FORT_CACHE_ID_BASE, FORT_SIZE, FortBlueprint, FortCacheSpec, FortGate,
@@ -1918,7 +1918,12 @@ impl ActionGame {
         self.hail_from_county_fort();
 
         if let Stage::County(county) = &mut self.stage {
-            let scavenger_hazards = self.elements.heated_tiles(140).into_iter().map(|(tile, _)| tile).collect();
+            let scavenger_hazards = self
+                .elements
+                .heated_tiles(elements::MIN_REACTIVE_HEAT)
+                .into_iter()
+                .map(|(tile, _)| tile)
+                .collect();
             let scavenger_bodies: Vec<_> = [Some(BodyObstacle {
                 foot: self.player_body.position,
                 shape: PLAYER_SHAPE,

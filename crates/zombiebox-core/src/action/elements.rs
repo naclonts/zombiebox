@@ -7,6 +7,16 @@ pub const ELEMENT_MAX_VALUE: u16 = 1000;
 pub const ELEMENT_MAX_ACTIVE_CELLS: usize = 4096;
 pub const ROCKET_HEAT_PULSE: u16 = 100;
 pub const FLAME_HEAT_PULSE: u16 = 75;
+/// Minimum heat above ambient that triggers thermal reactions (injury, structural damage, avoidance).
+pub const MIN_REACTIVE_HEAT: u16 = 140;
+/// Minimum heat above ambient that renders a residual ground glow while cooling.
+pub const MIN_GLOW_HEAT: u16 = 60;
+
+/// Heat lost per relaxation pulse (every 6 ticks / 0.1 s) for non-burning cells.
+/// Produces gradual ambient cooling (~11.5 s from 1000 to `< MIN_REACTIVE_HEAT`, ~21.3 s to 0).
+pub const fn heat_cooling_step(heat: u16) -> u16 {
+    if heat == 0 { 0 } else { 1 + heat / 64 }
+}
 
 /// Thresholds in the action field's heat units. `None` means the material does
 /// not undergo that transition within the simulation (for example, glass does
@@ -105,6 +115,12 @@ impl ElementField {
         self.burning.clone()
     }
 
+    pub fn is_burning(&self, tile: Tile3D) -> bool {
+        self.burning
+            .binary_search_by_key(&(tile.floor, tile.y, tile.x), |t| (t.floor, t.y, t.x))
+            .is_ok()
+    }
+
     pub fn fuel(&self, tile: Tile3D) -> Option<u16> {
         self.fuel.get(&tile).copied()
     }
@@ -120,6 +136,12 @@ impl ElementField {
         true
     }
     pub fn set_burning(&mut self, tiles: Vec<Tile3D>) {
+        debug_assert!(
+            tiles
+                .windows(2)
+                .all(|w| (w[0].floor, w[0].y, w[0].x) < (w[1].floor, w[1].y, w[1].x)),
+            "burning tiles must be strictly sorted and unique by (floor, y, x)"
+        );
         self.burning = tiles;
     }
     pub fn debit_heat(&mut self, tile: Tile3D, amount: u16) {
@@ -167,13 +189,20 @@ impl ElementField {
     }
 
     pub fn relax(&mut self, mut active: impl FnMut(Tile3D) -> bool) {
-        self.cells.retain(|tile, cell| {
+        let mut cells = std::mem::take(&mut self.cells);
+        cells.retain(|tile, cell| {
             if !active(*tile) {
                 return true;
             }
-            cell.heat = cell.heat.saturating_sub(1);
+            let cool = if self.is_burning(*tile) {
+                1
+            } else {
+                heat_cooling_step(cell.heat)
+            };
+            cell.heat = cell.heat.saturating_sub(cool);
             cell.wetness = cell.wetness.saturating_sub(1);
             cell.heat != 0 || cell.wetness != 0
         });
+        self.cells = cells;
     }
 }
