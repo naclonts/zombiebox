@@ -2,7 +2,7 @@
 use super::{Building, CHUNK_SIZE, Feature, Position, StructureId, World};
 use crate::action::groups::{REGION_SIDE_CHUNKS, RegionKey};
 use crate::action::{BuildingUid, Tile3D};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum SiteKey {
@@ -421,33 +421,45 @@ fn ground_routes<K: Copy + Ord>(
     x0: i32,
     y0: i32,
 ) -> Vec<(K, TripRoute)> {
+    const SIDE: i32 = (REGION_SIDE_CHUNKS + 2) * CHUNK_SIZE;
+    const STEPS: [(i32, i32); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)];
+    const UNSEEN: u8 = 0;
+    const BLOCKED: u8 = 1;
+    const START: u8 = 2;
+    const FIRST_STEP: u8 = 3;
     let min_x = (x0 - 1) * CHUNK_SIZE;
     let min_y = (y0 - 1) * CHUNK_SIZE;
-    let max_x = (x0 + REGION_SIDE_CHUNKS + 1) * CHUNK_SIZE;
-    let max_y = (y0 + REGION_SIDE_CHUNKS + 1) * CHUNK_SIZE;
+    let index = |p: Position| {
+        let x = p.x - min_x;
+        let y = p.y - min_y;
+        ((0..SIDE).contains(&x) && (0..SIDE).contains(&y)).then(|| (y * SIDE + x) as usize)
+    };
     let start_pos = Position::new(start.x, start.y);
-    let mut previous = HashMap::new();
-    let mut queue = VecDeque::from([start_pos]);
-    previous.insert(start_pos, start_pos);
     let mut pending: HashSet<_> = destinations
         .iter()
         .map(|(_, tile)| Position::new(tile.x, tile.y))
+        .filter(|&p| p != start_pos && index(p).is_some())
         .collect();
-    pending.remove(&start_pos);
+    // One byte per cell records the incoming direction or a blocked tile.
+    // Repeated encounters with the same blocked tile avoid terrain sampling.
+    let mut previous = vec![UNSEEN; (SIDE * SIDE) as usize];
+    if let Some(start_index) = index(start_pos) {
+        previous[start_index] = START;
+    }
+    let mut queue = VecDeque::from([start_pos]);
     while !pending.is_empty() {
         let Some(p) = queue.pop_front() else { break };
-        for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+        for (step, (dx, dy)) in STEPS.into_iter().enumerate() {
             let next = Position::new(p.x + dx, p.y + dy);
-            if next.x < min_x
-                || next.x >= max_x
-                || next.y < min_y
-                || next.y >= max_y
-                || previous.contains_key(&next)
-                || !world.walkable_at(next, 0)
-            {
+            let Some(slot) = index(next) else { continue };
+            if previous[slot] != UNSEEN {
                 continue;
             }
-            previous.insert(next, p);
+            if !world.walkable_at(next, 0) {
+                previous[slot] = BLOCKED;
+                continue;
+            }
+            previous[slot] = FIRST_STEP + step as u8;
             pending.remove(&next);
             queue.push_back(next);
         }
@@ -455,12 +467,13 @@ fn ground_routes<K: Copy + Ord>(
     let mut routes = Vec::new();
     for &(id, target) in destinations {
         let mut at = Position::new(target.x, target.y);
-        if !previous.contains_key(&at) {
+        if at != start_pos && index(at).is_none_or(|slot| previous[slot] < FIRST_STEP) {
             continue;
         }
         let mut waypoints = vec![Tile3D::from_pos(at, 0)];
         while at != start_pos {
-            at = previous[&at];
+            let (dx, dy) = STEPS[usize::from(previous[index(at).unwrap()] - FIRST_STEP)];
+            at = Position::new(at.x - dx, at.y - dy);
             waypoints.push(Tile3D::from_pos(at, 0));
         }
         waypoints.reverse();

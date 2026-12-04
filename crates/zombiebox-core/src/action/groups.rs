@@ -206,6 +206,13 @@ impl<M> GroupRoster<M> {
             })
     }
 
+    pub(crate) fn get(&self, id: GroupMemberId) -> Option<&M> {
+        (id.group == self.group)
+            .then(|| self.members.get(id.slot as usize))
+            .flatten()?
+            .as_ref()
+    }
+
     pub(crate) fn get_mut(&mut self, id: GroupMemberId) -> Option<&mut M> {
         (id.group == self.group)
             .then(|| self.members.get_mut(id.slot as usize))

@@ -2,6 +2,35 @@
 use super::*;
 
 #[test]
+fn distant_escort_reuses_unreachable_route_until_endpoints_change() {
+    let world = World::new(42);
+    let (mut stage, spawn, _) = CountyStage::new(&world, 42);
+    stage.install_scavengers(&world, spawn.pos());
+    let group = stage
+        .scavengers
+        .as_mut()
+        .unwrap()
+        .groups
+        .values_mut()
+        .next()
+        .unwrap();
+    let (id, _) = group.roster.iter().next().unwrap();
+    let escort = group.roster.get_mut(id).unwrap();
+    let start = Tile3D::from_vec2(escort.pose.position, escort.pose.floor);
+    let goal = Tile3D::new(start.x + 1, start.y, start.floor);
+
+    escort.plan_remote_escort(start, goal, false, || None);
+    escort.plan_remote_escort(start, goal, false, || {
+        panic!("unchanged, unreachable route should not be searched again")
+    });
+    assert!(escort.route.is_empty());
+
+    let new_goal = Tile3D::new(start.x, start.y + 1, start.floor);
+    escort.plan_remote_escort(start, new_goal, false, || Some(vec![start, new_goal]));
+    assert_eq!(escort.route, [new_goal]);
+}
+
+#[test]
 fn search_progresses_through_building_before_discovery() {
     let world = World::new(42);
     let (mut stage, spawn, mut monsters) = CountyStage::new(&world, 42);

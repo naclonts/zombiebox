@@ -3351,20 +3351,28 @@ impl ActionGame {
             }
         }
 
-        // Read fixtures are immediately discoverable at the seeded spawn.
+        // Check proximity before sampling the terrain beneath a readable.
         for (id, anchor) in &self.readable_fixtures {
-            if self.prop_hp.get(&anchor.anchor_uid) == Some(&0) {
+            if anchor.tile.floor != floor || self.prop_hp.get(&anchor.anchor_uid) == Some(&0) {
                 continue;
             }
-            let read_center = anchor.tile.center();
-            let read_delta = read_center - p;
+            let read_delta = anchor.tile.center() - p;
             let read_dist = read_delta.length();
+            if read_dist > INTERACT_FEATURE_RADIUS
+                || read_dist <= 0.05
+                || read_delta.normalized().dot(facing) < 0.20
+            {
+                continue;
+            }
             let front = match anchor.facing {
                 PropFacing::North => Vec2::new(0.0, -1.0),
                 PropFacing::East => Vec2::new(1.0, 0.0),
                 PropFacing::South => Vec2::new(0.0, 1.0),
                 PropFacing::West => Vec2::new(-1.0, 0.0),
             };
+            if facing.dot(front) > -0.20 {
+                continue;
+            }
             let (support_z, _, _) = resolve_tile_support(&self.stage, anchor.tile);
             // The readable's own collider sits on its pivot, so sight lines aim
             // at its front face. The 0.04 m ray margin then ignores that face.
@@ -3375,13 +3383,7 @@ impl ActionGame {
                 def.collision_max.y
             };
             let sight = anchor.pivot(support_z) + Vec3::new(front.x * depth, front.y * depth, 0.0);
-            if anchor.tile.floor == floor
-                && read_dist <= INTERACT_FEATURE_RADIUS
-                && read_dist > 0.05
-                && read_delta.normalized().dot(facing) >= 0.20
-                && facing.dot(front) <= -0.20
-                && self.has_line_of_sight_to_point(sight)
-            {
+            if self.has_line_of_sight_to_point(sight) {
                 return Some(InteractAction::Read(*id, anchor.anchor_uid, anchor.tile));
             }
         }

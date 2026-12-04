@@ -79,6 +79,7 @@ struct Human {
     cargo: Supplies,
     route: Vec<Tile3D>,
     goal: Option<Tile3D>,
+    remote_escort_route: Option<RemoteEscortRoute>,
     resupply_cache: Option<CacheId>,
     resupply_scan_at: u64,
     resupply_retry: BTreeMap<CacheId, u64>,
@@ -97,7 +98,44 @@ struct Human {
     door_to_close: Option<Tile3D>,
 }
 
+#[derive(Clone)]
+struct RemoteEscortRoute {
+    start: Tile3D,
+    goal: Tile3D,
+    returning: bool,
+    waypoints: Vec<Tile3D>,
+}
+
 impl Human {
+    fn plan_remote_escort(
+        &mut self,
+        start: Tile3D,
+        goal: Tile3D,
+        returning: bool,
+        plan: impl FnOnce() -> Option<Vec<Tile3D>>,
+    ) {
+        // Baseline geometry is immutable. Cache unreachable routes too, and
+        // leave all live obstacle and movement checks to the caller.
+        if let Some(route) = self.remote_escort_route.as_ref().filter(|route| {
+            route.start == start && route.goal == goal && route.returning == returning
+        }) {
+            self.route.clone_from(&route.waypoints);
+        } else {
+            let mut waypoints = plan().unwrap_or_default();
+            if waypoints.first() == Some(&start) {
+                waypoints.remove(0);
+            }
+            self.route.clone_from(&waypoints);
+            self.remote_escort_route = Some(RemoteEscortRoute {
+                start,
+                goal,
+                returning,
+                waypoints,
+            });
+        }
+        self.goal = Some(goal);
+    }
+
     fn turn_toward(&mut self, direction: Vec2, tick: u64) {
         // Combat aim can override movement later in the same tick. Both use
         // the start-of-tick facing so the override cannot spend a second turn.
@@ -357,6 +395,7 @@ impl Population {
                 cargo: Supplies::default(),
                 route: Vec::new(),
                 goal: None,
+                remote_escort_route: None,
                 resupply_cache: None,
                 resupply_scan_at: tick,
                 resupply_retry: BTreeMap::new(),
@@ -413,6 +452,17 @@ impl Population {
             member: GroupMemberId { group: id, slot: 0 },
         });
         self.select_detailed(focus);
+    }
+
+    fn detailed_members(&self) -> impl Iterator<Item = (&Group, GroupMemberId, &Human)> {
+        self.detailed.iter().filter_map(|&id| {
+            let GroupId::Scavengers(region) = id.group else {
+                return None;
+            };
+            let group = self.groups.get(&region)?;
+            let human = group.roster.get(id)?;
+            (human.hp > 0).then_some((group, id, human))
+        })
     }
 
     fn select_detailed(&mut self, focus: Position) {
@@ -515,6 +565,7 @@ impl Population {
                 cargo: Supplies::default(),
                 route: Vec::new(),
                 goal: None,
+                remote_escort_route: None,
                 resupply_cache: None,
                 resupply_scan_at: tick,
                 resupply_retry: BTreeMap::new(),
@@ -614,13 +665,9 @@ impl Population {
             props: Vec::new(),
         };
         let mut claimed_targets = BTreeMap::new();
-        for (id, human) in self.groups.values().flat_map(|group| group.roster.iter()) {
-            if human.hp > 0
-                && self.detailed.contains(&id)
-                && stage.contains_world_tile(
-                    Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
-                )
-            {
+        for (_, id, human) in self.detailed_members() {
+            let tile = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+            if stage.contains_world_tile(tile.pos()) {
                 if let Some(cache) = human.resupply_cache {
                     claimed_targets.insert(cache, id);
                 }
@@ -943,30 +990,27 @@ impl Population {
                     if follower.goal != Some(route_goal) || follower.route.is_empty() {
                         // Plan from this member's actual committed position; projecting
                         // to an unrelated route segment can cross walls or floors.
-                        let route = group
-                            .sites
-                            .values()
-                            .find_map(|site| {
-                                site_route(site, here, route_goal).map(|r| r.waypoints)
-                            })
-                            .or_else(|| {
-                                search_route(world, key, here, route_goal).map(|r| r.waypoints)
-                            })
-                            .or_else(|| {
-                                group
-                                    .returning
-                                    .then(|| {
-                                        group.sites.values().find_map(|site| {
-                                            route_to_home(world, key, site, here, route_goal)
+                        follower.plan_remote_escort(here, route_goal, group.returning, || {
+                            group
+                                .sites
+                                .values()
+                                .find_map(|site| {
+                                    site_route(site, here, route_goal).map(|r| r.waypoints)
+                                })
+                                .or_else(|| {
+                                    search_route(world, key, here, route_goal).map(|r| r.waypoints)
+                                })
+                                .or_else(|| {
+                                    group
+                                        .returning
+                                        .then(|| {
+                                            group.sites.values().find_map(|site| {
+                                                route_to_home(world, key, site, here, route_goal)
+                                            })
                                         })
-                                    })
-                                    .flatten()
-                            });
-                        follower.route = route.unwrap_or_default();
-                        if follower.route.first() == Some(&here) {
-                            follower.route.remove(0);
-                        }
-                        follower.goal = Some(route_goal);
+                                        .flatten()
+                                })
+                        });
                     }
                     if follower
                         .route
@@ -2601,14 +2645,10 @@ impl CountyStage {
     pub(in crate::action) fn county_talkers(
         &self,
     ) -> impl Iterator<Item = (GroupMemberId, Pose)> + '_ {
-        self.scavengers.iter().flat_map(|population| {
-            population.groups.values().flat_map(move |group| {
-                group.roster.iter().filter_map(move |(id, human)| {
-                    (human.hp > 0 && human.fort_post.is_none() && population.detailed.contains(&id))
-                        .then_some((id, human.pose))
-                })
-            })
-        })
+        self.scavengers
+            .iter()
+            .flat_map(Population::detailed_members)
+            .filter_map(|(_, id, human)| human.fort_post.is_none().then_some((id, human.pose)))
     }
 
     pub(in crate::action) fn county_fort_sites(
@@ -2827,20 +2867,9 @@ impl CountyStage {
             return Vec::new();
         };
         population
-            .groups
-            .values()
-            .flat_map(|group| {
-                let is_defender = matches!(group.duty, GroupDuty::Defend(_));
-                group
-                    .roster
-                    .iter()
-                    .map(move |(id, human)| (is_defender, id, human))
-            })
-            .filter_map(|(is_defender, id, human)| {
-                if human.hp == 0 || !population.detailed.contains(&id) {
-                    return None;
-                }
-                if !is_defender
+            .detailed_members()
+            .filter_map(|(group, _, human)| {
+                if !matches!(group.duty, GroupDuty::Defend(_))
                     && !self.contains_world_tile(
                         Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
                     )
@@ -2856,16 +2885,10 @@ impl CountyStage {
             return Vec::new();
         };
         population
-            .groups
-            .values()
-            .flat_map(|group| group.roster.iter())
-            .filter_map(|(id, human)| {
-                if human.hp == 0
-                    || !population.detailed.contains(&id)
-                    || !self.contains_world_tile(
-                        Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
-                    )
-                {
+            .detailed_members()
+            .filter_map(|(_, id, human)| {
+                let tile = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+                if !self.contains_world_tile(tile.pos()) {
                     return None;
                 }
                 let (base_z, _, _) =
@@ -3043,21 +3066,10 @@ impl CountyStage {
             return Vec::new();
         };
         population
-            .groups
-            .values()
-            .flat_map(|group| {
-                group
-                    .roster
-                    .iter()
-                    .map(move |(id, human)| (group, id, human))
-            })
+            .detailed_members()
             .filter_map(|(group, id, human)| {
-                if human.hp == 0
-                    || !population.detailed.contains(&id)
-                    || !self.contains_world_tile(
-                        Tile3D::from_vec2(human.pose.position, human.pose.floor).pos(),
-                    )
-                {
+                let tile = Tile3D::from_vec2(human.pose.position, human.pose.floor);
+                if !self.contains_world_tile(tile.pos()) {
                     return None;
                 }
                 let (base_z, _, _) =
