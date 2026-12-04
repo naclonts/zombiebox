@@ -465,18 +465,9 @@ pub(crate) fn step_motorcycle(
     } else {
         0.0
     };
-    let landing_speed = if moved.landed_impact_speed > 0.0 && bike.body.motion.is_grounded() {
+    if moved.landed_impact_speed > 0.0 && bike.body.motion.is_grounded() {
         bike.launch_cooldown = 24;
-        let normal = support_normal_at(
-            world,
-            bike.body.position.xy(),
-            bike.body.motion.support(),
-            0,
-        );
-        (-normal.dot(bike.body.velocity.xy().extend(-moved.landed_impact_speed))).max(0.0)
-    } else {
-        0.0
-    };
+    }
     let mut hit_target = None;
     for contact in contacts {
         let p = bike.body.position;
@@ -518,24 +509,12 @@ pub(crate) fn step_motorcycle(
             bike.contact_cooldown = 14;
         }
     }
-    const HARD_LANDING_SPEED: f32 = 10.0;
-    let landing_impact = if landing_speed >= HARD_LANDING_SPEED {
-        let damage = ((landing_speed - HARD_LANDING_SPEED) * 2.5 + 3.0)
-            .round()
-            .min(22.0) as u8;
-        bike.condition = bike.condition.saturating_sub(damage);
-        bike.body.velocity.x *= 0.75;
-        bike.body.velocity.y *= 0.75;
-        Some((landing_speed, damage))
-    } else {
-        None
-    };
+    // Big jumps are encouraged: landings do not damage the bike or eject the rider.
+    let landing_impact = None;
     let mut wipeout = None;
     if mounted
         && condition_before > 0
-        && (bike.condition == 0
-            || (new_contact && solid_impact_speed >= 12.0)
-            || landing_speed >= 14.0)
+        && (bike.condition == 0 || (new_contact && solid_impact_speed >= 12.0))
     {
         bike.phase = MotorcyclePhase::Skidding;
         bike.recovery_ticks = 70;
@@ -829,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_landings_damage_then_severe_landings_eject() {
+    fn hard_landings_do_not_damage_or_eject() {
         let world = TerrainProfile(|_| (0.0, 0.0));
         let tuning = MotorcycleTuning::default();
         for fall_speed in [11.0, 16.0] {
@@ -845,13 +824,10 @@ mod tests {
                 &tuning,
             );
             assert!(bike.body.motion.is_grounded());
-            assert!(step.landing_impact.is_some());
-            assert!(
-                !step.impact,
-                "landing damage is separate from solid-object impacts"
-            );
-            assert!(bike.condition < 100);
-            assert_eq!(step.wipeout.is_some(), fall_speed > 14.0);
+            assert!(step.landing_impact.is_none());
+            assert!(!step.impact);
+            assert_eq!(bike.condition, 100);
+            assert!(step.wipeout.is_none());
         }
     }
 
