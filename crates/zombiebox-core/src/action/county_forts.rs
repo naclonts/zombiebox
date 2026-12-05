@@ -10,10 +10,44 @@ const HAIL_RADIUS: f32 = 1.5;
 const SIEGE_RANGE: i32 = 56;
 const COUNTY_RALLY_TICKS: u16 = 480;
 
-fn county_fort_waves() -> Vec<WaveSpec> {
-    let mut waves = FORT_DEFENSE_WAVES.to_vec();
+fn defense_tier(defenders: usize) -> usize {
+    defenders.clamp(3, 5) - 3
+}
+
+fn county_fort_waves(defenders: usize) -> Vec<WaveSpec> {
+    let tier = defense_tier(defenders);
+    // Round the wave total to the nearest enemy and balance rounding with shamblers.
+    let scale = |count: usize| (count * (4 + tier) + 3) / 6;
+    let mut waves: Vec<_> = FORT_DEFENSE_WAVES[..3 + tier]
+        .iter()
+        .map(|&wave| {
+            let brisks = scale(usize::from(wave.brisks));
+            let bloaters = scale(usize::from(wave.bloaters));
+            let shooters = scale(usize::from(wave.shooters));
+            WaveSpec {
+                shamblers: (scale(wave.total_count()) - brisks - bloaters - shooters) as u8,
+                brisks: brisks as u8,
+                bloaters: bloaters as u8,
+                shooters: shooters as u8,
+                ..wave
+            }
+        })
+        .collect();
     waves[0].breather_before_ticks = COUNTY_RALLY_TICKS;
     waves
+}
+
+fn county_mech_waves(defenders: usize) -> &'static [u8] {
+    const WAVES: [&[u8]; 3] = [&[1], &[2, 3], &[3, 4, 5]];
+    WAVES[defense_tier(defenders)]
+}
+
+fn county_fort_seed(seed: u64, layout: &FortLayout) -> u64 {
+    seed ^ pack_chunk_slot_id(layout.origin.x, layout.origin.y, 0)
+}
+
+fn is_mech_fort(seed: u64) -> bool {
+    mix64(seed ^ 0x434f_554e_5459_464f).is_multiple_of(3)
 }
 
 pub(super) fn within_siege_range(focus: Position, origin: Position) -> bool {
@@ -294,14 +328,24 @@ impl ActionGame {
             active_threats: Vec::new(),
         };
         county.set_county_defense(Some((region, config)));
-        let seed = self.seed ^ pack_chunk_slot_id(region.x, region.y, key.1.into());
-        let controller = SiegeController::new(
-            seed,
-            county_fort_waves(),
-            MAX_CONCURRENT_SIEGE_MONSTERS,
-            layout,
-            county,
-        );
+        let seed = county_fort_seed(self.seed, layout);
+        let controller = if is_mech_fort(seed) {
+            SiegeController::mechs(
+                seed,
+                county_mech_waves(roster.len()),
+                COUNTY_RALLY_TICKS,
+                layout,
+                county,
+            )
+        } else {
+            SiegeController::new(
+                seed,
+                county_fort_waves(roster.len()),
+                MAX_CONCURRENT_SIEGE_MONSTERS,
+                layout,
+                county,
+            )
+        };
         self.county_forts.active = Some(CountySiege {
             key,
             controller,
@@ -318,6 +362,16 @@ impl ActionGame {
             .as_ref()
             .filter(|siege| siege.nearby)
             .map(|siege| &siege.controller)
+    }
+
+    pub(super) fn county_fort_mech_offer(&self) -> bool {
+        let Some((key, _)) = self.county_forts.conversation else {
+            return false;
+        };
+        matches!(
+            self.county_forts.sites.get(&key),
+            Some(FortSite::Available { layout, .. }) if is_mech_fort(county_fort_seed(self.seed, layout))
+        )
     }
 
     pub(super) fn county_defender_counts(&self) -> Option<(u8, u8)> {
@@ -349,6 +403,9 @@ impl ActionGame {
                     self.monsters
                         .extract_if(.., |monster| siege.controller.contains_member(monster.id)),
                 );
+            }
+            if siege.controller.is_mech_siege() {
+                self.mechs.set_siege_paused(!nearby);
             }
             siege.nearby = nearby;
         }
@@ -399,25 +456,27 @@ impl ActionGame {
         let lost = county.county_defender_poses(region).next().is_none()
             || county.fort_keep_collapsed(layout);
         if !lost {
-            let mut wave_total = 0;
             siege.controller.step(
                 layout,
                 county,
                 &mut self.monsters,
+                &mut self.mechs,
                 self.player,
                 self.tick,
-                &mut wave_total,
             );
             if !siege.controller.is_victory() {
                 return;
             }
         }
 
+        if siege.controller.is_mech_siege() {
+            self.mechs.finish_siege();
+        }
         county.release_county_defenders(region);
         county.set_county_defense(None);
         if lost {
             county.remove_county_fort(layout);
-            // The fort is overrun, so the remaining infected stay in the county.
+            // The fort is overrun, so the remaining attackers stay in the county.
             *site = FortSite::Ruined;
             self.county_forts.dialogue = FortDialogue::Lost;
         } else {
@@ -441,6 +500,8 @@ mod tests {
     use crate::action::groups::GroupId;
 
     const APPROACH: Tile3D = Tile3D::new(-19, -83, 0);
+    const SECOND_APPROACH: Tile3D = Tile3D::new(-109, 429, 0);
+    const SECOND_REGION: RegionKey = RegionKey { x: -1, y: 3 };
     const DISTANT: Tile3D = Tile3D::new(-440, -427, 0);
     const REGION: RegionKey = RegionKey { x: -1, y: -1 };
 
@@ -466,14 +527,31 @@ mod tests {
     }
 
     #[test]
+    fn county_fort_rosters_scale_with_the_committed_defenders() {
+        for defenders in 1..=6 {
+            let infected: Vec<_> = county_fort_waves(defenders)
+                .into_iter()
+                .map(WaveSpec::total_count)
+                .collect();
+            let (expected_infected, expected_mechs): (&[usize], &[u8]) = match defenders {
+                1..=3 => (&[107, 149, 192], &[1]),
+                4 => (&[133, 187, 240, 293], &[2, 3]),
+                _ => (&[160, 224, 288, 352, 448], &[3, 4, 5]),
+            };
+            assert_eq!(infected, expected_infected);
+            assert_eq!(county_mech_waves(defenders), expected_mechs);
+        }
+        let mech_forts = (0..3_000).filter(|&seed| is_mech_fort(seed)).count();
+        assert!((900..=1_100).contains(&mech_forts));
+    }
+
+    #[test]
     fn county_fort_sites_and_cache_ids_survive_different_stream_orders() {
-        let second = Tile3D::new(-109, 429, 0);
-        let second_region = RegionKey { x: -1, y: 3 };
         let mut first_run = ActionGame::county(42);
         let mut second_run = ActionGame::county(42);
         for (game, order) in [
-            (&mut first_run, [APPROACH, second]),
-            (&mut second_run, [second, APPROACH]),
+            (&mut first_run, [APPROACH, SECOND_APPROACH]),
+            (&mut second_run, [SECOND_APPROACH, APPROACH]),
         ] {
             for tile in order {
                 assert_eq!(game.teleport(tile), Some(tile));
@@ -494,20 +572,45 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        for region in [REGION, second_region] {
+        for region in [REGION, SECOND_REGION] {
             assert_eq!(
                 site_caches(&first_run, region),
                 site_caches(&second_run, region)
             );
         }
         let (_, first) = site_caches(&first_run, REGION);
-        let (_, second) = site_caches(&first_run, second_region);
+        let (_, second) = site_caches(&first_run, SECOND_REGION);
         assert!(first.iter().all(|id| !second.contains(id)));
+    }
+
+    #[test]
+    fn county_infected_siege_uses_the_committed_roster() {
+        let mut game = ActionGame::county(42);
+        let approach = Tile3D::new(-109, 430, 0);
+        assert_eq!(game.deploy(approach), Some(approach));
+        game.step(ActionInput::default());
+        assert_eq!(game.fort_dialogue(), FortDialogue::Offer);
+        assert_eq!(game.siege_status()[5] & 8, 0);
+        assert!(game.respond_to_fort_dialogue(true));
+
+        let waves = county_fort_waves(usize::from(game.fort_defender_counts().1));
+        assert_eq!(game.siege_status()[1], waves.len() as u8);
+        for _ in 0..COUNTY_RALLY_TICKS {
+            game.hurt_iframes = 255;
+            game.step(ActionInput::default());
+        }
+        let siege = game.siege().unwrap();
+        assert!(siege.is_active_wave());
+        assert!(siege.live_members(&game.monsters) > 0);
+        assert_eq!(game.hud().zombie_count, waves[0].total_count());
+        assert_eq!(game.hud().zombies_total, waves[0].total_count());
+        assert_eq!(game.mechs.siege_threats().count(), 0);
     }
 
     #[test]
     fn county_fort_hail_decline_rally_pause_and_permanent_overrun() {
         let mut game = talking_game();
+        assert_eq!(game.siege_status(), [0, 0, 0, 0, 0, 8]);
         let FortSite::Available { layout, .. } = game.county_forts.sites.get(&(REGION, 0)).unwrap()
         else {
             panic!()
@@ -552,9 +655,7 @@ mod tests {
         for _ in 0..600 {
             game.hurt_iframes = 255;
             game.step(ActionInput::default());
-            if game.siege_status()[5] & 1 != 0
-                && game.siege().unwrap().live_members(&game.monsters) > 0
-            {
+            if game.siege_status()[5] & 1 != 0 && game.mechs.siege_threats().next().is_some() {
                 break;
             }
         }
@@ -569,24 +670,25 @@ mod tests {
             "defenders should rally inside, positions: {defender_poses:?}"
         );
         assert_ne!(before, away_scavenger(&game, collector));
-        let wave_member_ids = |game: &ActionGame| {
-            let siege = game.siege().unwrap();
-            game.monsters
-                .iter()
-                .filter_map(|monster| siege.contains_member(monster.id).then_some(monster.id))
+        let wave_members = |game: &ActionGame| {
+            game.mech_views()
+                .into_iter()
+                .filter(|mech| mech.id & 15 == 15)
                 .collect::<Vec<_>>()
         };
-        let ids = wave_member_ids(&game);
-        assert!(!ids.is_empty());
+        let mechs = wave_members(&game);
+        assert!(!mechs.is_empty());
+        assert!(mechs.iter().all(|mech| mech.weapons[0] != mech.weapons[1]));
         let phase = game.siege().unwrap().phase().clone();
         game.teleport(DISTANT).unwrap();
         assert!(game.siege().is_none());
+        assert!(game.mechs.siege_threats().next().is_none());
         for _ in 0..10 {
             game.step(ActionInput::default());
         }
         game.teleport(APPROACH).unwrap();
         assert_eq!(game.siege().unwrap().phase(), &phase);
-        assert_eq!(wave_member_ids(&game), ids);
+        assert_eq!(wave_members(&game), mechs);
 
         let Stage::County(county) = &mut game.stage else {
             panic!()
@@ -596,6 +698,13 @@ mod tests {
         }
         game.step(ActionInput::default());
         assert_eq!(game.fort_dialogue(), FortDialogue::Lost);
+        assert!(game.mechs.siege_threats().next().is_none());
+        assert!(
+            wave_members(&game)
+                .iter()
+                .map(|mech| (mech.id, mech.weapons))
+                .eq(mechs.iter().map(|mech| (mech.id, mech.weapons)))
+        );
         assert_eq!(game.outcome(), ActionOutcome::Playing);
         assert!(game.respond_to_fort_dialogue(true));
         game.teleport(DISTANT).unwrap();
@@ -628,42 +737,37 @@ mod tests {
             panic!()
         };
         assert!(county.take_cache(cache.id).is_some());
-        assert_eq!(game.siege_status()[1], 5);
-        let wave_specs = county_fort_waves();
-        let scheduled_ticks: usize = wave_specs
-            .iter()
-            .map(|wave| {
-                usize::from(wave.breather_before_ticks)
-                    + wave.total_count() * (usize::from(wave.spawn_interval_ticks) + 1)
-            })
-            .sum();
-        let mut waves = std::collections::BTreeSet::new();
-        let mut wave_totals = BTreeMap::new();
-        for _ in 0..(scheduled_ticks + scheduled_ticks / 3) {
-            let Some(siege) = &game.county_forts.active else {
+        let wave_specs = county_mech_waves(usize::from(game.fort_defender_counts().1));
+        assert_eq!(game.siege_status()[1], wave_specs.len() as u8);
+        let mut spawned = vec![0; wave_specs.len()];
+        for _ in 0..3_000 {
+            let Some(siege) = game.siege() else {
                 break;
             };
-            for monster in &mut game.monsters {
-                monster.alive = false;
-                monster.hp = 0;
-            }
-            if siege.controller.is_active_wave() {
-                let wave_num = siege.controller.current_wave_number();
-                waves.insert(wave_num);
-                wave_totals
-                    .entry(wave_num)
-                    .or_insert_with(|| siege.controller.active_wave_total());
+            if siege.is_active_wave() {
+                let wave_index = usize::from(siege.current_wave_number()) - 1;
+                let hud = game.hud();
+                assert_eq!(hud.zombies_total, usize::from(wave_specs[wave_index]));
+                assert_eq!(hud.zombie_count, hud.zombies_total - spawned[wave_index]);
+                for mech in game
+                    .mech_views()
+                    .into_iter()
+                    .filter(|mech| mech.id & 15 == 15)
+                {
+                    spawned[wave_index] += 1;
+                    game.mechs.hurt(mech.id, u8::MAX, None, game.tick);
+                }
             }
             game.hurt_iframes = 255;
             game.step(ActionInput::default());
         }
-        assert_eq!(waves.len(), 5);
-        for (idx, spec) in FORT_DEFENSE_WAVES.iter().enumerate() {
-            assert_eq!(
-                wave_totals.get(&((idx + 1) as u8)).copied(),
-                Some(spec.total_count())
-            );
-        }
+        assert_eq!(
+            spawned,
+            wave_specs
+                .iter()
+                .map(|&count| usize::from(count))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(game.fort_dialogue(), FortDialogue::Thanks);
         assert_eq!(game.outcome(), ActionOutcome::Playing);
         assert!(game.respond_to_fort_dialogue(false));

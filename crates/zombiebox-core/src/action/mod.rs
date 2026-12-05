@@ -1598,10 +1598,15 @@ impl ActionGame {
     /// Compact 6-byte siege HUD status shared by `ZBF9` and `zb_action_siege_status`:
     /// `[wave, total_waves, breather_secs, defenders_alive, defenders_total, flags]`.
     pub fn siege_status(&self) -> [u8; 6] {
+        let mut flags = 0;
+        if self.county_fort_mech_offer() || self.siege().is_some_and(SiegeController::is_mech_siege)
+        {
+            flags |= 0x08; // bit 3: mech defense
+        }
         let Some(hud) = self.siege_hud() else {
-            return [0; 6];
+            return [0, 0, 0, 0, 0, flags];
         };
-        let mut flags = 0x02u8; // bit 1: siege scenario active
+        flags |= 0x02; // bit 1: siege scenario active
         if hud.active_wave {
             flags |= 0x01; // bit 0: active wave
         }
@@ -2272,9 +2277,9 @@ impl ActionGame {
             layout,
             county,
             &mut self.monsters,
+            &mut self.mechs,
             self.player,
             self.tick,
-            &mut self.zombies_total,
         );
     }
 
@@ -4524,9 +4529,16 @@ impl ActionGame {
             .filter(|m| m.is_alive() || m.is_swelling())
             .count();
         let zombie_count = match self.siege() {
-            Some(controller) => controller.remaining_wave_threats(
-                if self.is_fort_defense() { alive_monsters } else { controller.live_members(&self.monsters) },
-            ),
+            Some(controller) => {
+                let live_attackers = if self.is_fort_defense() {
+                    alive_monsters
+                } else if controller.is_mech_siege() {
+                    self.mechs.siege_threats().count()
+                } else {
+                    controller.live_members(&self.monsters)
+                };
+                controller.remaining_wave_threats(live_attackers)
+            }
             None => self.monsters.iter().filter(|m| m.is_alive()).count(),
         };
         let p_tile = Tile3D::from_vec2(self.player.position, self.player.floor);
@@ -4559,7 +4571,9 @@ impl ActionGame {
             medkits: self.inventory.medkits,
             can_heal: self.inventory.can_heal(self.health, self.max_health),
             zombie_count,
-            zombies_total: self.zombies_total,
+            zombies_total: self
+                .siege()
+                .map_or(self.zombies_total, SiegeController::active_wave_total),
             caches_found,
             caches_total,
             interact_prompt,
