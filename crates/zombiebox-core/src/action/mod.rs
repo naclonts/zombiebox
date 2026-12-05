@@ -127,7 +127,7 @@ enum InteractAction {
     Dismount(VehicleId, Tile3D),
     RightBike(VehicleId, Tile3D),
     ToggleSprinkler(Tile3D, bool),
-    Talk(RegionKey, groups::GroupMemberId, Tile3D),
+    Talk(county_forts::CountyFortKey, groups::GroupMemberId, Tile3D),
 }
 
 impl InteractAction {
@@ -1276,6 +1276,7 @@ impl ActionGame {
         }
         game.sync_county_blueprint_props();
         game.sync_county_blueprint_readables();
+        game.ensure_fort_motorcycle(&game.fort_layout.clone().expect("fort_layout set"));
         Ok(game)
     }
 

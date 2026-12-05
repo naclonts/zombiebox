@@ -11,7 +11,7 @@ use super::{CHUNK_SIZE, Feature, Ground, LandmarkKind, Position, World};
 use crate::spatial::Vec2;
 
 /// Stable motorcycle slots generated for one county run.
-pub(crate) const MOTORCYCLE_SLOTS: u8 = 4;
+pub(crate) const MOTORCYCLE_SLOTS: u8 = 6;
 
 const STARTER_SEARCH_RADIUS: i32 = 16;
 const STARTER_MAX_WALK: u32 = 13;
@@ -53,7 +53,7 @@ struct Candidate {
     score: u64,
 }
 
-/// Generates the four-slot motorcycle roster for `world`.
+/// Generates the six-slot motorcycle roster for `world`.
 ///
 /// `starter_is_clear` lets the live action stage reject a starter candidate
 /// blocked by materialized props or starter loot before the search moves on.

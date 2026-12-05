@@ -6,7 +6,7 @@ mod schedule;
 
 use super::{CacheClaimant, CountyStage};
 use crate::action::ai::Pathfinder;
-use crate::action::fort::{CountyFortSite, FortLayout, FortPostRole, plan_county_fort};
+use crate::action::fort::{CountyFortSite, FortLayout, FortPostRole, plan_county_forts};
 use crate::action::groups::{GroupId, GroupMemberId, GroupRoster, RegionKey};
 use crate::action::weapons::{Inventory, weapon_spec};
 use crate::action::{
@@ -152,7 +152,7 @@ impl Human {
 
 struct Group {
     duty: GroupDuty,
-    fort_site: Option<CountyFortSite>,
+    fort_sites: Vec<CountyFortSite>,
     home: SitePlan,
     sites: BTreeMap<SiteKey, SitePlan>,
     site_routes: BTreeMap<SiteKey, Vec<Tile3D>>,
@@ -423,7 +423,7 @@ impl Population {
             region,
             Group {
                 duty: GroupDuty::Defend(config),
-                fort_site: None,
+                fort_sites: Vec::new(),
                 home,
                 sites: BTreeMap::new(),
                 site_routes: BTreeMap::new(),
@@ -526,7 +526,8 @@ impl Population {
         let id = GroupId::Scavengers(region);
         let group_seed = region.scavenger_seed(world.seed());
         let roster_size = (3 + (group_seed % 4) as usize).min(home.shelter_slots.len());
-        let fort_site = plan_county_fort(world, region, || Some(home.shelter_slots[0]));
+        let fort_sites = plan_county_forts(world, region, || Some(home.shelter_slots[0]));
+        let fort_site = fort_sites.first().copied();
         let roster = GroupRoster::new(id, roster_size, |id| {
             let slot = if let Some(site) = fort_site
                 && (id.slot == 0 || id.slot >= 3 || id.slot == 2 && roster_size == 3)
@@ -601,7 +602,7 @@ impl Population {
             region,
             Group {
                 duty: GroupDuty::Scavenge,
-                fort_site,
+                fort_sites,
                 home,
                 sites,
                 site_routes,
@@ -861,7 +862,7 @@ impl Population {
                 };
                 group.collector_slot = collector;
                 group.escort_slot = living.get(2).copied().filter(|&slot| {
-                    group.fort_site.is_none() || slot == 2 && group.roster.total_slots() > 3
+                    group.fort_sites.is_empty() || slot == 2 && group.roster.total_slots() > 3
                 });
                 let site = group
                     .site_routes
@@ -901,7 +902,7 @@ impl Population {
                     {
                         human.route = group.routes.get(&cache_id).cloned().unwrap_or_default();
                         let at = Tile3D::from_vec2(human.pose.position, human.pose.floor);
-                        if !human.route.is_empty() && (group.fort_site.is_none() || human.route.first() == Some(&at)) {
+                        if !human.route.is_empty() && (group.fort_sites.is_empty() || human.route.first() == Some(&at)) {
                             human.route.remove(0);
                         } else {
                             // A reassigned collector can be mid-expedition.
@@ -2653,10 +2654,14 @@ impl CountyStage {
 
     pub(in crate::action) fn county_fort_sites(
         &self,
-    ) -> impl Iterator<Item = (RegionKey, CountyFortSite)> + '_ {
+    ) -> impl Iterator<Item = ((RegionKey, u8), CountyFortSite)> + '_ {
         self.scavengers.iter().flat_map(|population| {
-            population.groups.iter().filter_map(|(&region, group)| {
-                group.fort_site.map(|site| (region, site))
+            population.groups.iter().flat_map(|(&region, group)| {
+                group
+                    .fort_sites
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, &site)| ((region, idx as u8), site))
             })
         })
     }

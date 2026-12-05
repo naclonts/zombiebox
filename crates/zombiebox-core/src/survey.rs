@@ -1,5 +1,5 @@
 //! Shared field atlas payload used by the local web host and offline Android adapter.
-use crate::action::fort::plan_county_fort;
+use crate::action::fort::plan_county_forts;
 use crate::action::groups::{REGION_SIDE_CHUNKS, RegionKey};
 use crate::world::scavengers::describe_region;
 use crate::{
@@ -102,17 +102,16 @@ fn write_fort_landmarks(
     for y in min.y.div_euclid(side)..=max.y.div_euclid(side) {
         for x in min.x.div_euclid(side)..=max.x.div_euclid(side) {
             let region = RegionKey { x, y };
-            let Some(site) = plan_county_fort(world, region, || {
+            for site in plan_county_forts(world, region, || {
                 let plan = describe_region(world, region);
                 plan.home.map(|home| home.shelter_slots[0])
-            }) else {
-                continue;
-            };
-            let entry = site.atlas_entry();
-            if !(min.x..=max.x).contains(&entry.x) || !(min.y..=max.y).contains(&entry.y) {
-                continue;
+            }) {
+                let entry = site.atlas_entry();
+                if !(min.x..=max.x).contains(&entry.x) || !(min.y..=max.y).contains(&entry.y) {
+                    continue;
+                }
+                write_landmark(json, landmark_count, "Scavenger fort", entry)?;
             }
-            write_landmark(json, landmark_count, "Scavenger fort", entry)?;
         }
     }
     Ok(())

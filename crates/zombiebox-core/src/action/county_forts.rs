@@ -33,8 +33,10 @@ enum FortSite {
     Ruined,
 }
 
+pub(super) type CountyFortKey = (RegionKey, u8);
+
 struct CountySiege {
-    region: RegionKey,
+    key: CountyFortKey,
     controller: SiegeController,
     roster: Vec<GroupMemberId>,
     dormant: Vec<Monster>,
@@ -43,9 +45,9 @@ struct CountySiege {
 
 #[derive(Default)]
 pub(super) struct CountyForts {
-    sites: BTreeMap<RegionKey, FortSite>,
+    sites: BTreeMap<CountyFortKey, FortSite>,
     active: Option<CountySiege>,
-    conversation: Option<(RegionKey, GroupMemberId)>,
+    conversation: Option<(CountyFortKey, GroupMemberId)>,
     dialogue: FortDialogue,
     last_sync: Option<Position>,
 }
@@ -62,20 +64,77 @@ impl ActionGame {
         county.activate_scavengers(&self.world, focus, self.tick);
         let sites: Vec<_> = county
             .county_fort_sites()
-            .filter(|(region, site)| {
-                !self.county_forts.sites.contains_key(region) && focus.distance(site.center()) <= 96
+            .filter(|(key, site)| {
+                !self.county_forts.sites.contains_key(key) && focus.distance(site.center()) <= 96
             })
             .collect();
-        for (region, site) in sites {
+        let mut stamped_layouts = Vec::with_capacity(sites.len());
+        for (key, site) in sites {
             let layout =
                 FortBlueprint::standard().stamp_county(county, &self.world, site, self.player);
             self.county_forts.sites.insert(
-                region,
+                key,
                 FortSite::Available {
-                    layout,
+                    layout: layout.clone(),
                     hailed: false,
                 },
             );
+            stamped_layouts.push(layout);
+        }
+        for layout in &stamped_layouts {
+            self.ensure_fort_motorcycle(layout);
+        }
+    }
+
+    pub(super) fn ensure_fort_motorcycle(&mut self, layout: &FortLayout) {
+        const FORT_MOTORCYCLE_RADIUS: f32 = 24.0;
+        let center = Vec2::new(layout.center.x as f32, layout.center.y as f32);
+        if self.vehicles.has_motorcycle_near(center, FORT_MOTORCYCLE_RADIUS) {
+            return;
+        }
+        let Stage::County(county) = &self.stage else {
+            return;
+        };
+        let ox = layout.origin.x;
+        let oy = layout.origin.y;
+        // Candidate spots outside each cardinal gate (avoiding gas tanks at (7,-2), (20,7), (11,20), (-2,11)),
+        // plus courtyard fallbacks near the north/south gates.
+        let candidates = [
+            (Position::new(ox + 11, oy - 2), 0.0f32),
+            (Position::new(ox + 7, oy + 20), std::f32::consts::PI),
+            (Position::new(ox - 2, oy + 7), -std::f32::consts::FRAC_PI_2),
+            (Position::new(ox + 20, oy + 11), std::f32::consts::FRAC_PI_2),
+            (Position::new(ox + 9, oy - 3), 0.0),
+            (Position::new(ox + 9, oy + 21), std::f32::consts::PI),
+            (Position::new(ox + 9, oy + 2), 0.0),
+            (Position::new(ox + 9, oy + 16), std::f32::consts::PI),
+        ];
+        for (tile, heading) in candidates {
+            if self.world.tile_at(tile).is_none_or(|t| t.water.is_some()) {
+                continue;
+            }
+            if !county.circle_walkable(Vec2::new(tile.x as f32, tile.y as f32), 0, 0.55, false) {
+                continue;
+            }
+            if self
+                .prop_anchors
+                .iter()
+                .any(|prop| prop.tile.floor == 0 && prop.tile.pos().distance(tile) <= 1)
+            {
+                continue;
+            }
+            if county
+                .caches()
+                .iter()
+                .any(|cache| cache.pos.floor == 0 && cache.pos.pos().distance(tile) <= 1)
+            {
+                continue;
+            }
+            let (z, support, _) = resolve_tile_support(county.as_ref(), Tile3D::from_pos(tile, 0));
+            let id = vehicles::fort_vehicle_id(self.seed, layout.origin);
+            self.vehicles
+                .insert_parked_motorcycle(id, tile, heading, z, support);
+            return;
         }
     }
 
@@ -110,7 +169,7 @@ impl ActionGame {
         &self,
         radius: f32,
         automatic: bool,
-    ) -> Option<(RegionKey, GroupMemberId, Tile3D)> {
+    ) -> Option<(CountyFortKey, GroupMemberId, Tile3D)> {
         if self.fort_dialogue() != FortDialogue::None
             || self.outcome != ActionOutcome::Playing
             || self.control_mode() != ControlMode::OnFoot
@@ -130,57 +189,57 @@ impl ActionGame {
                     return None;
                 }
                 let tile = Tile3D::from_vec2(pose.position, pose.floor);
-                let region = if !automatic {
+                let key = if !automatic {
                     self.county_forts
                         .sites
                         .iter()
-                        .find_map(|(&region, site)| match site {
+                        .find_map(|(&key, site)| match site {
                             FortSite::Defended { layout, roster }
                                 if layout.near(tile.pos()) && roster.contains(&id) =>
                             {
-                                Some(region)
+                                Some(key)
                             }
                             _ => None,
                         })
                 } else {
                     None
                 };
-                let region = region.or_else(|| {
+                let key = key.or_else(|| {
                     if self.county_forts.active.is_some() {
                         return None;
                     }
                     self.county_forts
                         .sites
                         .iter()
-                        .filter_map(|(&region, site)| {
+                        .filter_map(|(&key, site)| {
                             let FortSite::Available { layout, hailed } = site else {
                                 return None;
                             };
                             (layout.near(tile.pos()) && (!automatic || !hailed))
-                                .then_some((layout.center.distance(tile.pos()), region))
+                                .then_some((layout.center.distance(tile.pos()), key))
                         })
                         .min()
-                        .map(|(_, region)| region)
+                        .map(|(_, key)| key)
                 })?;
                 let z = resolve_actor_support(county.as_ref(), pose.position, tile.floor).0;
                 self.has_line_of_sight_to_point(pose.position.extend(z + 0.85))
-                    .then_some((distance, region, id, tile))
+                    .then_some((distance, key, id, tile))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)))
-            .map(|(_, region, id, tile)| (region, id, tile))
+            .map(|(_, key, id, tile)| (key, id, tile))
     }
 
     pub(super) fn hail_from_county_fort(&mut self) {
-        if let Some((region, speaker, _)) = self.county_talk_candidate(HAIL_RADIUS, true) {
-            self.open_fort_dialogue(region, speaker);
+        if let Some((key, speaker, _)) = self.county_talk_candidate(HAIL_RADIUS, true) {
+            self.open_fort_dialogue(key, speaker);
         }
     }
 
-    pub(super) fn open_fort_dialogue(&mut self, region: RegionKey, speaker: GroupMemberId) {
-        match self.county_forts.sites.get_mut(&region) {
+    pub(super) fn open_fort_dialogue(&mut self, key: CountyFortKey, speaker: GroupMemberId) {
+        match self.county_forts.sites.get_mut(&key) {
             Some(FortSite::Available { hailed, .. }) => {
                 *hailed = true;
-                self.county_forts.conversation = Some((region, speaker));
+                self.county_forts.conversation = Some((key, speaker));
                 self.county_forts.dialogue = FortDialogue::Offer;
             }
             Some(FortSite::Defended { .. }) => self.county_forts.dialogue = FortDialogue::Thanks,
@@ -196,11 +255,11 @@ impl ActionGame {
         if dialogue != FortDialogue::Offer || !accept {
             return dialogue != FortDialogue::None;
         }
-        let (Some((region, speaker)), Stage::County(county)) = (conversation, &mut self.stage)
-        else {
+        let (Some((key, speaker)), Stage::County(county)) = (conversation, &mut self.stage) else {
             return false;
         };
-        let Some(FortSite::Available { layout, .. }) = self.county_forts.sites.get(&region) else {
+        let region = key.0;
+        let Some(FortSite::Available { layout, .. }) = self.county_forts.sites.get(&key) else {
             return false;
         };
         if self.county_forts.active.is_some()
@@ -235,7 +294,7 @@ impl ActionGame {
             active_threats: Vec::new(),
         };
         county.set_county_defense(Some((region, config)));
-        let seed = self.seed ^ pack_chunk_slot_id(region.x, region.y, 0);
+        let seed = self.seed ^ pack_chunk_slot_id(region.x, region.y, key.1.into());
         let controller = SiegeController::new(
             seed,
             county_fort_waves(),
@@ -244,7 +303,7 @@ impl ActionGame {
             county,
         );
         self.county_forts.active = Some(CountySiege {
-            region,
+            key,
             controller,
             roster,
             dormant: Vec::new(),
@@ -267,7 +326,7 @@ impl ActionGame {
             return None;
         };
         Some((
-            count_byte(county.county_defender_poses(siege.region).count()),
+            count_byte(county.county_defender_poses(siege.key.0).count()),
             count_byte(siege.roster.len()),
         ))
     }
@@ -277,7 +336,7 @@ impl ActionGame {
         let Some(siege) = &mut self.county_forts.active else {
             return;
         };
-        let Some(FortSite::Available { layout, .. }) = self.county_forts.sites.get(&siege.region)
+        let Some(FortSite::Available { layout, .. }) = self.county_forts.sites.get(&siege.key)
         else {
             return;
         };
@@ -301,12 +360,12 @@ impl ActionGame {
             return;
         };
         // A Keep can also collapse outside an active defense.
-        for (&region, site) in &mut self.county_forts.sites {
+        for (&key, site) in &mut self.county_forts.sites {
             if self
                 .county_forts
                 .active
                 .as_ref()
-                .is_some_and(|siege| siege.region == region)
+                .is_some_and(|siege| siege.key == key)
             {
                 continue;
             }
@@ -329,14 +388,15 @@ impl ActionGame {
             return;
         };
         let Some(site @ FortSite::Available { .. }) =
-            self.county_forts.sites.get_mut(&siege.region)
+            self.county_forts.sites.get_mut(&siege.key)
         else {
             return;
         };
         let FortSite::Available { layout, .. } = site else {
             unreachable!()
         };
-        let lost = county.county_defender_poses(siege.region).next().is_none()
+        let region = siege.key.0;
+        let lost = county.county_defender_poses(region).next().is_none()
             || county.fort_keep_collapsed(layout);
         if !lost {
             let mut wave_total = 0;
@@ -353,7 +413,7 @@ impl ActionGame {
             }
         }
 
-        county.release_county_defenders(siege.region);
+        county.release_county_defenders(region);
         county.set_county_defense(None);
         if lost {
             county.remove_county_fort(layout);
@@ -420,7 +480,8 @@ mod tests {
             }
         }
         let site_caches = |game: &ActionGame, region| {
-            let FortSite::Available { layout, .. } = game.county_forts.sites.get(&region).unwrap()
+            let FortSite::Available { layout, .. } =
+                game.county_forts.sites.get(&(region, 0)).unwrap()
             else {
                 panic!("fort not available in {region:?}");
             };
@@ -447,7 +508,7 @@ mod tests {
     #[test]
     fn county_fort_hail_decline_rally_pause_and_permanent_overrun() {
         let mut game = talking_game();
-        let FortSite::Available { layout, .. } = game.county_forts.sites.get(&REGION).unwrap()
+        let FortSite::Available { layout, .. } = game.county_forts.sites.get(&(REGION, 0)).unwrap()
         else {
             panic!()
         };
@@ -540,7 +601,7 @@ mod tests {
         game.teleport(DISTANT).unwrap();
         game.teleport(APPROACH).unwrap();
         assert!(matches!(
-            game.county_forts.sites.get(&REGION),
+            game.county_forts.sites.get(&(REGION, 0)),
             Some(FortSite::Ruined)
         ));
         assert_eq!(game.stage.tile_kind(layout.gates[0].door), TileKind::Empty);
@@ -556,7 +617,7 @@ mod tests {
     fn county_fort_victory_is_local_and_thanks_preserve_the_fort() {
         let mut game = talking_game();
         assert!(game.respond_to_fort_dialogue(true));
-        let FortSite::Available { layout, .. } = game.county_forts.sites.get(&REGION).unwrap()
+        let FortSite::Available { layout, .. } = game.county_forts.sites.get(&(REGION, 0)).unwrap()
         else {
             panic!()
         };
@@ -609,7 +670,7 @@ mod tests {
         game.teleport(DISTANT).unwrap();
         game.teleport(APPROACH).unwrap();
         assert!(matches!(
-            game.county_forts.sites.get(&REGION),
+            game.county_forts.sites.get(&(REGION, 0)),
             Some(FortSite::Defended { .. })
         ));
         assert!(game.buildings().iter().any(|building| building.id == keep));

@@ -197,6 +197,35 @@ impl Vehicles {
         self.by_id.iter().map(|(id, state)| (*id, state))
     }
 
+    pub(crate) fn has_motorcycle_near(&self, center: Vec2, radius: f32) -> bool {
+        self.by_id.values().any(|state| {
+            let VehicleState::Motorcycle(bike) = state;
+            bike.body.position.xy().distance(center) <= radius
+        })
+    }
+
+    pub(crate) fn insert_parked_motorcycle(
+        &mut self,
+        id: VehicleId,
+        tile: Position,
+        heading: f32,
+        z: f32,
+        support: SupportId,
+    ) {
+        if self.by_id.contains_key(&id) {
+            return;
+        }
+        let dir = Vec2::new(heading.cos(), heading.sin());
+        let body = BodyState::from_pose_2d(
+            Vec2::new(tile.x as f32, tile.y as f32),
+            dir,
+            z,
+            support,
+        );
+        self.by_id
+            .insert(id, VehicleState::Motorcycle(MotorcycleState::parked(body)));
+    }
+
     pub(crate) fn mounted_hud(&self) -> Option<MountedHud> {
         let id = self.mounted?;
         let bike = self.motorcycle(id)?;
@@ -214,6 +243,13 @@ impl Vehicles {
 pub(crate) fn vehicle_id(seed: u64, slot: u8) -> VehicleId {
     const VEHICLE_ID_DOMAIN: u64 = 0x7665_6869_636c_6569; // "vehiclei"
     VehicleId((crate::mix64(seed ^ VEHICLE_ID_DOMAIN) & !0xff) | u64::from(slot))
+}
+
+/// Stable ID for a motorcycle spawned beside a fort.
+pub(crate) fn fort_vehicle_id(seed: u64, origin: Position) -> VehicleId {
+    const FORT_VEHICLE_DOMAIN: u64 = 0x666f_7274_6269_6b65; // "fortbike"
+    let packed = (u64::from(origin.x as u32) << 32) | u64::from(origin.y as u32);
+    VehicleId(crate::mix64(seed ^ FORT_VEHICLE_DOMAIN ^ packed))
 }
 
 #[cfg(test)]

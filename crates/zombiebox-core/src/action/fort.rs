@@ -846,15 +846,20 @@ fn north_gate_apron(origin: Position) -> Tile3D {
     Tile3D::new(origin.x + FORT_SIZE / 2, origin.y - 1, 0)
 }
 
-/// Select one fortified compound near a scavenger home in a county region.
-/// Returns `None` when the region has no scavenger home or no suitable site.
-pub(crate) fn plan_county_fort(
+pub(crate) const MAX_COUNTY_FORTS_PER_REGION: usize = 2;
+const COUNTY_FORT_SEPARATION: i32 = FORT_SIZE + 8;
+
+/// Select up to [`MAX_COUNTY_FORTS_PER_REGION`] non-overlapping fortified compounds near a
+/// scavenger home in a county region.
+pub(crate) fn plan_county_forts(
     world: &World,
     region: RegionKey,
     home: impl FnOnce() -> Option<Tile3D>,
-) -> Option<CountyFortSite> {
+) -> Vec<CountyFortSite> {
     let wake = world.wake_position();
-    let home = home()?;
+    let Some(home) = home() else {
+        return Vec::new();
+    };
     let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
     let region_x = region.x * side;
     let region_y = region.y * side;
@@ -870,8 +875,16 @@ pub(crate) fn plan_county_fort(
         }
     }
     candidates.sort_unstable();
+    let mut sites = Vec::with_capacity(MAX_COUNTY_FORTS_PER_REGION);
     for (_, y, x) in candidates {
         let origin = Position::new(x - half, y - half);
+        let too_close = sites.iter().any(|existing: &CountyFortSite| {
+            (origin.x - existing.origin.x).abs() < COUNTY_FORT_SEPARATION
+                && (origin.y - existing.origin.y).abs() < COUNTY_FORT_SEPARATION
+        });
+        if too_close {
+            continue;
+        }
         let Some((foundation_z, _, _)) =
             evaluate_fort_site(world, None, origin, FALLBACK_SITE_SLOPE_SPAN)
         else {
@@ -880,10 +893,13 @@ pub(crate) fn plan_county_fort(
         let site = CountyFortSite { origin, foundation_z };
         let apron = Tile3D::new(x, origin.y - 3, 0);
         if crate::world::scavengers::search_route(world, region, home, apron).is_some() {
-            return Some(site);
+            sites.push(site);
+            if sites.len() >= MAX_COUNTY_FORTS_PER_REGION {
+                break;
+            }
         }
     }
-    None
+    sites
 }
 
 /// Find a flat, dry, building-free 19×19 fort site (with 2-tile outer apron clearance and
@@ -1739,14 +1755,20 @@ mod tests {
                     let region = RegionKey { x: rx, y: ry };
                     let plan = crate::world::scavengers::describe_region(&world, region);
                     let home_tile = plan.home.as_ref().map(|home| home.shelter_slots[0]);
-                    let site = plan_county_fort(&world, region, || home_tile);
-                    let repeat = plan_county_fort(&world, region, || home_tile);
+                    let region_sites = plan_county_forts(&world, region, || home_tile);
+                    let repeat = plan_county_forts(&world, region, || home_tile);
                     assert_eq!(
-                        site.map(|s| (s.origin, s.foundation_z.to_bits())),
-                        repeat.map(|s| (s.origin, s.foundation_z.to_bits())),
+                        region_sites
+                            .iter()
+                            .map(|s| (s.origin, s.foundation_z.to_bits()))
+                            .collect::<Vec<_>>(),
+                        repeat
+                            .iter()
+                            .map(|s| (s.origin, s.foundation_z.to_bits()))
+                            .collect::<Vec<_>>(),
                         "seed {seed} region {region:?} fort placement must be deterministic"
                     );
-                    if let Some(site) = site {
+                    if !region_sites.is_empty() {
                         assert!(
                             home_tile.is_some(),
                             "seed {seed} region {region:?} placed fort without scavenger home"
@@ -1757,7 +1779,9 @@ mod tests {
                         {
                             bypassed_old_filter += 1;
                         }
-                        sites.push((region, site));
+                        for site in region_sites {
+                            sites.push((region, site));
+                        }
                     }
                 }
             }
