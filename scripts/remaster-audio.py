@@ -23,6 +23,8 @@ SOFT_LIMIT_DBFS = -1.0
 FADE_IN_MS = 2.0
 END_FADE_MS = 2.0
 
+BLAST_FILES = {"rocket.wav", "fuel-pump.wav"}
+
 UNTOUCHED_FILES = {
     "zombie-alert.wav",
     "zombie-hurt.wav",
@@ -217,6 +219,33 @@ def remaster_samples(filename: str, samples: list[float]) -> list[float]:
     return x
 
 
+def remaster_heavy_blast(filename: str, samples: list[float]) -> list[float]:
+    """Keep the recorded crack and add a decaying low-mid rumble audible on small speakers."""
+    rocket = filename == "rocket.wav"
+    recorded = apply_biquad(remove_dc(samples), make_peaking(240.0, 5.0, 0.85))
+    recorded = apply_biquad(recorded, make_high_shelf(1800.0, -3.0))
+
+    rng = np.random.default_rng(471 if rocket else 582)
+    t = np.arange(len(samples)) / SAMPLE_RATE
+    noise = rng.uniform(-1.0, 1.0, len(samples))
+    noise = apply_biquad(noise, make_hpf(82.0, q=0.60))
+    noise = apply_biquad(noise, make_high_shelf(300.0, -35.0))
+    noise = np.asarray(noise) / max(np.std(noise), 1e-6)
+
+    start_hz, end_hz = (96.0, 43.0) if rocket else (112.0, 54.0)
+    phase = 2.0 * np.pi * (end_hz * t + (start_hz - end_hz) * -np.expm1(-8.0 * t) / 8.0)
+    pressure = (np.sin(phase) + 0.37 * np.sin(phase * 2.03)) * np.exp(-t * 11.0)
+    echo = np.maximum(t - 0.085, 0.0)
+    envelope = (1.0 - np.exp(-t * 80.0)) * np.exp(-t * 3.2)
+    envelope += 0.46 * (1.0 - np.exp(-echo * 36.0)) * np.exp(-echo * 4.5)
+    rumble = 0.35 * pressure + 0.15 * noise * envelope
+
+    mixed = 1.62 * np.asarray(recorded) + rumble
+    mixed = remove_dc(soft_limit(remove_dc(mixed.tolist())))
+    mixed = apply_fade_in(mixed, FADE_IN_MS)
+    return apply_fade_out(mixed, 100.0)
+
+
 def a_weight_gain_sq(freqs: np.ndarray) -> np.ndarray:
     f2 = np.maximum(freqs ** 2, 1e-6)
     num = (12194.0 ** 2) * (f2 ** 2)
@@ -269,10 +298,13 @@ def main() -> int:
     parser.add_argument("--input-dir", type=Path, default=Path("assets/audio"))
     parser.add_argument("--output-dir", type=Path, default=Path("assets/audio"))
     parser.add_argument("--dry-run", action="store_true", help="Compute metrics without writing WAV files.")
+    parser.add_argument("--heavy-blasts", action="store_true", help="Remaster only the two explosion recordings with a low-frequency layer.")
     parser.add_argument("--verify", action="store_true", help="Report current WAV metrics without remastering.")
     args = parser.parse_args()
 
     wav_paths = sorted(args.input_dir.glob("*.wav"))
+    if args.heavy_blasts:
+        wav_paths = [path for path in wav_paths if path.name in BLAST_FILES]
     if not wav_paths:
         raise SystemExit(f"No .wav files found in {args.input_dir}")
 
@@ -292,7 +324,8 @@ def main() -> int:
             continue
 
         _, before = load_wav_mono16(path)
-        after = remaster_samples(path.name, before)
+        remaster = remaster_heavy_blast if args.heavy_blasts else remaster_samples
+        after = remaster(path.name, before)
         # Quantize round-trip for exact output metrics.
         ceiling = 10.0 ** (SOFT_LIMIT_DBFS / 20.0)
         after_q = [

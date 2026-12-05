@@ -279,7 +279,13 @@ impl MechPatrols {
             .map(|mech| mech.target(stage))
     }
 
-    pub(super) fn hurt(&mut self, id: u64, damage: u8, source: Option<MonsterId>, tick: u64) {
+    pub(super) fn hurt(
+        &mut self,
+        id: u64,
+        damage: u8,
+        source: Option<MonsterId>,
+        tick: u64,
+    ) -> bool {
         for mech in self
             .patrols
             .iter_mut()
@@ -291,9 +297,10 @@ impl MechPatrols {
                 if let Some(source) = source {
                     mech.retaliate_against = Some((source, tick + PURSUIT_TICKS));
                 }
-                break;
+                return mech.hp == 0;
             }
         }
+        false
     }
 }
 
@@ -863,10 +870,16 @@ impl ActionGame {
     }
 
     pub(super) fn apply_mech_damage(&mut self, from_event: usize, targets: &[CombatTarget]) {
+        let mut destroyed = Vec::new();
+        let mut hurt = |id, damage, source| {
+            if self.mechs.hurt(id, damage, source, self.tick) {
+                destroyed.push(id);
+            }
+        };
         for &event in &self.events[from_event..] {
             match event {
                 ActionEvent::MechHurt { id, damage, source } => {
-                    self.mechs.hurt(id, damage, source, self.tick)
+                    hurt(id, damage, source);
                 }
                 ActionEvent::RocketBlast { at, radius, .. }
                 | ActionEvent::MechBlast { at, radius, .. }
@@ -893,11 +906,19 @@ impl ActionGame {
                             } else {
                                 None
                             };
-                            self.mechs.hurt(id, damage, source, self.tick);
+                            hurt(id, damage, source);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        for id in destroyed {
+            if let Some(target) = targets.iter().find(|target| target.id == ActorId::Mech(id)) {
+                let at = target.foot + Vec3::Z * (SHAPE.height * 0.55);
+                let floor = target.pose.floor;
+                self.stage.register_dynamic_flash(at, floor, 9.0, 235, 10);
+                self.events.push(ActionEvent::MechDestroyed { at, floor });
             }
         }
     }
@@ -1272,6 +1293,30 @@ mod tests {
         assert_eq!(game.health, game.max_health - 1);
         assert!(game.mech_views()[0].hp < MAX_HP);
     }
+    #[test]
+    fn destroying_a_mech_emits_one_cosmetic_blast() {
+        let (mut game, _) = fixture();
+        let targets: Vec<_> = game.mechs.targets(&game.stage).collect();
+        let hit = ActionEvent::MechHurt {
+            id: 5,
+            damage: MAX_HP,
+            source: None,
+        };
+        game.events = vec![hit, hit];
+        game.apply_mech_damage(0, &targets);
+        assert!(game.mech_views().is_empty());
+        let wrecks: Vec<_> = game
+            .events
+            .iter()
+            .filter_map(ActionEvent::blast_visual)
+            .collect();
+        assert_eq!(wrecks.len(), 1);
+        let (kind, at, floor, _) = wrecks[0];
+        assert_eq!(kind, crate::BlastKind::MechWreck);
+        assert_eq!(at, targets[0].foot + Vec3::Z * (SHAPE.height * 0.55));
+        assert_eq!(floor, targets[0].pose.floor);
+    }
+
     #[test]
     fn a_mech_acquires_and_hits_a_visible_scavenger() {
         let (mut game, from) = fixture();

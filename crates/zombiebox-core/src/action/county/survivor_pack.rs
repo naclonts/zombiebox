@@ -1,6 +1,5 @@
 use super::CountyStage;
 use crate::action::ai::Monster;
-use crate::action::audio::PISTOL_HEARING_RANGE;
 use crate::action::{
     ActionEvent, DT, PLAYER_MAX_SPEED, SurvivorView, Tile3D, Vec2, WEAPON_MUZZLE_HEIGHT, Weapon,
     damage_monster, mix64, weapon_spec,
@@ -13,6 +12,7 @@ const SURVIVOR_ID_PREFIX: u64 = 1 << 59;
 const SURVIVOR_COUNT: usize = 3;
 const SURVIVOR_STEP_DISTANCE: f32 = PLAYER_MAX_SPEED * DT;
 const SHOT_COOLDOWN: u8 = 45;
+const LOCAL_COMBAT_RANGE: f32 = 32.0;
 const RECOIL_INTERVALS: u8 = 6;
 
 #[derive(Clone)]
@@ -103,12 +103,12 @@ impl CountyStage {
         events: &mut Vec<ActionEvent>,
     ) {
         let muzzles = pack.members.each_ref().map(|member| {
-            if member.hp == 0 || member.pos.distance(listener.xy()) >= PISTOL_HEARING_RANGE {
+            if member.hp == 0 || member.pos.distance(listener.xy()) >= LOCAL_COMBAT_RANGE {
                 return None;
             }
             let (base_z, _, _) = resolve_actor_support(self, member.pos, 0);
             let muzzle = member.pos.extend(base_z + WEAPON_MUZZLE_HEIGHT);
-            ((muzzle - listener).length() < PISTOL_HEARING_RANGE).then_some(muzzle)
+            ((muzzle - listener).length() < LOCAL_COMBAT_RANGE).then_some(muzzle)
         });
         if muzzles.iter().all(Option::is_none) {
             return;

@@ -1119,7 +1119,7 @@ function Game() {
                   : fortThanks
                     ? 'We held the fort. Thanks for fighting alongside us.'
                     : fortDialogue
-                      ? 'We lost the fort. The compound is gone.'
+                      ? 'We lost the fort. The attackers are still out there.'
                       : readHud?.readBody || ''}
               </Text>
             </ScrollView>

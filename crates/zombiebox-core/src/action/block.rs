@@ -2106,6 +2106,15 @@ impl CombatWorld for ResidentialBlock {
         }
     }
 
+    fn window_orientation(&self, tile: Tile3D) -> Option<WallOrientation> {
+        let (x, y, floor) = self.world_to_local(tile)?;
+        matches!(
+            self.cell_at(x, y, floor).kind,
+            TileKind::Window | TileKind::BrokenWindow
+        )
+        .then(|| self.wall_orientation(x, y, floor))
+    }
+
     fn window_drop_target(&self, tile: Tile3D) -> Option<Tile3D> {
         if tile.floor != 1 {
             return None;

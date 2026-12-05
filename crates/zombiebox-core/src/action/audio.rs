@@ -1,8 +1,8 @@
 //! Stable audio event IDs shared by the native FFI and browser host.
-use super::ActionGame;
 use super::types::{
     ActionEvent, FloorTransition, Material, ProjectileKind, ScavengerCueKind, Vec2, Vec3, Weapon,
 };
+use super::{ActionGame, MechWeapon};
 
 pub const SFX_AXE_SWING: u64 = 1 << 0;
 pub const SFX_AXE_HIT_FLESH: u64 = 1 << 1;
@@ -75,7 +75,6 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
             }
         }
         ActionEvent::MechShot { weapon, .. } => {
-            use super::MechWeapon;
             mask |= match weapon {
                 MechWeapon::PowerFist => SFX_AXE_SWING | SFX_AXE_HIT_FLESH,
                 MechWeapon::Gatling => SFX_ASSAULT_RIFLE_FIRE,
@@ -104,7 +103,11 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
                 ProjectileKind::ShooterBolt => SFX_SHOOTER_FIRE,
             }
         }
-        ActionEvent::RocketBlast { .. } | ActionEvent::MechBlast { .. } => mask |= SFX_EXPLOSION,
+        ActionEvent::RocketBlast { .. }
+        | ActionEvent::MechBlast { .. }
+        | ActionEvent::MechDestroyed { .. } => {
+            mask |= SFX_EXPLOSION;
+        }
         ActionEvent::FuelPumpBlast { .. } => mask |= SFX_FUEL_PUMP_BLAST,
         ActionEvent::DryFire { .. } => mask |= SFX_DRY_FIRE,
         ActionEvent::MaterialHit {
@@ -165,7 +168,8 @@ fn event_sfx_mask(event: &ActionEvent) -> u64 {
     mask
 }
 
-pub(crate) const PISTOL_HEARING_RANGE: f32 = 32.0;
+const GUNFIRE_HEARING_RANGE: f32 = 64.0;
+const EXPLOSION_HEARING_RANGE: f32 = 96.0;
 pub(crate) const SCAVENGER_LOCAL_CUE_RANGE: f32 = 14.0;
 pub const MAX_SPATIAL_SFX: usize = 32;
 
@@ -197,9 +201,9 @@ impl FrameAudio {
         let right = screen_right.unwrap_or_else(|| Vec2::new(-forward.y, forward.x));
         for event in game.events() {
             let mask = event_sfx_mask(event);
-            if let Some((source, range)) = spatial_source(event) {
+            if let Some((source, reach)) = spatial_source(event) {
                 if self.spatial.len() < MAX_SPATIAL_SFX
-                    && let Some(cue) = mix_spatial(game, eye, right, source, range, mask)
+                    && let Some(cue) = mix_spatial(game, eye, right, source, reach, mask)
                 {
                     self.spatial.push(cue);
                 }
@@ -210,34 +214,52 @@ impl FrameAudio {
     }
 }
 
-fn spatial_source(event: &ActionEvent) -> Option<(Vec3, f32)> {
+#[derive(Clone, Copy)]
+enum SoundReach {
+    Local(f32),
+    Report(f32),
+}
+
+impl SoundReach {
+    fn gain(self, distance: f32) -> f32 {
+        match self {
+            Self::Local(range) => (1.0 - distance / range).max(0.0).powi(2),
+            Self::Report(range) => (1.0 - distance / range).max(0.0),
+        }
+    }
+}
+
+fn spatial_source(event: &ActionEvent) -> Option<(Vec3, SoundReach)> {
+    use SoundReach::{Local, Report};
     match *event {
         ActionEvent::SurvivorShot { muzzle, .. } | ActionEvent::ScavengerShot { muzzle, .. } => {
-            Some((muzzle, PISTOL_HEARING_RANGE))
+            Some((muzzle, Report(GUNFIRE_HEARING_RANGE)))
         }
-        ActionEvent::MechShot { from, .. } | ActionEvent::ScavengerFlame { from, .. } => Some((from, PISTOL_HEARING_RANGE)),
-        ActionEvent::ScavengerCue { at, kind, .. } => {
-            let range = match kind {
-                ScavengerCueKind::Swing
-                | ScavengerCueKind::ReloadStart
-                | ScavengerCueKind::ReloadFinish
-                | ScavengerCueKind::Heal => SCAVENGER_LOCAL_CUE_RANGE,
+        ActionEvent::MechShot { from, weapon, .. } => {
+            let reach = match weapon {
+                MechWeapon::Gatling | MechWeapon::RocketLauncher => Report(GUNFIRE_HEARING_RANGE),
+                MechWeapon::PowerFist | MechWeapon::Flamethrower => Local(32.0),
             };
-            Some((at, range))
+            Some((from, reach))
         }
+        ActionEvent::ScavengerFlame { from, .. } => Some((from, Local(32.0))),
+        ActionEvent::ScavengerCue { at, .. } => Some((at, Local(SCAVENGER_LOCAL_CUE_RANGE))),
         ActionEvent::ProjectileLaunched {
             kind: ProjectileKind::ShooterBolt,
             from,
             ..
-        } => Some((from, 24.0)),
-        ActionEvent::RocketBlast { at, .. } | ActionEvent::MechBlast { at, .. } | ActionEvent::FuelPumpBlast { at, .. } => {
-            Some((at + Vec3::new(0.0, 0.0, 0.2), 64.0))
+        } => Some((from, Report(GUNFIRE_HEARING_RANGE))),
+        ActionEvent::RocketBlast { at, .. }
+        | ActionEvent::MechBlast { at, .. }
+        | ActionEvent::FuelPumpBlast { at, .. }
+        | ActionEvent::MechDestroyed { at, .. } => {
+            Some((at + Vec3::Z * 0.2, Report(EXPLOSION_HEARING_RANGE)))
         }
-        ActionEvent::BloaterBurst { at, .. } => Some((at + Vec3::new(0.0, 0.0, 0.5), 32.0)),
+        ActionEvent::BloaterBurst { at, .. } => Some((at + Vec3::Z * 0.5, Report(48.0))),
         ActionEvent::MonsterAlerted { at, .. } | ActionEvent::MonsterDown { at, .. } => {
-            Some((at + Vec3::new(0.0, 0.0, 0.5), 16.0))
+            Some((at + Vec3::Z * 0.5, Local(16.0)))
         }
-        ActionEvent::MonsterHit { hit_pos, .. } => Some((hit_pos, 16.0)),
+        ActionEvent::MonsterHit { hit_pos, .. } => Some((hit_pos, Local(16.0))),
         _ => None,
     }
 }
@@ -247,15 +269,14 @@ fn mix_spatial(
     eye: Vec3,
     right: Vec2,
     source: Vec3,
-    range: f32,
+    reach: SoundReach,
     mask: u64,
 ) -> Option<u32> {
     let offset = source - eye;
-    let distance = offset.length();
-    if distance >= range {
+    let mut gain = reach.gain(offset.length());
+    if gain < 0.5 / 255.0 {
         return None;
     }
-    let mut gain = (1.0 - distance / range).powi(2);
     let mut cutoff = 0;
     if !game.has_line_of_sight_from(eye, source) {
         gain *= 0.35;
@@ -325,6 +346,38 @@ mod tests {
     }
 
     #[test]
+    fn gunfire_and_blasts_carry_in_open_air() {
+        let eye = Vec3::Z;
+        let source = eye + Vec3::X * 30.0;
+        let (_, gunfire) = spatial_source(&ActionEvent::SurvivorShot {
+            muzzle: source,
+            floor: 0,
+        })
+        .unwrap();
+        let (_, blast) = spatial_source(&ActionEvent::RocketBlast {
+            at: source,
+            floor: 0,
+            radius: 2.5,
+        })
+        .unwrap();
+        let (_, reload) = spatial_source(&ActionEvent::ScavengerCue {
+            id: crate::GroupMemberId {
+                group: crate::GroupId::RoadPack(0),
+                slot: 0,
+            },
+            at: source,
+            kind: ScavengerCueKind::ReloadStart,
+        })
+        .unwrap();
+        assert!(gunfire.gain(15.0) >= 0.75);
+        assert!(gunfire.gain(30.0) >= 0.5);
+        assert!(blast.gain(30.0) > gunfire.gain(30.0));
+        assert!(blast.gain(70.0) > 0.0);
+        assert_eq!(gunfire.gain(70.0), 0.0);
+        assert_eq!(reload.gain(30.0), 0.0);
+    }
+
+    #[test]
     fn cover_softens_and_filters_the_cue() {
         let game = ActionGame::county(42);
         let eye = game.player_eye_position();
@@ -332,14 +385,14 @@ mod tests {
         let source = Vec3::new(258.0, 270.0, 4.7);
         assert!(!game.has_line_of_sight_to_point(source));
         let distance = (source - eye).length();
-        let cutoff_range = 64.0;
-        let clear_gain = ((1.0 - distance / cutoff_range).powi(2) * 255.0).round() as u8;
+        let reach = SoundReach::Report(GUNFIRE_HEARING_RANGE);
+        let clear_gain = (reach.gain(distance) * 255.0).round() as u8;
         let [_, gain, _, cutoff] = mix_spatial(
             &game,
             eye,
             Vec2::new(1.0, 0.0),
             source,
-            cutoff_range,
+            reach,
             SFX_PISTOL_FIRE,
         )
         .expect("muffled cue")
@@ -365,6 +418,7 @@ mod tests {
                 radius: 2.0,
             },
             ActionEvent::FuelPumpBlast {
+                fixture: crate::PropId::FuelPump,
                 at: Vec3::ZERO,
                 floor: 0,
                 radius: 2.5,

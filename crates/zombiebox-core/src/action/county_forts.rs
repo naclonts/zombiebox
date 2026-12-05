@@ -64,7 +64,7 @@ enum FortSite {
         layout: FortLayout,
         roster: Vec<GroupMemberId>,
     },
-    Ruined,
+    Lost,
 }
 
 pub(super) type CountyFortKey = (RegionKey, u8);
@@ -428,11 +428,11 @@ impl ActionGame {
             }
             let layout = match site {
                 FortSite::Available { layout, .. } | FortSite::Defended { layout, .. } => layout,
-                FortSite::Ruined => continue,
+                FortSite::Lost => continue,
             };
             if within_siege_range(focus, layout.origin) && county.fort_keep_collapsed(layout) {
-                county.remove_county_fort(layout);
-                *site = FortSite::Ruined;
+                county.remove_county_fort_supplies(layout);
+                *site = FortSite::Lost;
             }
         }
 
@@ -475,9 +475,9 @@ impl ActionGame {
         county.release_county_defenders(region);
         county.set_county_defense(None);
         if lost {
-            county.remove_county_fort(layout);
-            // The fort is overrun, so the remaining attackers stay in the county.
-            *site = FortSite::Ruined;
+            county.remove_county_fort_supplies(layout);
+            // The remaining attackers and standing structures stay in the county.
+            *site = FortSite::Lost;
             self.county_forts.dialogue = FortDialogue::Lost;
         } else {
             *site = FortSite::Defended {
@@ -690,6 +690,23 @@ mod tests {
         assert_eq!(game.siege().unwrap().phase(), &phase);
         assert_eq!(wave_members(&game), mechs);
 
+        let intact = Tile3D::new(layout.origin.x + 1, layout.origin.y, 0);
+        let breach = Tile3D::new(layout.origin.x + 2, layout.origin.y, 0);
+        let sweep = |game: &ActionGame, tile: Tile3D| {
+            let from = Vec3::new(
+                tile.x as f32,
+                tile.y as f32 - 0.45,
+                layout.foundation_z + 0.7,
+            );
+            game.spatial()
+                .sphere_cast(from, from + Vec3::new(0.0, 0.9, 0.0), 0.23)
+        };
+        assert!(sweep(&game, intact).is_some());
+        for _ in 0..8 {
+            game.damage_tile(breach, DamageKind::RocketBlast);
+        }
+        assert!(sweep(&game, breach).is_none());
+
         let Stage::County(county) = &mut game.stage else {
             panic!()
         };
@@ -711,14 +728,16 @@ mod tests {
         game.teleport(APPROACH).unwrap();
         assert!(matches!(
             game.county_forts.sites.get(&(REGION, 0)),
-            Some(FortSite::Ruined)
+            Some(FortSite::Lost)
         ));
-        assert_eq!(game.stage.tile_kind(layout.gates[0].door), TileKind::Empty);
-        assert_eq!(fort_streetlight_count(&game), 0);
+        assert_eq!(game.stage.tile_kind(intact), TileKind::ExteriorWall);
+        assert!(sweep(&game, intact).is_some());
+        assert!(sweep(&game, breach).is_none());
+        assert_eq!(fort_streetlight_count(&game), 4);
         assert!(!game.has_supply_crate(layout.caches[0].tile));
-        assert!(game.buildings().iter().all(|building| {
-            building.id != layout.keep_id && building.id != layout.perimeter_id
-        }));
+        for id in [layout.keep_id, layout.perimeter_id] {
+            assert!(game.buildings().iter().any(|building| building.id == id));
+        }
         assert_eq!(game.fort_dialogue(), FortDialogue::None);
     }
 

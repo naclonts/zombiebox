@@ -439,6 +439,13 @@ impl CombatWorld for Stage {
         }
     }
 
+    fn window_orientation(&self, tile: Tile3D) -> Option<WallOrientation> {
+        match self {
+            Self::Residential(b) => b.window_orientation(tile),
+            Self::County(c) => c.window_orientation(tile),
+        }
+    }
+
     fn window_vault_target(&self, from: Tile3D, window: Tile3D) -> Option<Tile3D> {
         match self {
             Self::Residential(b) => b.window_vault_target(from, window),
@@ -521,7 +528,6 @@ struct ActiveBlast {
     floor: Floor,
     radius: f32,
     age_ticks: u8,
-    total_ticks: u8,
 }
 
 fn fixture_half_extents(anchor: &PropAnchor, def: PropDef) -> Vec2 {
@@ -753,6 +759,9 @@ impl CombatWorld for StageWithProps<'_> {
     }
     fn window_drop_target(&self, tile: Tile3D) -> Option<Tile3D> {
         self.stage.window_drop_target(tile)
+    }
+    fn window_orientation(&self, tile: Tile3D) -> Option<WallOrientation> {
+        self.stage.window_orientation(tile)
     }
     fn window_vault_target(&self, a: Tile3D, b: Tile3D) -> Option<Tile3D> {
         self.stage.window_vault_target(a, b)
@@ -1823,7 +1832,8 @@ impl ActionGame {
         for b in &mut self.active_blasts {
             b.age_ticks = b.age_ticks.saturating_add(1);
         }
-        self.active_blasts.retain(|b| b.age_ticks < b.total_ticks);
+        self.active_blasts
+            .retain(|b| b.age_ticks < b.kind.duration_ticks());
         self.stage.tick_flashes();
         self.inventory.tick_timers(&mut self.events);
         self.hurt_iframes = self.hurt_iframes.saturating_sub(1);
@@ -2132,45 +2142,15 @@ impl ActionGame {
         // Any collapses from monster/bloater destruction.
         self.process_collapses();
 
-        // Record any newly detonated blasts for 3D renderers.
         for ev in &self.events[ev_combat_start..] {
-            match *ev {
-                ActionEvent::RocketBlast { at, floor, radius }
-                | ActionEvent::FuelPumpBlast { at, floor, radius }
-                | ActionEvent::MechBlast { at, floor, radius, .. } => {
-                    self.elements.deposit(
-                        Tile3D::from_vec2(at.xy(), floor),
-                        ROCKET_HEAT_PULSE,
-                        elements::ElementKind::Heat,
-                    );
-                    let id = self.next_blast_id;
-                    self.next_blast_id = self.next_blast_id.wrapping_add(1);
-                    self.active_blasts.push(ActiveBlast {
-                        id,
-                        kind: BlastKind::Rocket,
-                        position: at,
-                        floor,
-                        radius,
-                        age_ticks: 0,
-                        total_ticks: 23,
-                    });
-                }
-                ActionEvent::BloaterBurst {
-                    at, floor, radius, ..
-                } => {
-                    let id = self.next_blast_id;
-                    self.next_blast_id = self.next_blast_id.wrapping_add(1);
-                    self.active_blasts.push(ActiveBlast {
-                        id,
-                        kind: BlastKind::BloaterCaustic,
-                        position: at,
-                        floor,
-                        radius,
-                        age_ticks: 0,
-                        total_ticks: 20,
-                    });
-                }
-                _ => {}
+            if let ActionEvent::RocketBlast { at, floor, .. }
+            | ActionEvent::MechBlast { at, floor, .. } = *ev
+            {
+                self.elements.deposit(
+                    Tile3D::from_vec2(at.xy(), floor),
+                    ROCKET_HEAT_PULSE,
+                    elements::ElementKind::Heat,
+                );
             }
         }
 
@@ -2224,6 +2204,26 @@ impl ActionGame {
         }
 
         self.apply_mech_damage(npc_damage_start, &projectile_humans);
+
+        for event in &self.events[ev_combat_start..] {
+            if let Some((kind, position, floor, radius)) = event.blast_visual() {
+                self.active_blasts.push(ActiveBlast {
+                    id: self.next_blast_id,
+                    kind,
+                    position,
+                    floor,
+                    radius,
+                    age_ticks: 0,
+                });
+                self.next_blast_id = self.next_blast_id.wrapping_add(1);
+            }
+        }
+        // Bound snapshot storage during chain reactions and keep the latest bursts.
+        const MAX_ACTIVE_BLASTS: usize = 16;
+        if self.active_blasts.len() > MAX_ACTIVE_BLASTS {
+            self.active_blasts
+                .drain(..self.active_blasts.len() - MAX_ACTIVE_BLASTS);
+        }
 
         // 11. Compact dead (non-swelling) monsters, step active siege, and check outcome.
         if let Stage::County(county) = &mut self.stage {
@@ -3944,7 +3944,7 @@ impl ActionGame {
                 position: b.position,
                 floor: b.floor,
                 radius: b.radius,
-                progress: (b.age_ticks as f32 / b.total_ticks.max(1) as f32).clamp(0.0, 1.0),
+                progress: (b.age_ticks as f32 / b.kind.duration_ticks() as f32).clamp(0.0, 1.0),
             })
             .collect()
     }

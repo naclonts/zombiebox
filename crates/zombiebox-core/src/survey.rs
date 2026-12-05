@@ -1,6 +1,7 @@
 //! Shared field atlas payload used by the local web host and offline Android adapter.
-use crate::action::fort::plan_county_forts;
+use crate::action::fort::{CountyFortSite, FortBlueprint, plan_county_forts};
 use crate::action::groups::{REGION_SIDE_CHUNKS, RegionKey};
+use crate::action::{Material, TileKind};
 use crate::world::scavengers::describe_region;
 use crate::{
     Building, BuildingKind, CHUNK_SIZE, District, Feature, GENERATOR_VERSION, Ground, LandmarkKind,
@@ -91,27 +92,117 @@ fn write_landmark(
     )
 }
 
-fn write_fort_landmarks(
-    json: &mut String,
+const FORT_NAME: &str = "Scavenger fort";
+
+struct SurveyFort {
+    site: CountyFortSite,
+    district: District,
+    side: usize,
+    floors: [Vec<Feature>; 2],
+}
+
+impl SurveyFort {
+    fn new(world: &World, blueprint: &FortBlueprint, site: CountyFortSite) -> Self {
+        let side = blueprint.size() as usize;
+        let mut floors = std::array::from_fn(|_| vec![Feature::Empty; side * side]);
+        let index = |pos: Position| {
+            (pos.y - site.origin.y) as usize * side + (pos.x - site.origin.x) as usize
+        };
+        for (_, cells) in blueprint.structures(site.origin, site.foundation_z) {
+            for cell in cells {
+                let feature = match cell.kind {
+                    TileKind::ExteriorWall => Feature::Wall(cell.material),
+                    TileKind::Door { .. } => Feature::Door,
+                    TileKind::Window | TileKind::BrokenWindow => Feature::Window,
+                    TileKind::StairsUp | TileKind::StairsDown => Feature::Stairs,
+                    TileKind::Empty => Feature::Floor,
+                    _ => unreachable!("unexpected fort blueprint tile {:?}", cell.kind),
+                };
+                floors[cell.floor as usize][index(cell.pos)] = feature;
+            }
+        }
+        for lamp in blueprint.streetlights(site.origin) {
+            floors[0][index(lamp.pos())] = Feature::Streetlight;
+        }
+        Self {
+            site,
+            district: world
+                .district_at(site.origin)
+                .expect("surveyed fort in bounds"),
+            side,
+            floors,
+        }
+    }
+
+    fn feature_at(&self, pos: Position, floor: u8) -> Option<Feature> {
+        let x = (pos.x - self.site.origin.x) as usize;
+        let y = (pos.y - self.site.origin.y) as usize;
+        if x >= self.side || y >= self.side {
+            return None;
+        }
+        self.floors
+            .get(floor as usize)
+            .map(|cells| cells[y * self.side + x])
+    }
+}
+
+fn survey_forts(
     world: &World,
     min: Position,
     max: Position,
-    landmark_count: &mut usize,
-) -> std::fmt::Result {
-    let side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
-    for y in min.y.div_euclid(side)..=max.y.div_euclid(side) {
-        for x in min.x.div_euclid(side)..=max.x.div_euclid(side) {
+    ground: &mut [u8],
+    features: &mut [u8],
+) -> Vec<SurveyFort> {
+    let region_side = CHUNK_SIZE * REGION_SIDE_CHUNKS;
+    let width = (max.x - min.x + 1) as usize;
+    let blueprint = FortBlueprint::standard();
+    let mut forts = Vec::new();
+    for y in min.y.div_euclid(region_side)..=max.y.div_euclid(region_side) {
+        for x in min.x.div_euclid(region_side)..=max.x.div_euclid(region_side) {
             let region = RegionKey { x, y };
             for site in plan_county_forts(world, region, || {
                 let plan = describe_region(world, region);
                 plan.home.map(|home| home.shelter_slots[0])
             }) {
-                let entry = site.atlas_entry();
-                if !(min.x..=max.x).contains(&entry.x) || !(min.y..=max.y).contains(&entry.y) {
+                let clears = blueprint.cleared_ground(site.origin);
+                if !clears.iter().any(|&(low, high, _)| {
+                    low.x <= max.x && high.x >= min.x && low.y <= max.y && high.y >= min.y
+                }) {
                     continue;
                 }
-                write_landmark(json, landmark_count, "Scavenger fort", entry)?;
+
+                let fort = SurveyFort::new(world, &blueprint, site);
+                for (low, high, surface) in clears {
+                    for ty in low.y.max(min.y)..=high.y.min(max.y) {
+                        for tx in low.x.max(min.x)..=high.x.min(max.x) {
+                            let at = (ty - min.y) as usize * width + (tx - min.x) as usize;
+                            let feature = fort
+                                .feature_at(Position::new(tx, ty), 0)
+                                .unwrap_or_default();
+                            features[at] = feature.symbol() as u8;
+                            if surface.is_some() {
+                                ground[at] = ground_key(Ground::Gravel) as u8;
+                            }
+                        }
+                    }
+                }
+                forts.push(fort);
             }
+        }
+    }
+    forts
+}
+
+fn write_fort_landmarks(
+    json: &mut String,
+    forts: &[SurveyFort],
+    in_page: impl Fn(Position) -> bool,
+    landmark_count: &mut usize,
+) -> std::fmt::Result {
+    for fort in forts {
+        let entry = fort.site.atlas_entry();
+        if in_page(entry) {
+            write_landmark(json, landmark_count, FORT_NAME, entry)?;
         }
     }
     Ok(())
@@ -123,24 +214,33 @@ pub fn county_survey_json(seed: u64) -> String {
     let world = World::new(seed);
     let sites = world.sites().expect("generated county");
     let size = (WORLD_SIZE * WORLD_SIZE) as usize;
-    let mut ground = String::with_capacity(size);
+    let mut ground = Vec::with_capacity(size);
     let mut district = String::with_capacity(size);
     let mut elevation = String::with_capacity(size);
-    let mut features = String::with_capacity(size);
+    let mut features = Vec::with_capacity(size);
     for y in 0..WORLD_SIZE {
         for x in 0..WORLD_SIZE {
             let t = world.tile_at(Position::new(x, y)).expect("in bounds");
-            ground.push(ground_key(t.ground));
+            ground.push(ground_key(t.ground) as u8);
             district.push(district_key(t.district).0);
             let altitude = char::from(33 + t.elevation / 4);
             if matches!(altitude, '"' | '\\') {
                 elevation.push('\\');
             }
             elevation.push(altitude);
-            features.push(t.feature.symbol());
+            features.push(t.feature.symbol() as u8);
         }
     }
 
+    let forts = survey_forts(
+        &world,
+        Position::new(0, 0),
+        Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1),
+        &mut ground,
+        &mut features,
+    );
+    let ground = std::str::from_utf8(&ground).expect("ASCII ground");
+    let features = std::str::from_utf8(&features).expect("ASCII features");
     let spawn = world.wake_position();
     let mut json = format!(
         r#"{{"seed":"{seed}","version":{GENERATOR_VERSION},"size":{WORLD_SIZE},"spawn":[{},{}],"ground":"{ground}","district":"{district}","elevation":"{elevation}","features":"{features}","landmarks":["#,
@@ -168,9 +268,8 @@ pub fn county_survey_json(seed: u64) -> String {
     }
     write_fort_landmarks(
         &mut json,
-        &world,
-        Position::new(0, 0),
-        Position::new(WORLD_SIZE - 1, WORLD_SIZE - 1),
+        &forts,
+        |p| (0..WORLD_SIZE).contains(&p.x) && (0..WORLD_SIZE).contains(&p.y),
         &mut landmark_count,
     )
     .unwrap();
@@ -191,6 +290,9 @@ pub fn county_survey_json(seed: u64) -> String {
             SurveyBuilding::Authored(structure, world.district_at(structure.front_door).unwrap()),
         )
         .unwrap();
+    }
+    for fort in &forts {
+        write_building(&mut json, &mut building_count, SurveyBuilding::Fort(fort)).unwrap();
     }
     json.push_str(r#"],"loot":["#);
     for (i, s) in sites.loot.iter().enumerate() {
@@ -249,14 +351,14 @@ pub fn county_survey_page_json(
     }
 
     let len = (width * height) as usize;
-    let mut ground = String::with_capacity(len);
+    let mut ground = Vec::with_capacity(len);
     let mut district = String::with_capacity(len);
     let mut elevation = String::with_capacity(len);
-    let mut features = String::with_capacity(len);
+    let mut features = Vec::with_capacity(len);
     for y in origin_y..=end_y {
         for x in origin_x..=end_x {
             let tile = world.tile_at(Position::new(x, y))?;
-            ground.push(ground_key(tile.ground));
+            ground.push(ground_key(tile.ground) as u8);
             district.push(district_key(tile.district).0);
             let altitude_value = world
                 .elevation_at(crate::Vec2::new(x as f32, y as f32))
@@ -267,10 +369,19 @@ pub fn county_survey_page_json(
                 elevation.push('\\');
             }
             elevation.push(altitude);
-            features.push(tile.feature.symbol());
+            features.push(tile.feature.symbol() as u8);
         }
     }
 
+    let forts = survey_forts(
+        &world,
+        Position::new(origin_x, origin_y),
+        Position::new(end_x, end_y),
+        &mut ground,
+        &mut features,
+    );
+    let ground = std::str::from_utf8(&ground).expect("ASCII ground");
+    let features = std::str::from_utf8(&features).expect("ASCII features");
     let mut json = format!(
         r#"{{"seed":"{seed}","version":{GENERATOR_VERSION},"size":{width},"width":{width},"height":{height},"origin":[{origin_x},{origin_y}],"page":true,"spawn":[{},{}],"ground":"{ground}","district":"{district}","elevation":"{elevation}","features":"{features}","landmarks":["#,
         world.wake_position().x,
@@ -346,14 +457,7 @@ pub fn county_survey_page_json(
             .ok()?;
         }
     }
-    write_fort_landmarks(
-        &mut json,
-        &world,
-        Position::new(origin_x, origin_y),
-        Position::new(end_x, end_y),
-        &mut landmark_count,
-    )
-    .ok()?;
+    write_fort_landmarks(&mut json, &forts, in_page, &mut landmark_count).ok()?;
     json.push_str(r#"],"buildings":["#);
     let starter_sites =
         (origin_x < WORLD_SIZE && origin_y < WORLD_SIZE && end_x >= 0 && end_y >= 0)
@@ -380,6 +484,14 @@ pub fn county_survey_page_json(
             SurveyBuilding::Authored(structure, world.district_at(structure.front_door)?),
         )
         .ok()?;
+    }
+    for fort in &forts {
+        let min = fort.site.origin;
+        let last = fort.side as i32 - 1;
+        let max = Position::new(min.x + last, min.y + last);
+        if intersects(min, max) || in_page(fort.site.atlas_entry()) {
+            write_building(&mut json, &mut building_count, SurveyBuilding::Fort(fort)).ok()?;
+        }
     }
     json.push_str(r#"],"loot":["#);
     let mut loot_count = 0;
@@ -460,6 +572,7 @@ pub fn county_survey_page_json(
 enum SurveyBuilding<'a> {
     Legacy(&'a Building),
     Authored(&'a PlacedStructure, District),
+    Fort(&'a SurveyFort),
 }
 
 impl SurveyBuilding<'_> {
@@ -469,6 +582,7 @@ impl SurveyBuilding<'_> {
             Self::Authored(structure, _) => structure
                 .cell_at_world(position, floor)
                 .map(|(cell, _)| cell.kind.to_feature(cell.material)),
+            Self::Fort(fort) => fort.feature_at(position, floor),
         }
     }
 
@@ -517,6 +631,19 @@ fn write_building(
                 s.floors(),
                 s.front_door,
                 material,
+            )
+        }
+        SurveyBuilding::Fort(fort) => {
+            let min = fort.site.origin;
+            let last = fort.side as i32 - 1;
+            (
+                FORT_NAME,
+                fort.district,
+                min,
+                Position::new(min.x + last, min.y + last),
+                fort.floors.len() as u8,
+                fort.site.atlas_entry(),
+                Material::BrickMasonry,
             )
         }
     };
@@ -572,6 +699,7 @@ fn write_building(
                 write_room(json, &mut count, room.kind, min, max, room.floor)?;
             }
         }
+        SurveyBuilding::Fort(_) => {}
     }
     json.push_str("]}");
     Ok(())
@@ -732,7 +860,36 @@ mod tests {
     fn starter_overview_and_page_show_the_same_fort() {
         let seed = 1;
         let entry = Position::new(396, 229);
-        assert!(fort_entries(&county_survey_json(seed)).contains(&entry));
+        let full = county_survey_json(seed);
+        assert!(fort_entries(&full).contains(&entry));
+        let full: serde_json::Value = serde_json::from_str(&full).unwrap();
+        let fort = full["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == FORT_NAME && b["entry"] == serde_json::json!([entry.x, entry.y]))
+            .unwrap();
+        assert_eq!(fort["floors"], 2);
+        assert_eq!(fort["ground"].as_str().unwrap().len(), 19 * 19);
+        assert_eq!(fort["upper"][0].as_str().unwrap().len(), 19 * 19);
+        let (x, y) = (
+            fort["x"].as_i64().unwrap() as i32,
+            fort["y"].as_i64().unwrap() as i32,
+        );
+        assert_eq!(
+            full["features"].as_str().unwrap().as_bytes()[(y * WORLD_SIZE + x) as usize],
+            b'#'
+        );
+        let wall_only_page = county_survey_page_json(seed, x, y, 1, 1).unwrap();
+        assert!(fort_entries(&wall_only_page).is_empty());
+        let wall_only_page: serde_json::Value = serde_json::from_str(&wall_only_page).unwrap();
+        assert_eq!(wall_only_page["features"], "#");
+        assert!(
+            wall_only_page["buildings"]
+                .as_array()
+                .unwrap()
+                .contains(fort)
+        );
         let one_cell_page = county_survey_page_json(seed, entry.x, entry.y, 1, 1).unwrap();
         assert_eq!(fort_entries(&one_cell_page), [entry]);
         let adjacent_page = county_survey_page_json(seed, entry.x + 1, entry.y, 1, 1).unwrap();
@@ -748,9 +905,55 @@ mod tests {
         let target = Tile3D::from_pos(entry, 0);
         let mut game = ActionGame::county(42);
         assert_eq!(game.deploy(target), Some(target));
-        assert!(game.buildings().iter().any(|building| {
-            building.name == "Fort Perimeter"
-                && building.front_door == Position::new(entry.x, entry.y + 1)
-        }));
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        let fort = page["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == FORT_NAME)
+            .unwrap();
+        let perimeter = game
+            .buildings()
+            .iter()
+            .find(|building| {
+                building.name == "Fort Perimeter"
+                    && building.front_door == Position::new(entry.x, entry.y + 1)
+            })
+            .unwrap();
+        assert_eq!(fort["x"], perimeter.x);
+        assert_eq!(fort["y"], perimeter.y);
+
+        let code = |dx: i32, dy: i32, floor| {
+            let cells = if floor == 0 {
+                &fort["ground"]
+            } else {
+                &fort["upper"][0]
+            };
+            let index = (dy * perimeter.width + dx) as usize;
+            cells.as_str().unwrap().as_bytes()[index]
+        };
+        for (dx, dy, floor, feature, kind) in [
+            (0, 0, 0, b'#', TileKind::ExteriorWall),
+            (
+                9,
+                0,
+                0,
+                b'+',
+                TileKind::Door {
+                    open: false,
+                    exterior: true,
+                },
+            ),
+            (4, 0, 0, b'w', TileKind::Window),
+            (1, 1, 0, b'!', TileKind::Streetlight),
+            (8, 8, 0, b'^', TileKind::StairsUp),
+            (9, 6, 1, b'w', TileKind::BrokenWindow),
+            (9, 8, 1, b'^', TileKind::StairsDown),
+        ] {
+            assert_eq!(code(dx, dy, floor), feature);
+            let pos = Position::new(perimeter.x + dx, perimeter.y + dy);
+            assert_eq!(game.tile_render_info(pos, floor).unwrap().kind, kind);
+        }
+        assert_eq!(code(1, 2, 1), b'.');
     }
 }

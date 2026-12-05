@@ -17,7 +17,7 @@ use super::robot::Robot;
 use super::types::{
     ActionEvent, AwarenessIcon, CombatWorld, DT, DamageKind, Floor, MonsterId, MonsterKind,
     MonsterView, NoiseEvent, NoiseKind, Pose, ProjectileId, ProjectileKind, Tile3D,
-    TileObstruction, Vec2, mix64,
+    TileObstruction, Vec2, WallOrientation, mix64,
 };
 use super::weapons::{
     Projectile, SHOOTER_BOLT_RADIUS, SHOOTER_BOLT_RANGE, SHOOTER_BOLT_SPEED, SHOOTER_MUZZLE_HEIGHT,
@@ -49,10 +49,14 @@ const PROXIMITY_SENSE_RADIUS: f32 = 1.35;
 const WANDER_FOV_COS: f32 = 0.4226; // cos(65°)
 const ALERT_FOV_COS: f32 = 0.0872; // cos(85°)
 const DIRECT_STEER_MAX_DIST: f32 = 5.0;
+const WINDOW_CROSSING_SPEED: f32 = 3.5;
+const WINDOW_CROSSING_TICKS: u8 = 90;
 const COST_CARDINAL: u16 = 10;
 const COST_DIAGONAL: u16 = 14;
 const COST_STAIR: u16 = 12;
 const COST_BROKEN_WINDOW: u16 = 22;
+const COST_INTACT_WINDOW: u16 = 38;
+const COST_WINDOW_DROP: u16 = 20;
 const COST_CLOSED_DOOR: u16 = 45;
 const ALERT_LOSE_SIGHT_TICKS: u16 = 360;
 const ATTACK_FACING_COS: f32 = 0.9511; // cos(18°)
@@ -226,6 +230,14 @@ pub struct Monster {
     pub path: Vec<Tile3D>,
     pub has_los: bool,
     target: ActorId,
+    window_crossing: Option<WindowCrossing>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowCrossing {
+    window: Tile3D,
+    landing: Tile3D,
+    ticks_left: u8,
 }
 
 impl Monster {
@@ -268,6 +280,7 @@ impl Monster {
             path: Vec::new(),
             has_los: false,
             target: ActorId::Player,
+            window_crossing: None,
         }
     }
 
@@ -1148,6 +1161,54 @@ enum NavigationProfile<'a> {
     Human { blocked: &'a [Tile3D] },
 }
 
+fn is_window(obstruction: TileObstruction) -> bool {
+    matches!(
+        obstruction,
+        TileObstruction::IntactWindow | TileObstruction::BrokenWindow
+    )
+}
+
+fn infected_window_landing(
+    world: &dyn CombatWorld,
+    approach: Tile3D,
+    window: Tile3D,
+) -> Option<Tile3D> {
+    if approach.floor != window.floor || window.floor > 1 {
+        return None;
+    }
+    let dx = window.x - approach.x;
+    let dy = window.y - approach.y;
+    let along_y = world.window_orientation(window)? == WallOrientation::AlongY;
+    let enters_aperture = if along_y {
+        dx.abs() == 1 && dy == 0
+    } else {
+        dy.abs() == 1 && dx == 0
+    };
+    if !enters_aperture {
+        return None;
+    }
+
+    let beyond = Tile3D::new(window.x + dx, window.y + dy, window.floor);
+    if window.floor == 1 && (world.has_floor(beyond) || world.building_id(beyond) != 0) {
+        return None;
+    }
+    let landing = Tile3D::new(beyond.x, beyond.y, 0);
+    if !in_world_bounds(world, landing)
+        || !world.is_walkable(landing, false)
+        || world.has_supply_crate(landing)
+    {
+        return None;
+    }
+    let approach_z = resolve_tile_support(world, approach).0;
+    let landing_z = resolve_tile_support(world, landing).0;
+    if window.floor == 0 && (landing_z - approach_z).abs() > 0.60
+        || window.floor == 1 && !(0.35..=FLOOR_H + 0.85).contains(&(approach_z - landing_z))
+    {
+        return None;
+    }
+    Some(landing)
+}
+
 pub struct Pathfinder {
     min: Position,
     width: usize,
@@ -1257,6 +1318,20 @@ impl Pathfinder {
             .saturating_add(min_d.saturating_mul((COST_DIAGONAL - COST_CARDINAL) as u32));
         let hf = a.floor.abs_diff(b.floor) as u32 * COST_STAIR as u32;
         h2d.saturating_add(hf).min(u16::MAX as u32) as u16
+    }
+
+    fn relax_edge(&mut self, from: u32, to: u32, cost: u16, estimate: impl FnOnce() -> u16) {
+        let to_idx = to as usize;
+        if self.closed_gen[to_idx] != self.generation
+            && (self.visited_gen[to_idx] != self.generation || cost < self.g_score[to_idx])
+        {
+            self.visited_gen[to_idx] = self.generation;
+            self.g_score[to_idx] = cost;
+            self.parent[to_idx] = from;
+            let heuristic = estimate();
+            self.open
+                .push(Reverse((cost.saturating_add(heuristic), heuristic, to)));
+        }
     }
 
     /// Computes a 3D A* path from `start` to `goal` (up to `MAX_ASTAR_EXPANSIONS` node pops).
@@ -1394,6 +1469,12 @@ impl Pathfinder {
         let mut best_node = start_idx;
         let mut best_h = start_h;
         let mut expansions = 0usize;
+        let vault_windows = matches!(
+            profile,
+            NavigationProfile::Infected {
+                vault_windows: true
+            }
+        );
 
         const DIRS: [(i32, i32, bool); 8] = [
             (1, 0, false),
@@ -1429,6 +1510,31 @@ impl Pathfinder {
 
             let cur_tile = self.decode(cur_idx);
             let cur_g = self.g_score[cur_idx as usize];
+
+            // A window waypoint is an oriented crossing. Its only exit is the
+            // opposite tile, or the ground below that tile for a second-floor window.
+            if cur_idx != start_idx
+                && vault_windows
+                && is_window(world.obstruction(cur_tile))
+            {
+                let approach = self.decode(self.parent[cur_idx as usize]);
+                if let Some(landing) = infected_window_landing(world, approach, cur_tile)
+                    && let Some(landing_idx) = self.encode(landing)
+                {
+                    let cost = if cur_tile.floor == 0 {
+                        COST_CARDINAL
+                    } else {
+                        COST_WINDOW_DROP
+                    };
+                    self.relax_edge(
+                        cur_idx,
+                        landing_idx,
+                        cur_g.saturating_add(cost),
+                        || heuristic(landing),
+                    );
+                }
+                continue;
+            }
 
             for (dx, dy, diagonal) in DIRS {
                 // Human route following validates cardinal steps and live door
@@ -1512,20 +1618,19 @@ impl Pathfinder {
                             COST_CARDINAL
                         }
                     }
-                    TileObstruction::BrokenWindow => {
+                    obstruction @ (TileObstruction::IntactWindow
+                    | TileObstruction::BrokenWindow) => {
                         if diagonal
-                            || !matches!(
-                                profile,
-                                NavigationProfile::Infected {
-                                    vault_windows: true
-                                }
-                            )
-                            || next_tile.floor != 0
-                            || !world.is_walkable(next_tile, true)
+                            || !vault_windows
+                            || infected_window_landing(world, cur_tile, next_tile).is_none()
                         {
                             continue;
                         }
-                        COST_BROKEN_WINDOW
+                        if obstruction == TileObstruction::IntactWindow {
+                            COST_INTACT_WINDOW
+                        } else {
+                            COST_BROKEN_WINDOW
+                        }
                     }
                     TileObstruction::DoorClosed => {
                         if diagonal
@@ -1540,9 +1645,7 @@ impl Pathfinder {
                         }
                         COST_CLOSED_DOOR
                     }
-                    TileObstruction::IntactWindow
-                    | TileObstruction::LowProp(_)
-                    | TileObstruction::Wall(_) => continue,
+                    TileObstruction::LowProp(_) | TileObstruction::Wall(_) => continue,
                 };
 
                 // Slope-aware outdoor 3D terrain grade cost & steep cliff rejection.
@@ -1565,17 +1668,12 @@ impl Pathfinder {
                     step_cost = step_cost.saturating_add(uphill);
                 }
 
-                let tentative_g = cur_g.saturating_add(step_cost);
-                if self.visited_gen[next_idx as usize] != cur_gen
-                    || tentative_g < self.g_score[next_idx as usize]
-                {
-                    self.visited_gen[next_idx as usize] = cur_gen;
-                    self.g_score[next_idx as usize] = tentative_g;
-                    self.parent[next_idx as usize] = cur_idx;
-                    let h = heuristic(next_tile);
-                    let f = tentative_g.saturating_add(h);
-                    self.open.push(Reverse((f, h, next_idx)));
-                }
+                self.relax_edge(
+                    cur_idx,
+                    next_idx,
+                    cur_g.saturating_add(step_cost),
+                    || heuristic(next_tile),
+                );
             }
 
             // Cross-floor stair edges (supports 2-floor and 3-floor StairsBoth shafts).
@@ -1757,7 +1855,8 @@ impl AiSystem {
             }
 
             // Drop monsters standing over collapsed upper-story floors onto the floor below via gravity.
-            if monsters[i].floor > 0
+            if monsters[i].window_crossing.is_none()
+                && monsters[i].floor > 0
                 && !world.has_floor(Tile3D::from_vec2(monsters[i].pos, monsters[i].floor))
             {
                 let mut target_floor = monsters[i].floor - 1;
@@ -1784,6 +1883,12 @@ impl AiSystem {
             monsters[i].stair_cooldown = monsters[i].stair_cooldown.saturating_sub(1);
             monsters[i].bash_cooldown = monsters[i].bash_cooldown.saturating_sub(1);
             monsters[i].repath_cooldown = monsters[i].repath_cooldown.saturating_sub(1);
+
+            if let Some(crossing) = monsters[i].window_crossing {
+                collect_movement_obstacles(monsters, i, &other_bodies, &mut obstacles);
+                step_monster_window_crossing(world, &mut monsters[i], crossing, &obstacles);
+                continue;
+            }
 
             // Apply residual knockback (or airborne gravity) smoothly with 3D kinematics.
             if monsters[i].knockback.length_squared() > 0.0001 {
@@ -1991,6 +2096,14 @@ impl AiSystem {
             && matches!(monster.state, AwarenessState::Alert { .. })
             && monster.has_los
             && (monster.body.position.z - player_foot.z).abs() <= 0.95
+            && (monster.pos.distance(player.position) <= SHOOTER_STANDOFF_MAX
+                || is_corridor_clear(
+                    world,
+                    monster.pos,
+                    player.position,
+                    monster.floor,
+                    spec.radius,
+                ))
         {
             let to_player = player.position - monster.pos;
             let dist = to_player.length();
@@ -2143,6 +2256,48 @@ impl AiSystem {
         let Some(next_wp) = monster.path.last().copied() else {
             return;
         };
+        let obstruction = world.obstruction(next_wp);
+
+        if is_window(obstruction) {
+            let Some(landing) = monster.path.iter().rev().nth(1).copied() else {
+                // A partial path can end at an aperture without a confirmed way through.
+                return;
+            };
+            let inward = next_wp.center() - landing.center();
+            let approach = Tile3D::from_vec2(next_wp.center() + inward, next_wp.floor);
+            if next_wp.floor != monster.floor
+                || infected_window_landing(world, approach, next_wp) != Some(landing)
+            {
+                monster.invalidate_path();
+                return;
+            }
+
+            let takeoff = next_wp.center() + inward * 0.66;
+            let to_takeoff = takeoff - monster.pos;
+            monster.turn_toward(-inward);
+            if to_takeoff.length_squared() > 0.08 * 0.08 {
+                step_monster_kinematic(world, monster, to_takeoff.normalized() * speed, obstacles);
+            } else if obstruction == TileObstruction::IntactWindow {
+                bash_obstruction(world, monster, next_wp, events, noises);
+            } else if monster.body.motion.is_grounded() {
+                let landing_z = resolve_tile_support(world, landing).0;
+                let landing_foot = landing.center().extend(landing_z);
+                if obstacles
+                    .iter()
+                    .any(|body| body.overlaps(landing_foot, spec.body_shape()))
+                {
+                    return;
+                }
+                let crossing = WindowCrossing {
+                    window: next_wp,
+                    landing,
+                    ticks_left: WINDOW_CROSSING_TICKS,
+                };
+                monster.body.velocity.z = 3.8;
+                step_monster_window_crossing(world, monster, crossing, obstacles);
+            }
+            return;
+        }
 
         // Pop waypoint if 3D stair kinematics already brought monster onto next_wp's floor.
         if next_wp.floor == monster.floor
@@ -2200,29 +2355,14 @@ impl AiSystem {
         }
 
         // Closed door bashing along the path!
-        if world.obstruction(next_wp) == TileObstruction::DoorClosed {
+        if obstruction == TileObstruction::DoorClosed {
             let to_door = next_wp.center() - monster.pos;
             let dist = to_door.length();
             if dist > 0.01 {
                 monster.turn_toward(to_door);
             }
             if dist <= 0.95 {
-                if monster.bash_cooldown == 0 {
-                    monster.bash_cooldown = (360 / spec.bash_power.max(1) as u16).max(12) as u8;
-                    if let Some(res) = world.damage_tile(next_wp, DamageKind::MonsterMelee)
-                        && res.damaged
-                    {
-                        let (tz, _, _) = resolve_tile_support(world, next_wp);
-                        emit_tile_damage_effects(
-                            next_wp,
-                            next_wp.center().extend(tz + 0.5),
-                            Vec3::Z,
-                            res,
-                            events,
-                            noises,
-                        );
-                    }
-                }
+                bash_obstruction(world, monster, next_wp, events, noises);
             } else {
                 let dir = to_door * (1.0 / dist);
                 step_monster_kinematic(world, monster, dir * speed, obstacles);
@@ -2242,21 +2382,68 @@ impl AiSystem {
         let desired = to_wp * (1.0 / dist_to_wp);
         monster.turn_toward(desired);
 
-        let cur_tile = Tile3D::from_vec2(monster.pos, monster.floor);
-        let speed_mult = if world.obstruction(next_wp) == TileObstruction::BrokenWindow
-            || world.obstruction(cur_tile) == TileObstruction::BrokenWindow
+        let blended = (desired + separation * 0.55).normalized();
+        step_monster_kinematic(world, monster, blended * speed, obstacles);
+    }
+}
+
+fn bash_obstruction(
+    world: &mut dyn CombatWorld,
+    monster: &mut Monster,
+    tile: Tile3D,
+    events: &mut Vec<ActionEvent>,
+    noises: &mut Vec<NoiseEvent>,
+) {
+    if monster.bash_cooldown == 0 {
+        monster.bash_cooldown = (360 / u16::from(monster.spec().bash_power.max(1))).max(12) as u8;
+        if let Some(result) = world.damage_tile(tile, DamageKind::MonsterMelee)
+            && result.damaged
         {
-            0.65
-        } else {
-            1.0
-        };
-        let sep_weight = if world.obstruction(next_wp) == TileObstruction::BrokenWindow {
-            0.15
-        } else {
-            0.55
-        };
-        let blended = (desired + separation * sep_weight).normalized();
-        step_monster_kinematic(world, monster, blended * (speed * speed_mult), obstacles);
+            let (z, _, _) = resolve_tile_support(world, tile);
+            emit_tile_damage_effects(
+                tile,
+                tile.center().extend(z + 0.5),
+                Vec3::Z,
+                result,
+                events,
+                noises,
+            );
+        }
+    }
+}
+
+fn step_monster_window_crossing(
+    world: &dyn CombatWorld,
+    monster: &mut Monster,
+    mut crossing: WindowCrossing,
+    obstacles: &[BodyObstacle],
+) {
+    let to_landing = crossing.landing.center() - monster.pos;
+    let velocity = to_landing.normalized() * WINDOW_CROSSING_SPEED.min(to_landing.length() / DT);
+    let params = MoveParams {
+        vault_window: Some(crossing.window),
+        ..MoveParams::default()
+    };
+    monster.body = move_kinematic_avoiding_bodies(
+        world,
+        monster.spec().body_shape(),
+        monster.body,
+        velocity,
+        DT,
+        &params,
+        obstacles,
+    )
+    .state;
+    monster.pos = monster.body.position.xy();
+    monster.floor = semantic_floor_for_body(world, monster.body, monster.floor);
+    crossing.ticks_left -= 1;
+    let landed = monster.body.motion.is_grounded()
+        && Tile3D::from_vec2(monster.pos, monster.floor) == crossing.landing;
+    if landed || crossing.ticks_left == 0 {
+        monster.window_crossing = None;
+        monster.invalidate_path();
+    } else {
+        monster.window_crossing = Some(crossing);
     }
 }
 
@@ -2416,11 +2603,7 @@ fn prepare_attack(
         }
         let chest = monster_foot.with_z(monster_foot.z + WEAPON_MUZZLE_HEIGHT);
         let target_chest = target.chest();
-        if let Some((ray, d)) = Ray3::from_points(chest, target_chest)
-            && world
-                .raycast_filtered(ray, (d - 0.05).max(0.0), QueryFilter::LINE_OF_SIGHT)
-                .is_some()
-        {
+        if !melee_path_clear(world, chest, target_chest) {
             return false;
         }
         let delta = target_chest - chest;
@@ -2455,6 +2638,11 @@ fn prepare_attack(
         duration_ticks: spec.windup_ticks,
     });
     true
+}
+
+fn melee_path_clear(world: &dyn CombatWorld, from: Vec3, to: Vec3) -> bool {
+    Ray3::from_points(from, to)
+        .is_none_or(|(ray, distance)| world.raycast(ray, (distance - 0.04).max(0.0)).is_none())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2585,7 +2773,7 @@ fn step_monster_attack(
                     if (monster_foot.z - target_foot.z).abs() <= 0.78
                         && distance <= range + if matches!(target.id, ActorId::Mech(_)) { target.shape.radius * 0.45 } else { 0.0 }
                         && (radial || distance <= 0.55 || direction.dot(aim_dir) >= 0.0)
-                        && line_of_sight(world, chest, target.chest())
+                        && melee_path_clear(world, chest, target.chest())
                     {
                         if let ActorId::Mech(id) = target.id {
                             events.push(ActionEvent::MechHurt {
@@ -2854,6 +3042,18 @@ mod tests {
                     | TileObstruction::BrokenWindow
             )
         }
+
+        fn window_orientation(&self, tile: Tile3D) -> WallOrientation {
+            let has_x = self.is_wall_like(Tile3D::new(tile.x - 1, tile.y, tile.floor))
+                || self.is_wall_like(Tile3D::new(tile.x + 1, tile.y, tile.floor));
+            let has_y = self.is_wall_like(Tile3D::new(tile.x, tile.y - 1, tile.floor))
+                || self.is_wall_like(Tile3D::new(tile.x, tile.y + 1, tile.floor));
+            if has_y || !has_x {
+                WallOrientation::AlongY
+            } else {
+                WallOrientation::AlongX
+            }
+        }
     }
 
     impl SpatialWorld for TestWorld {
@@ -2996,11 +3196,8 @@ mod tests {
                             TileObstruction::IntactWindow | TileObstruction::BrokenWindow => {
                                 let broken =
                                     self.obstruction(tile) == TileObstruction::BrokenWindow;
-                                let has_x = self.is_wall_like(Tile3D::new(tx - 1, ty, fl))
-                                    || self.is_wall_like(Tile3D::new(tx + 1, ty, fl));
-                                let has_y = self.is_wall_like(Tile3D::new(tx, ty - 1, fl))
-                                    || self.is_wall_like(Tile3D::new(tx, ty + 1, fl));
-                                let along_y = has_y || !has_x;
+                                let along_y =
+                                    self.window_orientation(tile) == WallOrientation::AlongY;
                                 let (x0, x1, y0, y1) = if along_y {
                                     (
                                         fx - WALL_HALF_THICKNESS,
@@ -3184,6 +3381,10 @@ mod tests {
 
         fn window_drop_target(&self, _tile: Tile3D) -> Option<Tile3D> {
             None
+        }
+
+        fn window_orientation(&self, tile: Tile3D) -> Option<WallOrientation> {
+            is_window(self.obstruction(tile)).then(|| TestWorld::window_orientation(self, tile))
         }
 
         fn window_vault_target(&self, _from: Tile3D, _window: Tile3D) -> Option<Tile3D> {
@@ -4020,6 +4221,92 @@ mod tests {
     }
 
     #[test]
+    fn infected_vault_through_intact_and_broken_birch_windows_and_land_outside() {
+        use crate::{ActionGame, ActionInput};
+
+        for (floor, prebroken, entering) in [
+            (0, false, false),
+            (0, true, false),
+            (0, false, true),
+            (0, true, true),
+            (1, false, false),
+            (1, true, false),
+        ] {
+            let mut game = ActionGame::residential(42);
+            let house = game.house().expect("Birch house");
+            let south = house.y + house.height - 1;
+            let (window, spawn, target) = (house.x + 1..house.x + house.width - 1)
+                .filter_map(|x| {
+                    let window = Tile3D::new(x, south, floor);
+                    let (spawn_y, target_y) = if entering {
+                        (south + 1, south - 2)
+                    } else {
+                        (south - 1, south + 4)
+                    };
+                    let spawn = Tile3D::new(x, spawn_y, floor);
+                    let target = Tile3D::new(x, target_y, 0);
+                    (game.stage.obstruction(window) == TileObstruction::IntactWindow
+                        && game.stage.is_walkable(spawn, false)
+                        && game.stage.is_walkable(target, false))
+                    .then_some((window, spawn, target))
+                })
+                .find(|&(window, _, _)| window.x == house.x + 2 || floor == 0)
+                .expect("south window with a clear approach");
+            game.player.position = target.center();
+            let (z, support, _) = resolve_tile_support(&game.stage, target);
+            game.player_body =
+                BodyState::from_pose_2d(target.center(), game.player.facing, z, support);
+            if prebroken {
+                assert!(game.damage_tile(window, DamageKind::Axe).unwrap().destroyed);
+            }
+            game.robot_enabled = false;
+            let id = MonsterId(1_000_000);
+            let mut monster = Monster::new_in_world(id, MonsterKind::Brisk, 0, spawn, &game.stage);
+            let crossing_direction = if entering { -1.0 } else { 1.0 };
+            monster.facing = Vec2::new(0.0, crossing_direction);
+            game.monsters = vec![monster];
+
+            let mut path = Vec::new();
+            assert!(Pathfinder::new().find_path(&game.stage, spawn, target, true, &mut path));
+            assert_eq!(
+                path.last(),
+                Some(&window),
+                "{spawn:?} to {target:?}: {path:?}"
+            );
+
+            let mut shatters = 0;
+            let mut airborne = false;
+            let mut landed = false;
+            for _ in 0..200 {
+                game.step(ActionInput::default());
+                shatters += game.events().iter().filter(|event| matches!(
+                    event, ActionEvent::MaterialHit { at, destroyed: true, .. } if *at == window
+                )).count();
+                let monster = &game.monsters[0];
+                airborne |= monster.window_crossing.is_some() && !monster.body.motion.is_grounded();
+                if monster.floor == 0
+                    && (monster.pos.y - window.y as f32) * crossing_direction > 0.55
+                    && monster.body.motion.is_grounded()
+                {
+                    landed = true;
+                    break;
+                }
+            }
+            assert_eq!(
+                game.stage.obstruction(window),
+                TileObstruction::BrokenWindow,
+                "floor {floor}, prebroken {prebroken}"
+            );
+            assert_eq!(shatters, usize::from(!prebroken));
+            assert!(
+                airborne && landed,
+                "floor {floor}, prebroken {prebroken}: {:?}",
+                game.monsters[0]
+            );
+        }
+    }
+
+    #[test]
     fn bloater_cannot_vault_broken_window_while_shambler_can_and_alert_refreshes_on_sound() {
         let mut world = TestWorld::new(16, 12, 2);
         // Full wall at x=6 with a single F0 BrokenWindow at (6, 5, 0).
@@ -4057,6 +4344,19 @@ mod tests {
             ) || !bloater_path.contains(&Tile3D::new(6, 5, 0)),
             "Bloater cannot route through F0 BrokenWindow"
         );
+
+        let window = Tile3D::new(6, 5, 0);
+        world.set_tile(window, TileObstruction::IntactWindow, 10);
+        world.clear_tile(Tile3D::new(6, 6, 0));
+        assert!(pf.find_path(
+            &world,
+            Tile3D::new(3, 5, 0),
+            Tile3D::new(9, 5, 0),
+            true,
+            &mut shambler_path,
+        ));
+        assert!(shambler_path.contains(&Tile3D::new(6, 6, 0)));
+        assert!(!shambler_path.contains(&window), "open route saves a bash");
 
         // Alert monster that lost LOS refreshes last_seen when hearing a noise.
         let mut monsters = vec![Monster::new(

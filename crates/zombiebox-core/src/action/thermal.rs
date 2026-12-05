@@ -207,12 +207,14 @@ impl ActionGame {
                     && self.prop_hp.get(&anchor.anchor_uid) == Some(&0)
                     && self.elements.spent_fuel_fixtures.insert(anchor.anchor_uid)
                 {
-                    self.elements.fuel_blast_queue.push_back(anchor.tile);
+                    self.elements
+                        .fuel_blast_queue
+                        .push_back((anchor.tile, anchor.id));
                 }
             }
         }
         for _ in 0..8 {
-            let Some(tile) = self.elements.fuel_blast_queue.pop_front() else {
+            let Some((tile, fixture)) = self.elements.fuel_blast_queue.pop_front() else {
                 break;
             };
             let pos = tile
@@ -221,6 +223,7 @@ impl ActionGame {
             self.stage
                 .register_dynamic_flash(pos, tile.floor, 7.5, 220, 10);
             self.events.push(ActionEvent::FuelPumpBlast {
+                fixture,
                 at: pos,
                 floor: tile.floor,
                 radius: 2.5,

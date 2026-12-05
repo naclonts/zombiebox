@@ -414,11 +414,7 @@ pub struct FlashSnapshot {
     pub ttl_ticks: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlastSnapshotKind {
-    Rocket,
-    BloaterCaustic,
-}
+pub use zombiebox_core::BlastKind as BlastSnapshotKind;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeatedTileSnapshot {

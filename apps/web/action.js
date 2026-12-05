@@ -189,6 +189,7 @@
     20: "zombie-alert", 21: "zombie-hurt", 22: "zombie-death",
     33: "rifle", 34: "fuel-pump", 35: "flame",
   };
+  const sampleGain = { rocket: 1.18, "fuel-pump": 1.18 };
   const sampleCooldownMs = { pistol: 55, rifle: 45, flame: 90 };
   const lastSampleAt = new Map();
   const sampleBuffers = new Map();
@@ -262,7 +263,7 @@
       const gain = ac.createGain();
       source.buffer = buffer;
       source.playbackRate.value = 0.95 + Math.random() * 0.1;
-      gain.gain.value = 0.55 * volume;
+      gain.gain.value = 0.55 * volume * (sampleGain[name] ?? 1);
       source.connect(gain);
       connectSpatial(ac, gain, pan, cutoff);
       activeSamples.add(source);
@@ -990,7 +991,7 @@
           : "A zombie horde is headed this way. We could use your help holding the fort."
         : thanks
           ? "We held the fort. Thanks for fighting alongside us."
-          : "We lost the fort. The compound is gone.";
+          : "We lost the fort. The attackers are still out there.";
       btnPrimary.textContent = fortOffer ? "Help defend [Y]" : "Continue";
     } else if (kind === "dead") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);

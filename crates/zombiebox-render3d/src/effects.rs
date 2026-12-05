@@ -90,7 +90,7 @@ const MAX_LIVE_BLASTS: usize = 16;
 const MAX_LIVE_FLASHES: usize = 64;
 const MAX_LIVE_WISPS: usize = 256;
 const MAX_LIVE_IMPACT_STREAKS: usize = 512;
-const BLAST_DURATION: f32 = 1.15;
+const MAX_FIRE_SMOKE_SOURCES: usize = 24;
 const TRACER_INITIAL_ADVANCE: f32 = 0.012;
 const TRACER_HEAD_COLOR: [f32; 4] = [1.0, 0.98, 0.88, 0.95];
 const TRACER_BODY_COLOR: [f32; 4] = [1.0, 0.72, 0.28, 0.55];
@@ -177,7 +177,8 @@ impl Effects {
         for blast in &mut self.blasts {
             blast.age += dt;
         }
-        self.blasts.retain(|blast| blast.age < BLAST_DURATION);
+        self.blasts
+            .retain(|blast| blast.age < blast.kind.duration_seconds());
 
         let mut recent_shots: Vec<RecentShot> = Vec::new();
         for (event_index, event) in frame.events.iter().enumerate() {
@@ -305,6 +306,21 @@ impl Effects {
                             molten: false,
                         });
                     }
+                    let pos = from + delta * 0.85;
+                    if effect_visible(frame, game, pos, floor) {
+                        self.wisps.push(SmokeWisp {
+                            pos,
+                            vel: SimVec3::Z * 1.05 + smoke_wind(frame),
+                            floor,
+                            age: 0.0,
+                            duration: 0.64,
+                            start_radius: 0.09,
+                            end_radius: 0.33,
+                            color: [0.30, 0.28, 0.25],
+                            peak_alpha: 0.25,
+                            roll: pos.x * 0.63 + pos.y * 0.39,
+                        });
+                    }
                 }
                 ActionEvent::MechShot {
                     id,
@@ -427,25 +443,16 @@ impl Effects {
                         });
                     }
                 }
-                ActionEvent::RocketBlast { at, floor, radius }
-                | ActionEvent::MechBlast { at, floor, radius, .. }
-                | ActionEvent::FuelPumpBlast { at, floor, radius } => self.blasts.push(Blast {
-                    at,
-                    floor,
-                    radius,
-                    age: 0.0,
-                    kind: BlastSnapshotKind::Rocket,
-                }),
-                ActionEvent::BloaterBurst {
-                    at, floor, radius, ..
-                } => self.blasts.push(Blast {
-                    at,
-                    floor,
-                    radius,
-                    age: 0.0,
-                    kind: BlastSnapshotKind::BloaterCaustic,
-                }),
                 _ => {}
+            }
+            if let Some((kind, at, floor, radius)) = event.blast_visual() {
+                self.blasts.push(Blast {
+                    at,
+                    floor,
+                    radius,
+                    age: 0.0,
+                    kind,
+                });
             }
         }
         // Keep memory bounded even after a long catch-up frame with many events.
@@ -572,6 +579,7 @@ impl Effects {
                 emit_heated_ground(&mut mesh, *heated, frame.dynamic.sim_tick);
             }
         }
+        let mut smoke_sources = 0;
         for &(tile, pos) in &frame.dynamic.burning {
             if tile_visible(frame, pos, tile.floor) {
                 let phase = (frame.dynamic.sim_tick % 30) as f32 / 30.0;
@@ -592,6 +600,12 @@ impl Effects {
                             molten: false,
                         },
                     );
+                }
+                if smoke_sources < MAX_FIRE_SMOKE_SOURCES
+                    && effect_visible(frame, game, pos + SimVec3::Z * 0.4, tile.floor)
+                {
+                    emit_fire_smoke(&mut mesh, frame, game, pos, tile.floor);
+                    smoke_sources += 1;
                 }
             }
         }
@@ -624,6 +638,7 @@ impl Effects {
                 blast.at == snapshot.position
                     && blast.floor == snapshot.floor
                     && blast.kind == snapshot.kind
+                    && blast.radius == snapshot.radius
             })
         });
         for snapshot in snapshots.take(MAX_LIVE_BLASTS - self.blasts.len()) {
@@ -634,7 +649,7 @@ impl Effects {
                     at: snapshot.position,
                     floor: snapshot.floor,
                     radius: snapshot.radius,
-                    age: snapshot.progress * 0.38,
+                    age: snapshot.progress * snapshot.kind.duration_seconds(),
                     kind: snapshot.kind,
                 },
                 game,
@@ -1024,6 +1039,122 @@ fn effect_visible(
     }
 }
 
+fn smoke_wind(frame: &FrameSnapshot) -> SimVec3 {
+    let wind = frame.dynamic.environment.wind;
+    SimVec3::new(wind.direction[0] as f32, wind.direction[1] as f32, 0.0)
+        * (f32::from(wind.speed_kmh) * -0.000_045)
+}
+
+fn emit_fire_smoke(
+    mesh: &mut MeshBuilder,
+    frame: &FrameSnapshot,
+    game: Option<&ActionGame>,
+    at: SimVec3,
+    floor: Floor,
+) {
+    let wind = smoke_wind(frame);
+    let phase = (frame.dynamic.sim_tick % 114) as f32 / 114.0 + at.x * 0.37 + at.y * 0.61;
+    let meta = VertexMeta::DEFAULT
+        .with_tag(GeometryTag::Effect)
+        .with_floor(floor)
+        .with_flags(MaterialFlags::UNLIT);
+    for i in 0..3 {
+        let t = (phase + i as f32 / 3.0).rem_euclid(1.0);
+        let sway = (t * 7.0 + i as f32 * 2.4).sin() * t * 0.28;
+        let center = at + SimVec3::new(sway, -sway * 0.5, 0.53 + 1.65 * t) + wind * (t * t);
+        if effect_visible(frame, game, center, floor) {
+            let alpha = 0.30 * (t * 8.0).min(1.0) * (1.0 - t);
+            emit_blast_lobe(
+                mesh,
+                center,
+                0.14 + 0.37 * t,
+                [0.26, 0.25, 0.24, alpha],
+                meta,
+            );
+        }
+    }
+}
+
+struct BlastStyle {
+    scale: f32,
+    lift: f32,
+    fire_time: f32,
+    smoke_height: f32,
+    hot: [f32; 3],
+    edge: [f32; 3],
+    smoke: [f32; 3],
+    lobes: usize,
+    sparks: usize,
+    puffs: usize,
+}
+
+impl BlastStyle {
+    fn for_kind(kind: BlastSnapshotKind) -> Self {
+        match kind {
+            BlastSnapshotKind::Rocket => Self {
+                scale: 1.30,
+                lift: 0.28,
+                fire_time: 0.32,
+                smoke_height: 0.75,
+                hot: [1.0, 0.96, 0.69],
+                edge: [1.0, 0.29, 0.035],
+                smoke: [0.29, 0.26, 0.24],
+                lobes: 7,
+                sparks: 14,
+                puffs: 7,
+            },
+            BlastSnapshotKind::GasTank => Self {
+                scale: 1.27,
+                lift: 0.46,
+                fire_time: 0.40,
+                smoke_height: 1.0,
+                hot: [1.0, 0.88, 0.52],
+                edge: [0.97, 0.23, 0.035],
+                smoke: [0.23, 0.20, 0.20],
+                lobes: 8,
+                sparks: 12,
+                puffs: 8,
+            },
+            BlastSnapshotKind::FuelPump => Self {
+                scale: 1.55,
+                lift: 0.61,
+                fire_time: 0.48,
+                smoke_height: 1.18,
+                hot: [1.0, 0.92, 0.50],
+                edge: [0.91, 0.19, 0.03],
+                smoke: [0.19, 0.17, 0.16],
+                lobes: 10,
+                sparks: 14,
+                puffs: 10,
+            },
+            BlastSnapshotKind::MechWreck => Self {
+                scale: 1.40,
+                lift: 0.39,
+                fire_time: 0.47,
+                smoke_height: 0.94,
+                hot: [0.92, 0.97, 1.0],
+                edge: [1.0, 0.34, 0.07],
+                smoke: [0.24, 0.23, 0.25],
+                lobes: 10,
+                sparks: 20,
+                puffs: 10,
+            },
+            BlastSnapshotKind::BloaterCaustic => Self {
+                scale: 1.0,
+                lift: 0.21,
+                fire_time: 0.28,
+                smoke_height: 0.85,
+                hot: [0.88, 1.0, 0.47],
+                edge: [0.39, 0.68, 0.12],
+                smoke: [0.27, 0.36, 0.17],
+                lobes: 5,
+                sparks: 10,
+                puffs: 6,
+            },
+        }
+    }
+}
+
 fn emit_blast(
     mesh: &mut MeshBuilder,
     frame: &FrameSnapshot,
@@ -1031,136 +1162,151 @@ fn emit_blast(
     game: Option<&ActionGame>,
 ) {
     let visible = |at| effect_visible(frame, game, at, blast.floor);
-    let center_visible =
-        visible(blast.at) || (game.is_some() && visible(blast.at + SimVec3::Z * 0.55));
-    if !center_visible {
+    if !(visible(blast.at) || (game.is_some() && visible(blast.at + SimVec3::Z * 0.55))) {
         return;
     }
-    let (hot, edge, smoke) = match blast.kind {
-        BlastSnapshotKind::Rocket => (
-            [1.0, 0.93, 0.58, 1.0],
-            [1.0, 0.35, 0.065, 1.0],
-            [0.29, 0.25, 0.23, 1.0],
-        ),
-        BlastSnapshotKind::BloaterCaustic => (
-            [0.88, 1.0, 0.47, 1.0],
-            [0.45, 0.68, 0.12, 1.0],
-            [0.28, 0.36, 0.17, 1.0],
-        ),
-    };
+    let style = BlastStyle::for_kind(blast.kind);
     let meta = VertexMeta::DEFAULT
         .with_tag(GeometryTag::Effect)
         .with_floor(blast.floor)
         .with_flags(MaterialFlags::UNLIT);
     let age = blast.age;
-    let reach = blast.radius.clamp(0.6, 4.0);
-    // Vary the silhouettes across impacts without a per-frame RNG.
+    let reach = blast.radius.clamp(0.6, 4.0) * style.scale;
     let rotation = blast.at.x * 0.43 + blast.at.y * 0.69;
-    let radial = |i: usize, count: usize| {
-        let angle = rotation + i as f32 * std::f32::consts::TAU / count as f32;
+    let radial = |phase: f32| {
+        let angle = rotation + phase * std::f32::consts::TAU;
         SimVec3::new(angle.cos(), angle.sin(), 0.0)
     };
+    let expand = |t: f32| 1.0 - (1.0 - t) * (1.0 - t);
+    let tint = |rgb: [f32; 3], alpha| [rgb[0], rgb[1], rgb[2], alpha];
+    let fire_color =
+        |t: f32| std::array::from_fn(|i| style.hot[i] + (style.edge[i] - style.hot[i]) * t);
 
-    if age < 0.28 {
-        let t = age / 0.28;
-        let expansion = 1.0 - (1.0 - t) * (1.0 - t);
-        if age < 0.095 {
-            let flash = 1.0 - age / 0.095;
+    // Each lobe swells and cools at a different point in the burst.
+    for i in 0..style.lobes {
+        let delay = (i % 4) as f32 * 0.024;
+        let t = (age - delay) / style.fire_time;
+        if !(0.0..1.0).contains(&t) {
+            continue;
+        }
+        let expansion = expand(t);
+        let direction = radial(i as f32 * 0.382);
+        let spread = reach * (0.08 + (0.22 + 0.05 * (i % 3) as f32) * expansion);
+        let lift = reach * (0.03 + style.lift * expansion * (0.55 + 0.15 * (i % 4) as f32));
+        let center = blast.at + direction * spread + SimVec3::Z * lift;
+        if visible(center) {
+            let radius = reach * (0.12 + 0.17 * expansion) * (0.8 + 0.1 * (i % 4) as f32);
             emit_blast_lobe(
                 mesh,
-                blast.at + SimVec3::Z * 0.12,
-                reach * (0.18 + expansion * 0.23),
-                [hot[0], hot[1], hot[2], flash],
+                center,
+                radius,
+                tint(fire_color(0.27 + 0.73 * t), 0.94 * (1.0 - t)),
                 meta,
             );
         }
-        for i in 0..5 {
-            let offset = radial(i, 5) * reach * (0.13 + expansion * 0.33);
-            let lift = reach * (0.06 + expansion * (0.10 + 0.04 * (i % 3) as f32));
-            let center = blast.at + offset + SimVec3::Z * lift;
-            if visible(center) {
-                let color = [
-                    edge[0],
-                    edge[1] + (hot[1] - edge[1]) * (1.0 - t) * 0.72,
-                    edge[2],
-                    (1.0 - t) * 0.9,
-                ];
-                emit_blast_lobe(mesh, center, reach * (0.10 + 0.09 * expansion), color, meta);
-            }
-        }
     }
 
-    if age < 0.30 {
-        const RING_SEGMENTS: usize = 14;
-        let t = age / 0.30;
-        let expanded = 1.0 - (1.0 - t) * (1.0 - t);
-        let radius = reach * (0.25 + 0.69 * expanded);
-        let inner = radius - reach * (0.04 + 0.04 * (1.0 - t));
-        let outer = radius + reach * 0.035;
-        let center = blast.at + SimVec3::Z * 0.055;
-        let color = [hot[0], hot[1], hot[2], 0.72 * (1.0 - t)];
-        for i in 0..RING_SEGMENTS {
-            let a = radial(i, RING_SEGMENTS);
-            let b = radial(i + 1, RING_SEGMENTS);
-            if visible(center + (a + b) * (radius * 0.5)) {
-                let p0 = render_point(center + a * inner);
-                let p1 = render_point(center + a * outer);
-                let p2 = render_point(center + b * outer);
-                let p3 = render_point(center + b * inner);
-                mesh.push_quad(p0, p1, p2, p3, color, meta);
-                mesh.push_quad(p3, p2, p1, p0, color, meta);
-            }
-        }
-    }
-
-    for i in 0..10 {
-        let lifetime = 0.33 + (i % 4) as f32 * 0.055;
-        if age >= lifetime {
-            continue;
-        }
-        let direction = radial(i, 10);
-        let speed = reach * (1.6 + (i % 5) as f32 * 0.23);
-        let rise = reach * (0.45 + (i % 3) as f32 * 0.32);
-        let point = |t: f32| {
-            blast.at
-                + direction * (reach * 0.15 + speed * t)
-                + SimVec3::Z * (0.10 + rise * t - 2.0 * t * t)
-        };
-        let head = point(age);
-        let tail = point(age - 0.04);
-        if visible((head + tail) * 0.5) {
-            let t = age / lifetime;
-            let color = [
-                hot[0],
-                hot[1] + (edge[1] - hot[1]) * t,
-                hot[2] + (edge[2] - hot[2]) * t,
-                1.0 - t,
-            ];
-            streak(
+    if age < 0.14 {
+        let t = age / 0.14;
+        let center = blast.at + SimVec3::Z * (reach * (0.06 + 0.16 * t));
+        if visible(center) {
+            emit_blast_lobe(
                 mesh,
-                tail,
-                head,
-                0.024 * (1.0 - 0.55 * t),
-                color,
-                blast.floor,
+                center,
+                reach * (0.20 + 0.22 * expand(t)),
+                tint(style.hot, 1.0 - t),
+                meta,
             );
         }
     }
 
-    for i in 0..5 {
-        let delay = 0.10 + i as f32 * 0.034;
+    if age < 0.35 {
+        const RING_SEGMENTS: usize = 18;
+        let t = age / 0.35;
+        let radius = reach * (0.20 + 0.87 * expand(t));
+        let width = reach * (0.045 + 0.03 * (1.0 - t));
+        let center = blast.at + SimVec3::Z * (0.035 - 0.22 * t);
+        let color = tint(style.hot, 0.75 * (1.0 - t));
+        let fade = tint(style.edge, 0.0);
+        for i in 0..RING_SEGMENTS {
+            let a = radial(i as f32 / RING_SEGMENTS as f32);
+            let b = radial((i + 1) as f32 / RING_SEGMENTS as f32);
+            if visible(center + (a + b) * (radius * 0.5)) {
+                let p0 = render_point(center + a * (radius - width));
+                let p1 = render_point(center + a * radius);
+                let p2 = render_point(center + b * radius);
+                let p3 = render_point(center + b * (radius - width));
+                mesh.push_colored_triangle(p0, fade, p1, color, p2, color, meta);
+                mesh.push_colored_triangle(p2, color, p3, fade, p0, fade, meta);
+                mesh.push_colored_triangle(p2, color, p1, color, p0, fade, meta);
+                mesh.push_colored_triangle(p0, fade, p3, fade, p2, color, meta);
+            }
+        }
+    }
+
+    let wind = smoke_wind(frame);
+    for i in 0..style.puffs {
+        let delay = 0.085 + i as f32 * 0.035;
         if age <= delay {
             continue;
         }
-        let t = (age - delay) / (BLAST_DURATION - delay);
-        let height = reach * (0.14 + (0.56 + i as f32 * 0.085) * t);
-        let spread = reach * (0.08 + 0.21 * t);
-        let center = blast.at + radial(i, 5) * spread + SimVec3::Z * height;
+        let t = (age - delay) / (blast.kind.duration_seconds() - delay);
+        let height = reach * (0.12 + style.smoke_height * (0.56 + 0.07 * i as f32) * t);
+        let spread = reach * (0.07 + (0.12 + (i % 3) as f32 * 0.065) * t);
+        let center = blast.at
+            + radial(0.17 + i as f32 * 0.382) * spread
+            + SimVec3::Z * height
+            + wind * (age * t);
         if visible(center) {
-            let alpha = 0.38 * (t * 9.0).min(1.0) * (1.0 - t);
-            let shade = 1.0 + 0.13 * i as f32;
-            let color = [smoke[0] * shade, smoke[1] * shade, smoke[2] * shade, alpha];
-            emit_blast_lobe(mesh, center, reach * (0.13 + 0.12 * t.sqrt()), color, meta);
+            let alpha = 0.44 * (t * 7.0).min(1.0) * (1.0 - t);
+            let shade = 0.76 + 0.11 * (i % 4) as f32 + 0.16 * t;
+            let radius = reach * (0.11 + 0.22 * t.sqrt()) * (0.8 + 0.08 * (i % 4) as f32);
+            emit_blast_lobe(
+                mesh,
+                center,
+                radius,
+                tint(style.smoke.map(|c| c * shade), alpha),
+                meta,
+            );
+        }
+    }
+
+    for i in 0..style.sparks {
+        let heavy = blast.kind == BlastSnapshotKind::MechWreck && i % 3 == 0;
+        let lifetime = if heavy {
+            0.85
+        } else {
+            0.37 + (i % 4) as f32 * 0.066
+        };
+        if age >= lifetime {
+            continue;
+        }
+        let direction = radial(i as f32 * 0.382);
+        let speed = reach * (1.45 + (i % 5) as f32 * 0.28);
+        let rise = reach * (0.47 + (i % 4) as f32 * 0.30);
+        let point = |t: f32| {
+            blast.at
+                + direction * (reach * 0.13 + speed * t)
+                + SimVec3::Z * (0.08 + rise * t - 4.5 * t * t)
+        };
+        let t = age / lifetime;
+        let head = point(age + 0.012);
+        let tail = point((age - 0.055).max(0.0));
+        if visible((head + tail) * 0.5) {
+            let color = fire_color(t);
+            let half_width = if heavy { 0.075 } else { 0.028 } * (1.0 - 0.6 * t);
+            emit_tapered_ribbon(
+                mesh,
+                render_point(tail),
+                render_point(head),
+                half_width,
+                0.73,
+                tint(color, 1.0 - t),
+                tint(color, 0.9 * (1.0 - t)),
+                tint(style.edge, 0.0),
+                i as f32 * 0.67,
+                meta,
+            );
         }
     }
 }
@@ -1899,7 +2045,7 @@ mod tests {
             cell.visibility = TileVisibility::Hidden;
         }
         assert!(effects.prepare(&frame, 0.0).is_empty());
-        for _ in 0..6 {
+        for _ in 0..8 {
             effects.prepare(&frame, 0.1);
         }
         assert!(effects.blasts.is_empty());
@@ -1941,14 +2087,34 @@ mod tests {
         for cell in &mut frame.dynamic.local_visibility.cells {
             cell.visibility = TileVisibility::Visible;
         }
-        frame.events = vec![ActionEvent::FuelPumpBlast {
-            at,
-            floor: 0,
-            radius,
-        }];
-        let fuel = Effects::new().prepare(&frame, 0.0);
-        assert!(!fuel.is_empty());
-        assert!(fuel.vertices.iter().all(|v| v.color[0] > v.color[1]));
+        let mut fuel_peak_heights = Vec::new();
+        for fixture in [
+            zombiebox_core::PropId::GasTank,
+            zombiebox_core::PropId::FuelPump,
+        ] {
+            frame.events = vec![ActionEvent::FuelPumpBlast {
+                fixture,
+                at,
+                floor: 0,
+                radius,
+            }];
+            let mut effects = Effects::new();
+            let fuel = effects.prepare(&frame, 0.0);
+            fuel.validate().unwrap();
+            assert!(!fuel.is_empty());
+            assert!(fuel.vertices.iter().all(|v| v.color[0] > v.color[1]));
+            frame.events.clear();
+            effects.prepare(&frame, 0.1);
+            effects.prepare(&frame, 0.1);
+            let peak = effects.prepare(&frame, 0.1);
+            fuel_peak_heights.push(
+                peak.vertices
+                    .iter()
+                    .map(|v| v.position[1])
+                    .fold(at.z, f32::max),
+            );
+        }
+        assert!(fuel_peak_heights[1] > fuel_peak_heights[0]);
 
         frame.events = vec![
             ActionEvent::BloaterBurst {
@@ -1964,7 +2130,12 @@ mod tests {
         caustic.validate().unwrap();
         assert!(caustic.vertices.iter().all(|v| v.color[1] > v.color[0]));
         assert_eq!(effects.blasts.len(), MAX_LIVE_BLASTS);
-        assert_eq!(caustic.indices.len(), fuel.indices.len() * MAX_LIVE_BLASTS);
+        frame.events.truncate(1);
+        let single = Effects::new().prepare(&frame, 0.0);
+        assert_eq!(
+            caustic.indices.len(),
+            single.indices.len() * MAX_LIVE_BLASTS
+        );
     }
 
     #[test]
@@ -2028,6 +2199,29 @@ mod tests {
             }
             assert!(effects.flames.is_empty());
         }
+    }
+
+    #[test]
+    fn fire_smoke_rises_and_stays_hidden_with_the_fire() {
+        let game = ActionGame::residential(42);
+        let mut frame = SceneManager::new().prepare_at_focus(&game, game.player_tile().pos(), 0.0);
+        frame.dynamic.rain.clear();
+        let at = frame.dynamic.player.foot_pos;
+        frame.dynamic.burning = vec![(game.player_tile(), at)];
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Visible;
+        }
+        let mesh = Effects::new().prepare(&frame, 0.0);
+        mesh.validate().unwrap();
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| v.position[1] > at.z + 1.0 && v.color[0] < 0.3)
+        );
+        for cell in &mut frame.dynamic.local_visibility.cells {
+            cell.visibility = TileVisibility::Hidden;
+        }
+        assert!(Effects::new().prepare(&frame, 0.0).is_empty());
     }
 
     #[test]

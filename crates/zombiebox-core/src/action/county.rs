@@ -3035,41 +3035,7 @@ impl CountyStage {
         collapsed > (super::KEEP_SIZE * super::KEEP_SIZE / 2) as usize
     }
 
-    pub(super) fn remove_county_fort(&mut self, layout: &super::FortLayout) {
-        let (min, max) = layout.bounds;
-        for y in min.y..=max.y {
-            for x in min.x..=max.x {
-                for floor in 0..=1 {
-                    let tile = Tile3D::new(x, y, floor);
-                    let Some(cell) = self.cell_mut_world(tile) else { continue };
-                    *cell = Cell::air();
-                    if floor == 0 {
-                        cell.surface = Surface::Gravel;
-                    }
-                    self.blueprint_stair_landings.remove(&tile);
-                }
-            }
-        }
-        for tile in layout.streetlights {
-            let cx = tile.x.div_euclid(CHUNK_SIZE);
-            let cy = tile.y.div_euclid(CHUNK_SIZE);
-            if let Some(chunk) = self.chunks.get_mut(&(cx, cy)) {
-                chunk.lights.retain(|light| {
-                    light.kind != LightKind::Streetlight
-                        || light.wx != tile.x
-                        || light.wy != tile.y
-                        || light.floor != tile.floor
-                });
-            }
-        }
-        // Building IDs are dense indices. Retire the slots while preserving
-        // IDs already assigned to other buildings and streamed chunks.
-        for id in [layout.perimeter_id, layout.keep_id] {
-            if let Some(building) = id.checked_sub(1).and_then(|index| self.all_buildings.get_mut(usize::from(index))) {
-                building.width = 0;
-                building.height = 0;
-            }
-        }
+    pub(super) fn remove_county_fort_supplies(&mut self, layout: &super::FortLayout) {
         let ids: HashSet<_> = layout.caches.iter().map(|cache| cache.id).collect();
         self.caches.retain(|cache| !ids.contains(&cache.id));
         self.ammo_drops.retain(|drop| !layout.contains(drop.pos.pos()));
@@ -3081,9 +3047,6 @@ impl CountyStage {
             self.cache_index_by_id.insert(cache.id, index);
             self.cache_ids_by_tile.entry(cache.pos).or_default().push(cache.id);
         }
-        self.rebuild_window_buildings();
-        self.terrain_version += 1;
-        self.visibility_key = None;
     }
 
     /// Register a custom run-owned supply cache (e.g., fort weapon/resupply caches).
@@ -3546,6 +3509,12 @@ impl CombatWorld for CountyStage {
         }
 
         (out, count)
+    }
+
+    fn window_orientation(&self, tile: Tile3D) -> Option<WallOrientation> {
+        let cell = self.cell_at_world(tile)?;
+        matches!(cell.kind, TileKind::Window | TileKind::BrokenWindow)
+            .then(|| self.wall_orientation(tile.x, tile.y, tile.floor))
     }
 
     fn window_drop_target(&self, tile: Tile3D) -> Option<Tile3D> {

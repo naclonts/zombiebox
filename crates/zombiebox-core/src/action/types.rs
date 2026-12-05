@@ -3,6 +3,7 @@
 pub use crate::spatial::{BodyState, SpatialWorld, Vec2, Vec3};
 use crate::{District, Position};
 
+use super::PropId;
 use super::vehicles::{MotorcycleCrashKind, MountedHud, RideInput, VehicleId};
 
 pub const ACTION_TICKS_PER_SECOND: u32 = 60;
@@ -573,7 +574,26 @@ pub struct DynamicFlashView {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlastKind {
     Rocket,
+    GasTank,
+    FuelPump,
+    MechWreck,
     BloaterCaustic,
+}
+
+impl BlastKind {
+    pub const fn duration_ticks(self) -> u8 {
+        match self {
+            Self::Rocket => 81,
+            Self::GasTank => 96,
+            Self::FuelPump => 120,
+            Self::MechWreck => 135,
+            Self::BloaterCaustic => 69,
+        }
+    }
+
+    pub const fn duration_seconds(self) -> f32 {
+        self.duration_ticks() as f32 * DT
+    }
 }
 
 /// Short-lived active explosion volume exposed via `ActionGame::blasts()` for snapshot/single-frame rendering.
@@ -652,6 +672,10 @@ pub trait CombatWorld: SpatialWorld {
     }
     /// If `tile` is a broken F1 window or collapsed F1 exterior edge, returns F0 landing tile.
     fn window_drop_target(&self, tile: Tile3D) -> Option<Tile3D>;
+    /// The wall tangent at a window, shared with its collision geometry.
+    fn window_orientation(&self, _tile: Tile3D) -> Option<WallOrientation> {
+        None
+    }
     /// If `window` is a broken F0 window, returns the clear tile on the opposite side from `from`.
     fn window_vault_target(&self, from: Tile3D, window: Tile3D) -> Option<Tile3D>;
     /// Effective normalized light level at `tile` in `0.0..=1.0` (used for AI sight range).
@@ -1036,6 +1060,11 @@ pub enum ActionEvent {
         floor: Floor,
         radius: f32,
     },
+    /// Destruction of a mech. The burst is cosmetic.
+    MechDestroyed {
+        at: Vec3,
+        floor: Floor,
+    },
     ScavengerHurt {
         id: super::groups::GroupMemberId,
         damage: u8,
@@ -1086,6 +1115,7 @@ pub enum ActionEvent {
     },
     /// Destruction of an explosive fuel fixture, including a pump or a gas tank.
     FuelPumpBlast {
+        fixture: PropId,
         at: Vec3,
         floor: Floor,
         radius: f32,
@@ -1233,6 +1263,36 @@ pub enum ActionEvent {
     },
     Died,
     Won,
+}
+
+impl ActionEvent {
+    /// Presentation kind, origin, floor, and reference radius of a detonation.
+    pub fn blast_visual(&self) -> Option<(BlastKind, Vec3, Floor, f32)> {
+        Some(match *self {
+            Self::RocketBlast { at, floor, radius }
+            | Self::MechBlast {
+                at, floor, radius, ..
+            } => (BlastKind::Rocket, at, floor, radius),
+            Self::FuelPumpBlast {
+                fixture,
+                at,
+                floor,
+                radius,
+            } => {
+                let kind = if fixture == PropId::GasTank {
+                    BlastKind::GasTank
+                } else {
+                    BlastKind::FuelPump
+                };
+                (kind, at, floor, radius)
+            }
+            Self::MechDestroyed { at, floor } => (BlastKind::MechWreck, at, floor, 3.5),
+            Self::BloaterBurst {
+                at, floor, radius, ..
+            } => (BlastKind::BloaterCaustic, at, floor, radius),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

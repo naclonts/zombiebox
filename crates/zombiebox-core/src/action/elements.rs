@@ -1,7 +1,7 @@
 //! Run-local, transient heat and surface moisture.
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Material, Surface, Tile3D};
+use super::{Material, PropId, Surface, Tile3D};
 
 pub const ELEMENT_MAX_VALUE: u16 = 1000;
 pub const ELEMENT_MAX_ACTIVE_CELLS: usize = 4096;
@@ -103,7 +103,7 @@ pub(super) struct ElementField {
     target_fuel: HashMap<FireTarget, u16>,
     burning: Vec<Tile3D>,
     pub(super) spent_fuel_fixtures: HashSet<u64>,
-    pub(super) fuel_blast_queue: VecDeque<Tile3D>,
+    pub(super) fuel_blast_queue: VecDeque<(Tile3D, PropId)>,
     pub(super) scanned_prop_revision: u64,
     pub(super) shocked_lights: HashSet<Tile3D>,
     pub(super) damaged_lights: HashSet<Tile3D>,

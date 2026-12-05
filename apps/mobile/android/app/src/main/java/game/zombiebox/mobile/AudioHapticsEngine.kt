@@ -571,7 +571,7 @@ internal class AudioHapticsEngine private constructor(appContext: Context) {
         }
 
         private fun sfxBaseGain(sfxId: Int): Float = when (sfxId) {
-            RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_FUEL_PUMP_EXPLOSION -> 1.15f
+            RetroSynth.SFX_EXPLOSION, RetroSynth.SFX_FUEL_PUMP_EXPLOSION -> 1.25f
             RetroSynth.SFX_SHOTGUN_FIRE -> 1.05f
             RetroSynth.SFX_STRUCTURAL_BREACH -> 1.0f
             RetroSynth.SFX_ROCKET_LAUNCH -> 0.95f

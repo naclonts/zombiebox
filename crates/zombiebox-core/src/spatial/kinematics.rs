@@ -1,5 +1,7 @@
 //! Continuous swept kinematic body solver (`step_kinematic_body`, `+z` up).
 
+use crate::Tile3D;
+
 use super::collision::sweep_circle_rect_2d;
 use super::query::{Collider, ColliderKind, SpatialWorld, SupportSurface};
 use super::support::{
@@ -126,6 +128,8 @@ pub struct MoveParams {
     pub gravity: f32,
     pub terminal_velocity: f32,
     pub can_vault_broken_windows: bool,
+    /// A single broken window an actor is deliberately crossing, on any floor.
+    pub vault_window: Option<Tile3D>,
     pub avoid_water: bool,
     pub doorway_assist: bool,
 }
@@ -139,6 +143,7 @@ impl Default for MoveParams {
             gravity: 24.0,
             terminal_velocity: 28.0,
             can_vault_broken_windows: false,
+            vault_window: None,
             avoid_water: true,
             doorway_assist: false,
         }
@@ -178,13 +183,17 @@ fn collider_blocks_body(c: &Collider, all_colliders: &[Collider], params: &MoveP
     if !params.avoid_water && matches!(c.kind, ColliderKind::WaterHazard { .. }) {
         return false;
     }
-    if params.can_vault_broken_windows {
-        if matches!(c.kind, ColliderKind::WindowSill { tile, broken: true } if tile.floor == 0) {
+    if params.can_vault_broken_windows || params.vault_window.is_some() {
+        let can_vault = |tile: Tile3D| {
+            params.vault_window == Some(tile)
+                || (tile.floor == 0 && params.can_vault_broken_windows)
+        };
+        if matches!(c.kind, ColliderKind::WindowSill { tile, broken: true } if can_vault(tile)) {
             return false;
         }
-        // Allow crouching beneath a broken F0 window's upper lintel while keeping jamb piers solid.
+        // Allow crouching beneath the upper lintel while keeping jamb piers solid.
         if let ColliderKind::Wall { tile } = c.kind
-            && tile.floor == 0
+            && can_vault(tile)
             && all_colliders.iter().any(|other| {
                 matches!(
                     other.kind,

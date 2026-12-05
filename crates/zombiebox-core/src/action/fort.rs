@@ -137,97 +137,61 @@ impl FortBlueprint {
         self.keep_size
     }
 
-    /// Stamp this fort blueprint onto `stage` at `origin` with floor elevation `foundation_z`.
-    pub fn stamp(
+    /// Original ground footprints shared by gameplay and the seed survey.
+    pub(crate) fn cleared_ground(
         &self,
-        stage: &mut CountyStage,
-        world: &World,
         origin: Position,
-        foundation_z: f32,
-        viewer_pos: Vec2,
-        viewer_floor: Floor,
-    ) -> FortLayout {
-        self.stamp_with_cache_base(stage, world, origin, foundation_z, viewer_pos, viewer_floor, FORT_CACHE_ID_BASE)
+    ) -> [(Position, Position, Option<Surface>); 5] {
+        let (ox, oy) = (origin.x, origin.y);
+        let last = self.size - 1;
+        let half = self.size / 2;
+        [
+            (
+                origin,
+                Position::new(ox + last, oy + last),
+                Some(Surface::Gravel),
+            ),
+            (
+                Position::new(ox + half - 2, oy - 2),
+                Position::new(ox + half + 2, oy - 1),
+                None,
+            ),
+            (
+                Position::new(ox + half - 2, oy + last + 1),
+                Position::new(ox + half + 2, oy + last + 2),
+                None,
+            ),
+            (
+                Position::new(ox - 2, oy + half - 2),
+                Position::new(ox - 1, oy + half + 2),
+                None,
+            ),
+            (
+                Position::new(ox + last + 1, oy + half - 2),
+                Position::new(ox + last + 2, oy + half + 2),
+                None,
+            ),
+        ]
     }
 
-    pub(super) fn stamp_county(
-        &self,
-        stage: &mut CountyStage,
-        world: &World,
-        site: CountyFortSite,
-        viewer: super::Pose,
-    ) -> FortLayout {
-        // The low five bits hold the local cache slot. Separate this domain
-        // from preset caches, combat drops, and the generated chunk cache IDs.
-        let base = (1 << 63) | super::pack_chunk_slot_id(
-            site.origin.x.div_euclid(CHUNK_SIZE),
-            site.origin.y.div_euclid(CHUNK_SIZE),
-            0x7fe0,
-        );
-        self.stamp_with_cache_base(stage, world, site.origin, site.foundation_z, viewer.position, viewer.floor, base)
+    pub(crate) fn streetlights(&self, origin: Position) -> [Tile3D; 4] {
+        let far = self.size - 2;
+        [(1, 1), (far, 1), (1, far), (far, far)]
+            .map(|(dx, dy)| Tile3D::new(origin.x + dx, origin.y + dy, 0))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stamp_with_cache_base(
+    pub(crate) fn structures(
         &self,
-        stage: &mut CountyStage,
-        world: &World,
         origin: Position,
         foundation_z: f32,
-        viewer_pos: Vec2,
-        viewer_floor: Floor,
-        cache_base: u64,
-    ) -> FortLayout {
-        debug_assert_eq!(self.size, FORT_SIZE);
-        debug_assert_eq!(self.keep_offset, KEEP_OFFSET);
-        debug_assert_eq!(self.keep_size, KEEP_SIZE);
+    ) -> [(BuildingInfo, Vec<CustomCellSpec>); 2] {
+        let (ox, oy) = (origin.x, origin.y);
+        let last = self.size - 1;
+        let half = self.size / 2;
+        let keep_min = self.keep_offset;
+        let keep_max = self.keep_offset + self.keep_size - 1;
 
-        let ox = origin.x;
-        let oy = origin.y;
-        let last = self.size - 1; // 18
-        let half = self.size / 2; // 9
-        let keep_min = self.keep_offset; // 6
-        let keep_max = self.keep_offset + self.keep_size - 1; // 12
-
-        // 1. Clear the entire fort footprint to gravel (courtyard remains building_id == 0,
-        //    open sky) and clear 2-tile outer aprons around all 4 cardinal gates so trees,
-        //    fences, props, and streetlights never obstruct gate approaches or 3×3 clearances.
-        stage.clear_outdoor_rect(
-            world,
-            Position::new(ox, oy),
-            Position::new(ox + last, oy + last),
-            Some(Surface::Gravel),
-        );
-        // North outer apron
-        stage.clear_outdoor_rect(
-            world,
-            Position::new(ox + half - 2, oy - 2),
-            Position::new(ox + half + 2, oy - 1),
-            None,
-        );
-        // South outer apron
-        stage.clear_outdoor_rect(
-            world,
-            Position::new(ox + half - 2, oy + last + 1),
-            Position::new(ox + half + 2, oy + last + 2),
-            None,
-        );
-        // West outer apron
-        stage.clear_outdoor_rect(
-            world,
-            Position::new(ox - 2, oy + half - 2),
-            Position::new(ox - 1, oy + half + 2),
-            None,
-        );
-        // East outer apron
-        stage.clear_outdoor_rect(
-            world,
-            Position::new(ox + last + 1, oy + half - 2),
-            Position::new(ox + last + 2, oy + half + 2),
-            None,
-        );
-
-        // 2. Stamp outer curtain wall as a standalone 1-floor BuildingInfo containing ONLY
+        // The outer curtain wall is a 1-floor building containing only
         //    the 1-tile perimeter ring. Omitting courtyard tiles leaves them at building_id == 0
         //    (open sky, rain-exposed, zero roof slabs), while clipped_footprint gives the 1-tile
         //    curtain wall a clean masonry parapet coping with zero courtyard overhang.
@@ -300,15 +264,8 @@ impl FortBlueprint {
             wings: perim_wings,
             wing_count: perim_wing_count,
         };
-        let perimeter_id = stage.stamp_custom_building(
-            world,
-            perimeter_info,
-            &perimeter_cells,
-            viewer_pos,
-            viewer_floor,
-        );
 
-        // 3. Stamp central 7×7 two-story Keep as a separate BuildingInfo.
+        // The central 7×7 two-story Keep is a separate building.
         let mut keep_cells = Vec::with_capacity((self.keep_size * self.keep_size * 2) as usize);
         // F0 Keep cells
         for dy in keep_min..=keep_max {
@@ -472,8 +429,86 @@ impl FortBlueprint {
             wings: keep_wings,
             wing_count: keep_wing_count,
         };
-        let keep_id =
-            stage.stamp_custom_building(world, keep_info, &keep_cells, viewer_pos, viewer_floor);
+        [(perimeter_info, perimeter_cells), (keep_info, keep_cells)]
+    }
+
+    /// Stamp this fort blueprint onto `stage` at `origin` with floor elevation `foundation_z`.
+    pub fn stamp(
+        &self,
+        stage: &mut CountyStage,
+        world: &World,
+        origin: Position,
+        foundation_z: f32,
+        viewer_pos: Vec2,
+        viewer_floor: Floor,
+    ) -> FortLayout {
+        self.stamp_with_cache_base(
+            stage,
+            world,
+            origin,
+            foundation_z,
+            viewer_pos,
+            viewer_floor,
+            FORT_CACHE_ID_BASE,
+        )
+    }
+
+    pub(super) fn stamp_county(
+        &self,
+        stage: &mut CountyStage,
+        world: &World,
+        site: CountyFortSite,
+        viewer: super::Pose,
+    ) -> FortLayout {
+        // The low five bits hold the local cache slot. Separate this domain
+        // from preset caches, combat drops, and the generated chunk cache IDs.
+        let base = (1 << 63)
+            | super::pack_chunk_slot_id(
+                site.origin.x.div_euclid(CHUNK_SIZE),
+                site.origin.y.div_euclid(CHUNK_SIZE),
+                0x7fe0,
+            );
+        self.stamp_with_cache_base(
+            stage,
+            world,
+            site.origin,
+            site.foundation_z,
+            viewer.position,
+            viewer.floor,
+            base,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_with_cache_base(
+        &self,
+        stage: &mut CountyStage,
+        world: &World,
+        origin: Position,
+        foundation_z: f32,
+        viewer_pos: Vec2,
+        viewer_floor: Floor,
+        cache_base: u64,
+    ) -> FortLayout {
+        debug_assert_eq!(self.size, FORT_SIZE);
+        debug_assert_eq!(self.keep_offset, KEEP_OFFSET);
+        debug_assert_eq!(self.keep_size, KEEP_SIZE);
+
+        let ox = origin.x;
+        let oy = origin.y;
+        let last = self.size - 1; // 18
+        let half = self.size / 2; // 9
+        let keep_min = self.keep_offset; // 6
+        let keep_max = self.keep_offset + self.keep_size - 1; // 12
+
+        // Clear the courtyard and gate approaches before placing the fort.
+        for (min, max, surface) in self.cleared_ground(origin) {
+            stage.clear_outdoor_rect(world, min, max, surface);
+        }
+
+        let [perimeter_id, keep_id] = self.structures(origin, foundation_z).map(|(info, cells)| {
+            stage.stamp_custom_building(world, info, &cells, viewer_pos, viewer_floor)
+        });
 
         // 4. Build metadata for gates, Keep doors, stairs, player spawn, defender posts, and caches.
         let gates = [
@@ -687,12 +722,7 @@ impl FortBlueprint {
         // 5. Streetlights at the four courtyard corners. Open-sky lamps mirror the
         //    county streetlight (destructible, F1 Keep bleed) and keep the wall
         //    corners, gates, cache rows, and Keep clear of obstructions.
-        let streetlights = [
-            Tile3D::new(ox + 1, oy + 1, 0),
-            Tile3D::new(ox + last - 1, oy + 1, 0),
-            Tile3D::new(ox + 1, oy + last - 1, 0),
-            Tile3D::new(ox + last - 1, oy + last - 1, 0),
-        ];
+        let streetlights = self.streetlights(origin);
         for &tile in &streetlights {
             assert!(
                 stage.add_custom_streetlight(world, tile),
@@ -1626,7 +1656,13 @@ mod tests {
                 ..ActionInput::default()
             });
             blasts.extend(game.events().iter().filter_map(|event| match *event {
-                ActionEvent::FuelPumpBlast { at, floor, .. } => {
+                ActionEvent::FuelPumpBlast {
+                    fixture, at, floor, ..
+                } => {
+                    assert_eq!(fixture, PropId::GasTank);
+                    assert!(game.blasts().iter().any(|blast| {
+                        blast.kind == crate::BlastKind::GasTank && blast.position == at
+                    }));
                     Some(Tile3D::from_vec2(at.xy(), floor))
                 }
                 _ => None,

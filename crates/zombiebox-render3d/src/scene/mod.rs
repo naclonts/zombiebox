@@ -433,19 +433,13 @@ impl SceneManager {
         let blasts = game
             .blasts()
             .iter()
-            .map(|b| {
-                let kind = match b.kind {
-                    zombiebox_core::BlastKind::Rocket => BlastSnapshotKind::Rocket,
-                    zombiebox_core::BlastKind::BloaterCaustic => BlastSnapshotKind::BloaterCaustic,
-                };
-                BlastSnapshot {
-                    id: b.id,
-                    kind,
-                    position: b.position,
-                    floor: b.floor,
-                    radius: b.radius,
-                    progress: b.progress,
-                }
+            .map(|b| BlastSnapshot {
+                id: b.id,
+                kind: b.kind,
+                position: b.position,
+                floor: b.floor,
+                radius: b.radius,
+                progress: b.progress,
             })
             .collect();
 
