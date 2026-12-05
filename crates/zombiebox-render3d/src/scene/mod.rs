@@ -1261,14 +1261,12 @@ mod tests {
             "actor beneath intact Keep F1 slab must remain occluded"
         );
 
-        // 2. Standing in F0 south courtyard looking north through the open Keep doors
-        //    and open north gate to the cleared north outer apron: continuous same-floor
-        //    3D LOS across 18 -> 14 -> 10 -> 2 tiles, while an actor behind the solid
-        //    curtain wall stays hidden.
-        let f0_courtyard = Tile3D::new(ox + 9, oy + 17, 0);
+        // 2. Look across the north courtyard, clear of the solid supply crates.
+        //    Same-floor LOS crosses the midrange while the curtain wall blocks an outside actor.
+        let f0_courtyard = Tile3D::new(ox + 16, oy + 1, 0);
         assert_eq!(game.teleport(f0_courtyard), Some(f0_courtyard));
-        for dist in [18, 14, 10, 2] {
-            let pos = SimVec2::new((ox + 9) as f32, (oy + 17 - dist) as f32);
+        for dist in [14, 12, 10, 2] {
+            let pos = SimVec2::new((ox + 16 - dist) as f32, (oy + 1) as f32);
             let z = game
                 .spatial()
                 .terrain_at(pos)
@@ -1278,7 +1276,7 @@ mod tests {
                 "F0 courtyard must keep clear 3D LOS to F0 actor at distance {dist}"
             );
         }
-        let behind_wall = SimVec2::new((ox + 2) as f32, (oy + 20) as f32);
+        let behind_wall = SimVec2::new((ox + 13) as f32, (oy - 2) as f32);
         let behind_wall_z = game
             .spatial()
             .terrain_at(behind_wall)

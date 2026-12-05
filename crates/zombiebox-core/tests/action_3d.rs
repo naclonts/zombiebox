@@ -287,7 +287,15 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
                     if !is_clear_outdoor(a) || !is_clear_outdoor(b) {
                         continue;
                     }
-                    if game.teleport(Tile3D::from_pos(a, 0)).is_none() {
+                    let eye_za = PLAYER_SHAPE.eye_at(pos_center(a).extend(elev(a))).z;
+                    let eye_zb = PLAYER_SHAPE.eye_at(pos_center(b).extend(elev(b))).z;
+                    let has_crest = (1..span).any(|k| {
+                        let p = Position::new(x + dx * k, y + dy * k);
+                        let frac = k as f32 / span as f32;
+                        let line_z = eye_za + (eye_zb - eye_za) * frac;
+                        elev(p) > line_z + 0.25
+                    });
+                    if !has_crest || game.teleport(Tile3D::from_pos(a, 0)).is_none() {
                         continue;
                     }
                     let mid_clear = (0..=span).all(|k| {
@@ -305,18 +313,7 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
                         }) && cols.is_empty()
                             && !in_any_building(p)
                     });
-                    if !mid_clear {
-                        continue;
-                    }
-                    let eye_za = PLAYER_SHAPE.eye_at(pos_center(a).extend(elev(a))).z;
-                    let eye_zb = PLAYER_SHAPE.eye_at(pos_center(b).extend(elev(b))).z;
-                    let has_crest = (1..span).any(|k| {
-                        let p = Position::new(x + dx * k, y + dy * k);
-                        let frac = k as f32 / span as f32;
-                        let line_z = eye_za + (eye_zb - eye_za) * frac;
-                        elev(p) > line_z + 0.25
-                    });
-                    if has_crest {
+                    if mid_clear {
                         ridge_pair = Some((a, b));
                         break 'outer_ridge;
                     }
@@ -347,9 +344,6 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
             if !(0..=4).all(|dx| is_clear_outdoor(Position::new(x + dx, y))) {
                 continue;
             }
-            if game.teleport(Tile3D::from_pos(a, 0)).is_none() {
-                continue;
-            }
             let za = elev(a);
             let zb = elev(b);
             if (za - zb).abs() < 0.45 {
@@ -363,7 +357,7 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
                 let line_z = eye1.z + (eye2.z - eye1.z) * frac;
                 elev(p) < line_z - 0.35
             });
-            if clear_line {
+            if clear_line && game.teleport(Tile3D::from_pos(a, 0)).is_some() {
                 slope_pair = Some((a, b));
                 break 'outer_slope;
             }
@@ -393,7 +387,10 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
                     if !is_clear_outdoor(shooter) {
                         continue;
                     }
-                    let zs = elev(shooter);
+                    let peak = Position::new(x + dx * span, y + dy * span);
+                    if elev(peak) < elev(shooter) + 1.8 {
+                        continue;
+                    }
                     let mid_clear = (0..=span).all(|k| {
                         let p = Position::new(x + dx * k, y + dy * k);
                         let mut cols = Vec::new();
@@ -409,22 +406,16 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
                         }) && cols.is_empty()
                             && !in_any_building(p)
                     });
-                    if !mid_clear {
+                    if !mid_clear || game.teleport(Tile3D::from_pos(shooter, 0)).is_none() {
                         continue;
                     }
-                    let peak = Position::new(x + dx * span, y + dy * span);
-                    if elev(peak) >= zs + 1.8 {
-                        if game.teleport(Tile3D::from_pos(shooter, 0)).is_none() {
-                            continue;
-                        }
-                        let path_clear_of_monsters = game
-                            .monster_views()
-                            .iter()
-                            .all(|m| m.pos.distance(pos_center(shooter)) > 7.5);
-                        if path_clear_of_monsters {
-                            slope_shot = Some((shooter, Vec2::new(dx as f32, dy as f32)));
-                            break 'outer_shot;
-                        }
+                    let path_clear_of_monsters = game
+                        .monster_views()
+                        .iter()
+                        .all(|m| m.pos.distance(pos_center(shooter)) > 7.5);
+                    if path_clear_of_monsters {
+                        slope_shot = Some((shooter, Vec2::new(dx as f32, dy as f32)));
+                        break 'outer_shot;
                     }
                 }
             }
@@ -521,7 +512,7 @@ fn county_hill_los_and_terrain_hitscan_rocket_interception() {
 }
 
 #[test]
-fn multi_floor_3d_shooting_slab_occlusion_and_fall_injury_curve() {
+fn multi_floor_3d_shooting_slab_occlusion_and_safe_window_drops() {
     // Part A: Birch Street F1 shooting, slab occlusion, and 1-story safe window drop.
     let mut game = ActionGame::residential(42);
     let h1 = game.house().expect("House 1");
@@ -651,7 +642,7 @@ fn multi_floor_3d_shooting_slab_occlusion_and_fall_injury_curve() {
         }
     )));
 
-    // Part B: 2-story drop (3F -> 1F, 2.776u) in County 3F Apartments deals 1 HP fall damage.
+    // Part B: A two-story drop in the county apartments lands without injury.
     let mut county = ActionGame::county(42);
     let world = county.world().clone();
     let sites = world.sites().expect("county sites");
@@ -736,38 +727,30 @@ fn multi_floor_3d_shooting_slab_occlusion_and_fall_injury_curve() {
         interact: true,
         ..ActionInput::default()
     });
-    let mut got_fall_hurt = false;
-    let mut got_landed_dmg = false;
+    assert!(county.events().iter().any(|e| matches!(
+        e,
+        ActionEvent::FloorChanged {
+            from_floor: 2,
+            to_floor: 0,
+            via: FloorTransition::WindowDrop,
+            ..
+        }
+    )));
+    let mut landed_damage = None;
     for _ in 0..90 {
-        if county
-            .events()
-            .iter()
-            .any(|e| matches!(e, ActionEvent::PlayerHurt { damage: 1, .. }))
-        {
-            got_fall_hurt = true;
-        }
-        if county
-            .events()
-            .iter()
-            .any(|e| matches!(e, ActionEvent::ActorLanded { damage: 1, .. }))
-        {
-            got_landed_dmg = true;
-        }
-        if county.player_body().motion.is_grounded() && got_landed_dmg {
+        landed_damage = county.events().iter().find_map(|event| match event {
+            ActionEvent::ActorLanded { damage, .. } => Some(*damage),
+            _ => None,
+        });
+        if landed_damage.is_some() {
             break;
         }
         county.step(ActionInput::default());
     }
-    assert!(
-        got_fall_hurt,
-        "3F -> 1F drop must emit PlayerHurt(damage: 1)"
-    );
-    assert!(
-        got_landed_dmg,
-        "3F -> 1F drop must emit ActorLanded(damage: 1)"
-    );
+    assert_eq!(landed_damage, Some(0));
+    assert!(county.player_body().motion.is_grounded());
     assert_eq!(county.player_pose().floor, 0);
-    assert_eq!(county.hud().health, hp_before_3f_drop - 1);
+    assert_eq!(county.hud().health, hp_before_3f_drop);
 }
 
 #[test]

@@ -6,9 +6,8 @@ use zombiebox_core::{
 };
 
 #[test]
-fn county_survey_identifies_the_v5_cutover_and_preserves_u64_seeds() {
+fn county_survey_reports_the_generator_version_and_preserves_u64_seeds() {
     let survey = county_survey_json(u64::MAX);
-    assert_eq!(GENERATOR_VERSION, 5);
     assert!(survey.starts_with(&format!(
         "{{\"seed\":\"{}\",\"version\":{GENERATOR_VERSION},\"size\":512,",
         u64::MAX
@@ -23,6 +22,7 @@ fn chunks_and_sites_replay_in_reverse_visit_order() {
         assert_eq!(a.landmarks(), b.landmarks());
         let chunks: Vec<_> = (0..CHUNKS_PER_SIDE)
             .flat_map(|cy| (0..CHUNKS_PER_SIDE).map(move |cx| (cx, cy)))
+            .chain([(-1, 0), (0, CHUNKS_PER_SIDE)])
             .map(|(cx, cy)| (cx, cy, a.chunk(cx, cy).unwrap()))
             .collect();
         for (cx, cy, expected) in chunks.into_iter().rev() {
@@ -42,8 +42,6 @@ fn chunks_and_sites_replay_in_reverse_visit_order() {
         assert_eq!(a.sites(), b.sites());
         assert_eq!(a.fixture_plans(), b.fixture_plans());
         assert!(a.chunk(i32::MAX, 0).is_none());
-        assert!(a.tile_at(Position::new(0, WORLD_SIZE)).is_none());
-        assert!(a.tile_at(Position::new(-1, 0)).is_none());
     }
 }
 
@@ -102,7 +100,7 @@ fn finished_counties_connect_spawn_building_doors_and_landmarks() {
         while let Some(p) = queue.pop_front() {
             for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
                 let q = Position::new(p.x + dx, p.y + dy);
-                if world.tile_at(q).is_some_and(|t| t.walkable()) && !seen[idx(q)] {
+                if in_starter_valley(q) && !seen[idx(q)] && world.tile_at(q).unwrap().walkable() {
                     seen[idx(q)] = true;
                     queue.push_back(q);
                 }
@@ -136,6 +134,10 @@ fn finished_counties_connect_spawn_building_doors_and_landmarks() {
             }
         }
     }
+}
+
+fn in_starter_valley(pos: Position) -> bool {
+    (0..WORLD_SIZE).contains(&pos.x) && (0..WORLD_SIZE).contains(&pos.y)
 }
 
 #[test]
@@ -245,7 +247,7 @@ fn verify_county_roster(seed: u64) {
         let next_distance = seen[&p] + 1;
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let next = Position::new(p.x + dx, p.y + dy);
-            if world.tile_at(next).is_some_and(|t| t.ground.is_road()) {
+            if in_starter_valley(next) && world.tile_at(next).unwrap().ground.is_road() {
                 if let std::collections::hash_map::Entry::Vacant(entry) = seen.entry(next) {
                     entry.insert(next_distance);
                     queue.push_back(next);

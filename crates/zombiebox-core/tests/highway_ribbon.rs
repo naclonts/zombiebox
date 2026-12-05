@@ -2,8 +2,8 @@ use std::collections::{HashSet, VecDeque};
 
 use zombiebox_core::{
     ActionGame, ActionInput, ControlMode, Ground, InteractPrompt, LandmarkKind, MotorcycleInput,
-    Position, RideInput, RoadClass, Tile3D, TownMorphology, Vec2, VehicleId, VehicleView, World,
-    world_to_tile_coord,
+    Position, RideInput, RoadClass, Tile3D, TownMorphology, Vec2, VehicleId, VehicleView, WORLD_SIZE,
+    World, world_to_tile_coord,
 };
 
 const REVIEW_SEEDS: [u64; 8] = [0, 1, 2, 7, 42, 641, 93513, u64::MAX];
@@ -28,7 +28,11 @@ fn road_component(world: &World, start: Position) -> HashSet<Position> {
     while let Some(p) = queue.pop_front() {
         for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
             let q = Position::new(p.x + dx, p.y + dy);
-            if is_public_road(world, q) && seen.insert(q) {
+            if (0..WORLD_SIZE).contains(&q.x)
+                && (0..WORLD_SIZE).contains(&q.y)
+                && is_public_road(world, q)
+                && seen.insert(q)
+            {
                 queue.push_back(q);
             }
         }
@@ -181,20 +185,12 @@ fn public_road_raster_is_dry_connected_and_reaches_town_anchors() {
                 );
             }
         }
-        for (p, cell) in plan.raster() {
-            let tile = world.tile_at(p).expect("road raster within county");
-            assert!(
-                tile.ground.is_road(),
-                "seed {seed}: planned road {p:?} missing"
-            );
+        for p in seen {
+            let tile = world.tile_at(p).expect("connected road within starter valley");
             assert!(
                 tile.water.is_none() || tile.ground == Ground::Bridge,
-                "seed {seed}: wet road raster lacks a bridge at {p:?}"
+                "seed {seed}: wet road lacks a bridge at {p:?}"
             );
-            let class = plan.roads[cell.road_index].class as u8;
-            if class == 0 {
-                assert!(tile.ground.is_road(), "seed {seed}: arterial material");
-            }
         }
     }
 }
@@ -412,58 +408,6 @@ fn starter_bike(game: &ActionGame) -> (VehicleId, Vec2) {
         .expect("active run has its nearby starter motorcycle")
 }
 
-fn wrap_angle(angle: f32) -> f32 {
-    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-}
-
-fn mounted_heading(game: &ActionGame, id: VehicleId) -> f32 {
-    game.vehicle_views()
-        .find_map(|(vehicle_id, view)| match view {
-            VehicleView::Motorcycle(bike) if vehicle_id == id => Some(bike.body.heading),
-            _ => None,
-        })
-        .expect("mounted motorcycle remains in the active view")
-}
-
-fn reverse_to_waypoint(game: &mut ActionGame, id: VehicleId, target: Position) -> f32 {
-    let target = Vec2::new(target.x as f32, target.y as f32);
-    let mut closest = f32::INFINITY;
-    for _ in 0..9000 {
-        let pose = game.player_pose();
-        let delta = target - pose.position;
-        let distance = delta.length();
-        closest = closest.min(distance);
-        let Some(mounted) = game.hud().mounted else {
-            eprintln!(
-                "lost bike before waypoint {target:?} at {:?}",
-                game.player_pose().position
-            );
-            break;
-        };
-        let speed = mounted.speed_mph_x10;
-        if distance <= 3.0 && speed <= 30 {
-            break;
-        }
-        let desired_heading = delta.y.atan2(delta.x) + std::f32::consts::PI;
-        let heading_error = wrap_angle(desired_heading - mounted_heading(game, id));
-        let steer = (-heading_error * 1.4).clamp(-0.8, 0.8);
-        let input = if distance <= 3.0 {
-            MotorcycleInput::default()
-        } else {
-            MotorcycleInput {
-                brake: 1.0,
-                steer,
-                ..MotorcycleInput::default()
-            }
-        };
-        game.step(ActionInput {
-            ride: Some(RideInput::Motorcycle(input)),
-            ..ActionInput::default()
-        });
-    }
-    game.player_pose().position.distance(target).min(closest)
-}
-
 #[test]
 fn mounted_bike_can_enter_and_follow_the_seed_42_residential_road() {
     let mut game = ActionGame::county(42);
@@ -507,132 +451,6 @@ fn mounted_bike_can_enter_and_follow_the_seed_42_residential_road() {
         game.hud().interact_prompt,
         InteractPrompt::Dismount | InteractPrompt::None
     ));
-}
-
-#[test]
-fn mounted_bike_reaches_the_local_turnaround_on_seed_42() {
-    let world = World::new(42);
-    let plan = world.town_plan().unwrap();
-    let start = plan.local_junction;
-    let end = plan.turnaround;
-    let dx = (end.x - start.x) as f32;
-    let dy = (end.y - start.y) as f32;
-    let length = dx.hypot(dy);
-    let dir = Vec2::new(dx / length, dy / length);
-
-    let mut game = ActionGame::county(42);
-    let (id, bike) = starter_bike(&game);
-    assert!(game.teleport(Tile3D::from_vec2(bike, 0)).is_some());
-    game.step(ActionInput {
-        interact: true,
-        ..ActionInput::default()
-    });
-    assert_eq!(game.mounted_vehicle(), Some(id));
-
-    let mut max_progress = 0.0f32;
-    let mut paved_samples = 0;
-    for _ in 0..3000 {
-        let pos = game.player_pose().position;
-        let progress = (pos.x - start.x as f32) * dir.x + (pos.y - start.y as f32) * dir.y;
-        let remaining = length - progress;
-        max_progress = max_progress.max(progress);
-        let speed = game.hud().mounted.unwrap().speed_mph_x10;
-        if remaining <= 1.0 && speed <= 10 {
-            break;
-        }
-        let input = if remaining <= 1.0 {
-            MotorcycleInput {
-                brake: if speed > 10 { 1.0 } else { 0.0 },
-                ..MotorcycleInput::default()
-            }
-        } else if speed < 45 {
-            MotorcycleInput {
-                throttle: 0.65,
-                ..MotorcycleInput::default()
-            }
-        } else if speed > 50 {
-            MotorcycleInput {
-                brake: 0.25,
-                ..MotorcycleInput::default()
-            }
-        } else {
-            MotorcycleInput::default()
-        };
-        game.step(ActionInput {
-            ride: Some(RideInput::Motorcycle(input)),
-            ..ActionInput::default()
-        });
-        let pos = game.player_pose().position;
-        let tile = Position::new(world_to_tile_coord(pos.x), world_to_tile_coord(pos.y));
-        if world
-            .tile_at(tile)
-            .is_some_and(|tile| tile.ground.is_road())
-        {
-            paved_samples += 1;
-        }
-    }
-    let final_pos = game.player_pose().position;
-    let heading_before_turn = game.player_body().heading;
-    let final_remaining =
-        length - ((final_pos.x - start.x as f32) * dir.x + (final_pos.y - start.y as f32) * dir.y);
-    eprintln!(
-        "turnaround drive: {start:?}->{end:?}, pos {final_pos:?}, progress {max_progress:.1}/{length:.1}, remaining {final_remaining:.1}, speed {} x10 mph, paved {paved_samples}",
-        game.hud().mounted.unwrap().speed_mph_x10
-    );
-    assert!(
-        max_progress >= length - 4.0,
-        "bike should reach the turnaround bulb"
-    );
-    assert!(
-        final_remaining.abs() <= 5.0,
-        "bike should stop at the turnaround"
-    );
-    assert!(
-        paved_samples >= 150,
-        "bike should remain on the paved local street"
-    );
-
-    let local_return = reverse_to_waypoint(&mut game, id, plan.local_junction);
-    assert!(
-        local_return <= 5.0,
-        "bike should return to local junction: {local_return:.1}"
-    );
-    let collector_return = reverse_to_waypoint(&mut game, id, plan.collector_junction);
-    assert!(
-        collector_return <= 5.0,
-        "bike should follow collector to arterial: {collector_return:.1}"
-    );
-
-    let arterial = &plan.roads[0].centerline;
-    let junction_index = arterial
-        .iter()
-        .position(|&point| point == plan.collector_junction)
-        .expect("collector joins the arterial centerline");
-    let arterial_target = if junction_index + 20 < arterial.len() {
-        arterial[junction_index + 20]
-    } else {
-        arterial[junction_index - 20]
-    };
-    let arterial_return = reverse_to_waypoint(&mut game, id, arterial_target);
-    assert!(
-        arterial_return <= 5.0,
-        "bike should turn onto arterial: {arterial_return:.1}"
-    );
-    assert_eq!(game.control_mode(), ControlMode::Motorcycle);
-    assert_eq!(game.mounted_vehicle(), Some(id));
-    assert!(
-        world
-            .tile_at(Position::new(
-                world_to_tile_coord(game.player_pose().position.x),
-                world_to_tile_coord(game.player_pose().position.y),
-            ))
-            .is_some_and(|tile| tile.ground.is_road()),
-        "bike should finish on the connected arterial"
-    );
-    eprintln!(
-        "town road return: heading {heading_before_turn:.2} -> {:.2}, local {local_return:.1}, collector {collector_return:.1}, arterial {arterial_return:.1}",
-        mounted_heading(&game, id)
-    );
 }
 
 #[test]

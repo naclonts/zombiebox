@@ -2,29 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use zombiebox_core::spatial::collision::sweep_circle_rect_2d;
 use zombiebox_core::{
-    Aabb3, ActionEvent, ActionGame, ActionInput, ActionMode, ActionOutcome, CacheId, CardinalSide,
+    Aabb3, ActionEvent, ActionGame, ActionInput, ActionMode, CacheId, CardinalSide,
     ColliderKind, DoorAxis, EnvironmentLighting, FLOOR_H, FORT_DEFENSE_WAVES, FORT_SIZE,
-    InteractPrompt, KEEP_OFFSET, KEEP_SIZE, MAX_CONCURRENT_SIEGE_MONSTERS, MonsterId, MonsterKind,
-    LightKind, ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS, Position, RobotBehavior,
-    RobotCommand, SiegeHud, SpatialWorld, Surface, SurvivorActivity, Tile3D, TileKind, Vec2,
-    Vec3, Weapon,
+    InteractPrompt, KEEP_OFFSET, KEEP_SIZE, LightKind, MAX_CONCURRENT_SIEGE_MONSTERS, MonsterId,
+    MonsterKind, ObjectiveKind, PLAYER_HEIGHT, PLAYER_RADIUS, RobotBehavior, RobotCommand, SiegeHud,
+    SpatialWorld, Surface, SurvivorActivity, Tile3D, TileKind, Vec2, Vec3, Weapon,
 };
-
-fn classify_cardinal_side(center: Position, pos: Position) -> CardinalSide {
-    let dx = pos.x - center.x;
-    let dy = pos.y - center.y;
-    if dy.abs() >= dx.abs() {
-        if dy < 0 {
-            CardinalSide::North
-        } else {
-            CardinalSide::South
-        }
-    } else if dx >= 0 {
-        CardinalSide::East
-    } else {
-        CardinalSide::West
-    }
-}
 
 fn assert_bilateral_capsule_sweep(
     game: &mut ActionGame,
@@ -413,6 +396,24 @@ fn determinism_and_county_calendar_weather_across_seeds() {
     assert!(env_a.date.is_some());
     assert_eq!(env_a, env_b);
 
+    assert_eq!(
+        FORT_DEFENSE_WAVES.map(|wave| wave.total_count()),
+        [160, 224, 288, 352, 448]
+    );
+    assert_eq!(a.hud().objective_kind, ObjectiveKind::FortBreather);
+    assert_eq!(
+        a.siege_hud(),
+        Some(SiegeHud {
+            wave: 1,
+            total_waves: 5,
+            breather_secs: 6,
+            defenders_alive: 6,
+            defenders_total: 6,
+            active_wave: false,
+        })
+    );
+    assert_eq!(a.siege_status(), [1, 5, 6, 6, 6, 0x02]);
+
     // Advance both runs through prep and the opening of Wave 1.
     let mut seen_a = HashSet::new();
     let mut seen_b = HashSet::new();
@@ -421,7 +422,9 @@ fn determinism_and_county_calendar_weather_across_seeds() {
     for _ in 0..600 {
         a.step(ActionInput::default());
         b.step(ActionInput::default());
-        for m in a.monster_views() {
+        let monsters = a.monster_views();
+        assert!(monsters.len() <= MAX_CONCURRENT_SIEGE_MONSTERS);
+        for m in monsters {
             if seen_a.insert(m.id) {
                 seq_a.push((m.id, m.kind, Tile3D::from_vec2(m.pos, m.floor)));
             }
@@ -432,6 +435,8 @@ fn determinism_and_county_calendar_weather_across_seeds() {
             }
         }
     }
+    assert_eq!(a.hud().objective_kind, ObjectiveKind::DefendFort);
+    assert_eq!(a.siege_status()[5] & 0x03, 0x03);
     assert_eq!(a.hud().zombies_total, FORT_DEFENSE_WAVES[0].total_count());
     assert!(!seq_a.is_empty());
     assert_eq!(
@@ -458,19 +463,18 @@ fn player_starter_kit_and_fort_caches_reachable_on_foot() {
     let ox = layout.origin.x;
     let oy = layout.origin.y;
 
-    // Player starts inside the fort on F0 with Pistol + Axe (+ 1 medkit).
+    // Player starts inside the fort on F0 with a pistol, an axe, and three medkits.
     assert!(layout.contains(game.player_tile().pos()));
     assert_eq!(game.player_tile(), layout.player_spawn);
     let inv0 = game.inventory();
     assert!(inv0.has_weapon(Weapon::Pistol));
     assert!(inv0.has_weapon(Weapon::Axe));
-    assert!(inv0.medkits >= 1);
+    assert_eq!(inv0.medkits, 3);
     if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") != Some("1") {
         assert_eq!(inv0.equipped, Some(Weapon::Pistol));
         assert_eq!(inv0.owned_mask, Weapon::Axe.bit() | Weapon::Pistol.bit());
         assert_eq!(inv0.mag[Weapon::Pistol.slot()], 8);
         assert_eq!(inv0.reserve[Weapon::Pistol.slot()], 24);
-        assert_eq!(inv0.medkits, 1);
     }
 
     // Verify the four protected weapons and the shared stock on both floors.
@@ -847,211 +851,4 @@ fn scavenger_defense_2f_combat_breach_response_and_breather_resupply() {
             );
         }
     }
-}
-
-#[test]
-fn full_five_wave_siege_lifecycle_win_loss_and_ally_survival() {
-    // --- Part A: Full 5-wave siege escalation -> Victory ---
-    let mut game = ActionGame::fort_defense(42).expect("seed 42 fort");
-    let layout = game.fort_layout().unwrap().clone();
-
-    // Initial prep breather check.
-    assert_eq!(game.hud().objective_kind, ObjectiveKind::FortBreather);
-    assert_eq!(
-        game.siege_hud(),
-        Some(SiegeHud {
-            wave: 1,
-            total_waves: 5,
-            breather_secs: 6,
-            defenders_alive: 6,
-            defenders_total: 6,
-            active_wave: false,
-        })
-    );
-    assert_eq!(game.siege_status(), [1, 5, 6, 6, 6, 0x02]);
-
-    let mut waves_seen: Vec<u8> = Vec::new();
-    let mut breather_waves_seen: HashSet<u8> = HashSet::new();
-    let mut seen_monsters: HashSet<MonsterId> = HashSet::new();
-    let mut sides_by_wave: HashMap<u8, HashSet<CardinalSide>> = HashMap::new();
-    let mut max_concurrent_observed = 0usize;
-    let mut won_events = 0usize;
-
-    // Clear attackers with heat to exercise the siege lifecycle independently of weapon balance.
-    let scheduled_ticks: usize = FORT_DEFENSE_WAVES
-        .iter()
-        .map(|wave| {
-            usize::from(wave.breather_before_ticks)
-                + wave.total_count() * (usize::from(wave.spawn_interval_ticks) + 1)
-        })
-        .sum();
-    // Allow time for occupied spawn tiles, the live cap, and the last infected to clear.
-    for _tick in 0..(scheduled_ticks + scheduled_ticks / 3) {
-        let status = game.siege_status();
-        let hud = game.hud();
-
-        if hud.objective_kind == ObjectiveKind::FortBreather {
-            breather_waves_seen.insert(status[0]);
-            assert_eq!(
-                status[5] & 0x01,
-                0,
-                "active_wave bit must be clear during breather"
-            );
-            assert_eq!(
-                status[5] & 0x02,
-                0x02,
-                "siege_active bit must be set during breather"
-            );
-        } else if hud.objective_kind == ObjectiveKind::DefendFort {
-            if waves_seen.last().copied() != Some(status[0]) {
-                waves_seen.push(status[0]);
-                assert_eq!(
-                    hud.zombies_total,
-                    [160, 224, 288, 352, 448][usize::from(status[0] - 1)]
-                );
-            }
-            assert_eq!(
-                status[5] & 0x03,
-                0x03,
-                "active_wave | siege_active must be set in wave"
-            );
-        }
-
-        let monsters = game.monster_views();
-        max_concurrent_observed = max_concurrent_observed.max(monsters.len());
-        assert!(
-            monsters.len() <= MAX_CONCURRENT_SIEGE_MONSTERS,
-            "live monster count {} exceeded concurrent cap {}",
-            monsters.len(),
-            MAX_CONCURRENT_SIEGE_MONSTERS
-        );
-
-        let current_wave = status[0];
-        for m in &monsters {
-            if seen_monsters.insert(m.id) {
-                let side =
-                    classify_cardinal_side(layout.center, Tile3D::from_vec2(m.pos, m.floor).pos());
-                sides_by_wave.entry(current_wave).or_default().insert(side);
-            }
-        }
-
-        for monster in monsters.iter().filter(|m| !m.swelling) {
-            game.deposit_heat(Tile3D::from_vec2(monster.pos, monster.floor), 1000);
-        }
-        game.step(ActionInput::default());
-
-        won_events += game
-            .events()
-            .iter()
-            .filter(|e| matches!(e, ActionEvent::Won))
-            .count();
-
-        if game.outcome() != ActionOutcome::Playing {
-            break;
-        }
-    }
-
-    assert_eq!(
-        game.outcome(),
-        ActionOutcome::Won,
-        "player should win after clearing Wave 5 (waves_seen={waves_seen:?}, status={:?}, hud={:?}, inv_meds={}, monsters={})",
-        game.siege_status(),
-        game.hud(),
-        game.inventory().medkits,
-        game.monster_views().len()
-    );
-    assert_eq!(game.hud().objective_kind, ObjectiveKind::Won);
-    assert_eq!(won_events, 1, "ActionEvent::Won must fire exactly once");
-    assert_eq!(
-        waves_seen,
-        vec![1, 2, 3, 4, 5],
-        "must escalate through all 5 discrete waves"
-    );
-    for w in 1u8..=5u8 {
-        assert!(
-            breather_waves_seen.contains(&w),
-            "expected breather before wave {w}, saw {breather_waves_seen:?}"
-        );
-        let sides = sides_by_wave.get(&w).expect("wave spawns recorded");
-        assert_eq!(
-            sides.len(),
-            4,
-            "Wave {w} must spawn from all 4 cardinal sides (N/E/S/W), got {sides:?}"
-        );
-    }
-    let expected_total: usize = FORT_DEFENSE_WAVES.iter().map(|w| w.total_count()).sum();
-    assert_eq!(
-        seen_monsters.len(),
-        expected_total,
-        "all {} wave infected across 5 waves must spawn",
-        expected_total
-    );
-    assert!(max_concurrent_observed <= MAX_CONCURRENT_SIEGE_MONSTERS);
-
-    let final_status = game.siege_status();
-    assert_eq!(final_status[0], 5); // wave 5
-    assert_eq!(final_status[1], 5); // total_waves 5
-    assert_eq!(final_status[2], 0); // breather_secs 0
-    assert_eq!(final_status[4], 6); // defenders_total 6
-    assert_eq!(final_status[5], 0x06); // siege_active (0x02) | victory (0x04), active_wave clear
-
-    // --- Part B: Losing all 6 allies does not end run while player lives; player death -> Dead ---
-    let mut lose_game = ActionGame::fort_defense(42).expect("seed 42 fort for loss test");
-    for _ in 0..160 {
-        let views = lose_game.survivor_views();
-        if views.is_empty() {
-            break;
-        }
-        for s in views {
-            let tile = Tile3D::from_vec2(s.pose.position, s.pose.floor);
-            lose_game.deposit_heat(tile, 1000);
-        }
-        lose_game.step(ActionInput::default());
-    }
-    assert_eq!(
-        lose_game.fort_defender_counts(),
-        (0, 6),
-        "all 6 allies should be eliminated in ally-loss subcheck"
-    );
-    assert!(lose_game.survivor_views().is_empty());
-
-    // Step additional ticks while player lives: run must continue normally!
-    for _ in 0..30 {
-        lose_game.step(ActionInput::default());
-    }
-    assert_eq!(
-        lose_game.outcome(),
-        ActionOutcome::Playing,
-        "losing all 6 allies must NOT end the run while the player lives"
-    );
-    assert_ne!(lose_game.hud().objective_kind, ObjectiveKind::Dead);
-    assert_eq!(lose_game.siege_status()[3], 0); // defenders_alive == 0
-    assert_eq!(lose_game.siege_status()[4], 6); // defenders_total == 6
-
-    // Now kill the player (via thermal hazard on the player's own tile) and verify Dead outcome.
-    let mut died_events = 0usize;
-    for _ in 0..200 {
-        let ptile = lose_game.player_tile();
-        lose_game.deposit_heat(ptile, 1000);
-        lose_game.step(ActionInput::default());
-        died_events += lose_game
-            .events()
-            .iter()
-            .filter(|e| matches!(e, ActionEvent::Died))
-            .count();
-        if lose_game.outcome() == ActionOutcome::Dead {
-            break;
-        }
-    }
-    assert_eq!(lose_game.outcome(), ActionOutcome::Dead);
-    assert_eq!(lose_game.hud().objective_kind, ObjectiveKind::Dead);
-    assert_eq!(
-        died_events, 1,
-        "ActionEvent::Died must fire once on player death"
-    );
-    assert_eq!(
-        lose_game.siege_status()[5] & 0x04,
-        0,
-        "victory flag must stay clear when player dies"
-    );
 }

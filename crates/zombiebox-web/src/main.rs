@@ -2182,7 +2182,7 @@ mod tests {
         let f4 = route(
             "POST",
             "/api/action/1/frame",
-            b"w=320&h=180&t_ns=1050000000&mx=0&my=0&ax=0&ay=0&lyaw=0.35&lpitch=0.1&flags=32&weapon=-1&advance=1&camera=4",
+            b"w=320&h=180&t_ns=1070000000&mx=0&my=0&ax=0&ay=0&lyaw=0.35&lpitch=0.1&flags=32&weapon=-1&advance=1&camera=4",
             &mut state,
         );
         let (f4_head, f4_body) = split_http_response(&f4);
@@ -2205,7 +2205,7 @@ mod tests {
         let v3 = route(
             "POST",
             "/api/action/1/frame",
-            b"w=320&h=180&t_ns=1050000000&mx=0&my=0&ax=0&ay=0&flags=0&weapon=-1&advance=0&frame_version=3&control_kind=0&steer=0&throttle=0&brake=0&lean=0&mounted_isometric=0",
+            b"w=320&h=180&t_ns=1070000000&mx=0&my=0&ax=0&ay=0&flags=0&weapon=-1&advance=0&frame_version=3&control_kind=0&steer=0&throttle=0&brake=0&lean=0&mounted_isometric=0",
             &mut state,
         );
         let (_, v3_body) = split_http_response(&v3);
@@ -2216,7 +2216,7 @@ mod tests {
         let legacy = route(
             "POST",
             "/api/action/1/frame",
-            b"w=320&h=180&t_ns=1050000000&mx=0&my=0&ax=0&ay=0&flags=0&weapon=-1&advance=0",
+            b"w=320&h=180&t_ns=1070000000&mx=0&my=0&ax=0&ay=0&flags=0&weapon=-1&advance=0",
             &mut state,
         );
         let (_, legacy_body) = split_http_response(&legacy);

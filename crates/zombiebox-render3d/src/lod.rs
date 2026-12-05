@@ -36,6 +36,9 @@ pub fn projected_actor_height_px(
     let top = root.transform_point3(Vec3::new(center.x, bounds.max.y, center.z));
     let bottom = camera.project_to_screen(bottom)?;
     let top = camera.project_to_screen(top)?;
+    if !camera.is_orthographic && (bottom.depth < 0.0 || top.depth < 0.0) {
+        return None;
+    }
     Some((top.px.y - bottom.px.y).abs())
 }
 

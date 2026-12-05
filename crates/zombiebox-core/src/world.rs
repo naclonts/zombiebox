@@ -360,6 +360,16 @@ impl World {
         let Some(county) = self.county.as_mut().and_then(Arc::get_mut) else {
             return;
         };
+        // The exit's grading skirt can reach a foundation even when the road clears it.
+        let grid_side = WORLD_SIZE + 1;
+        let mut foundation_vertices = vec![false; (grid_side * grid_side) as usize];
+        for (_, pad) in county.parcels.planned_pads(self.seed, &county.tiles) {
+            for y in pad.min.y..=pad.max.y + 1 {
+                let start = (y * grid_side + pad.min.x) as usize;
+                let end = (y * grid_side + pad.max.x + 1) as usize;
+                foundation_vertices[start..=end].fill(true);
+            }
+        }
         for side in 0..4 {
             let tile_pos = |x: i32, y: i32| match side {
                 0 => Position::new(x, y),
@@ -431,10 +441,14 @@ impl World {
             if let Some(layout) = county.road_layout.as_mut() {
                 layout.add_exit(tile_pos(start, y), tile_pos(WORLD_SIZE - 1, y), &exit_tiles);
             }
-            let mut heights = Vec::with_capacity(((WORLD_SIZE + 1) * (WORLD_SIZE + 1)) as usize);
+            let mut heights = Vec::with_capacity(foundation_vertices.len());
             for gy in 0..=WORLD_SIZE {
                 for gx in 0..=WORLD_SIZE {
                     let original = county.terrain.grid_height(gx, gy).unwrap();
+                    if foundation_vertices[heights.len()] {
+                        heights.push(original);
+                        continue;
+                    }
                     let (along, across) = match side {
                         0 => (gx, gy),
                         1 => (WORLD_SIZE - gx, gy),

@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     use super::*;
-    use zombiebox_core::{ActionGame, ActionInput, Tile3D};
+    use zombiebox_core::{ActionGame, ActionInput, LookInput, Tile3D, Vec2 as SimVec2};
 
     #[test]
     fn chase_sweep_detects_walls_ceiling_and_near_plane_edges() {
@@ -1139,7 +1139,13 @@ mod tests {
         let mut camera = CameraRig::new(320, 180);
         camera.set_mode(CameraMode::Chase);
         Presentation::update_camera(&mut camera, &game, 0.016);
-        camera.adjust_first_person_look(1.0, 0.0);
+        game.step(ActionInput {
+            look: Some(LookInput {
+                delta: SimVec2::new(1.0, 0.0),
+                ..LookInput::default()
+            }),
+            ..ActionInput::default()
+        });
         let before = Presentation::update_camera(&mut camera, &game, 0.016);
 
         game.step(ActionInput {
@@ -1171,7 +1177,13 @@ mod tests {
         assert!(game.mounted_vehicle().is_none());
         let dismounted = Presentation::update_camera(&mut camera, &game, 0.016);
         assert!(crate::coords::shortest_angle_delta(first_person.yaw, dismounted.yaw).abs() < 1e-4);
-        camera.adjust_first_person_look(0.3, 0.0);
+        game.step(ActionInput {
+            look: Some(LookInput {
+                delta: SimVec2::new(0.3, 0.0),
+                ..LookInput::default()
+            }),
+            ..ActionInput::default()
+        });
         let looked = Presentation::update_camera(&mut camera, &game, 0.016);
         assert!(crate::coords::shortest_angle_delta(dismounted.yaw, looked.yaw) > 0.29);
     }

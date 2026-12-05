@@ -1,9 +1,28 @@
 use zombiebox_core::{
-    ActionGame, ActionInput, CHUNK_SIZE, CountyFixture, DamageKind, InteractPrompt, Position,
-    PropAnchor, PropFacing, PropId, PropState, ReadableId, Tile3D, TileKind, Vec2, World,
+    ActionEvent, ActionGame, ActionInput, CHUNK_SIZE, CountyFixture, DamageKind, InteractPrompt,
+    Position, PropAnchor, PropFacing, PropId, PropState, ReadableId, Tile3D, TileKind, Vec2, World,
 };
 use zombiebox_render3d::mesh::props::build_chunk_props_mesh;
-use zombiebox_render3d::{CacheSyncMode, ChunkCoord, SceneConfig, SceneManager};
+use zombiebox_render3d::{
+    CacheSyncMode, ChunkCoord, FrameSnapshot, SceneConfig, SceneManager, halo_affected_chunks,
+};
+
+fn assert_search_did_not_dirty_chunks(game: &ActionGame, frame: &FrameSnapshot) {
+    // Scavengers can open nearby doors during the same tick as the search.
+    for chunk in &frame.dirty_chunks {
+        assert!(
+            game.events().iter().any(|event| {
+                let ActionEvent::ScavengerDoorToggled { at, .. } = event else {
+                    return false;
+                };
+                let (halo, count) = halo_affected_chunks(at.pos());
+                halo[..count].contains(&chunk.coord)
+            }),
+            "search unexpectedly dirtied chunk {:?}",
+            chunk.coord
+        );
+    }
+}
 
 #[test]
 fn searching_a_container_preserves_its_state_and_keeps_chunks_clean() {
@@ -61,7 +80,7 @@ fn searching_a_container_preserves_its_state_and_keeps_chunks_clean() {
     );
 
     let searched = scene.prepare_at_focus(&game, approach.pos(), 0.0);
-    assert!(searched.dirty_chunks.is_empty());
+    assert_search_did_not_dirty_chunks(&game, &searched);
     assert!(
         searched
             .dynamic
@@ -148,7 +167,7 @@ fn grocery_containers_open_without_chunk_rebuilds() {
             ..Default::default()
         });
         let searched = scene.prepare_at_focus(&game, approach.pos(), 0.0);
-        assert!(searched.dirty_chunks.is_empty());
+        assert_search_did_not_dirty_chunks(&game, &searched);
         assert!(searched.dynamic.props.iter().any(|view| {
             view.anchor_uid == container.anchor_uid && view.state == PropState::Opened
         }));

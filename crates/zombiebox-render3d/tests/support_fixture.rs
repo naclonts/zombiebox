@@ -5,7 +5,8 @@ use zombiebox_render3d::SceneManager;
 fn occupied_fixture_wing_controls_only_its_roof_cutaway() {
     let world = World::with_fixture(42, CountyFixture::SupportLot);
     let structure = &world.fixture_plan().expect("fixture").structures[0];
-    let tower = structure.transform.local_to_world(LocalCell::new(2, 3, 0));
+    // Use a flat interior tile on both tower floors, away from the stairs.
+    let tower = structure.transform.local_to_world(LocalCell::new(2, 4, 0));
     let wing = structure.transform.local_to_world(LocalCell::new(8, 3, 0));
     let uid = structure.id.0;
     let mut game = ActionGame::county_with_world(world);

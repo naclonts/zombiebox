@@ -5183,13 +5183,15 @@ mod tests {
     fn new_runs_respect_debug_loadout_flag() {
         for game in [ActionGame::county(42), ActionGame::residential(42)] {
             let inventory = game.inventory();
+            assert_eq!(inventory.medkits, 3);
             if option_env!("ZOMBIEBOX_DEBUG_LOADOUT") != Some("1") {
-                assert_eq!(*inventory, Inventory::new());
+                let mut expected = Inventory::new();
+                expected.medkits = 3;
+                assert_eq!(*inventory, expected);
                 continue;
             }
 
             assert_eq!(inventory.equipped, Some(Weapon::Axe));
-            assert_eq!(inventory.medkits, 0);
             for weapon in Weapon::ALL {
                 assert!(inventory.has_weapon(weapon));
                 let slot = weapon.slot();
