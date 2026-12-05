@@ -1012,6 +1012,7 @@ mod tests {
         );
         assert_eq!(audio, 0);
         assert_eq!(run.game.hud().tick, tick);
+        assert_eq!(run.game.siege_status(), [0, 0, 0, 0, 0, 8]);
         assert_eq!(
             run.output_v3(audio).base.status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
             1
@@ -1036,7 +1037,10 @@ mod tests {
             run.output_v3(0).base.status_flags >> ZB_V3_FORT_DIALOGUE_SHIFT,
             0
         );
-        assert_eq!(&run.game.siege_status()[0..3], &[1, 5, 8]);
+        let status = run.game.siege_status();
+        assert_eq!((status[0], status[2]), (1, 8));
+        assert_eq!(status[5] & 0x0a, 0x0a);
+        assert!((1..=3).contains(&status[1]));
     }
 }
 

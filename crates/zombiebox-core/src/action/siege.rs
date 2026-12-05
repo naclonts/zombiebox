@@ -11,6 +11,7 @@ use crate::spatial::{SpatialWorld, resolve_tile_support};
 use super::ai::{self, AwarenessState, Monster, monster_spec};
 use super::county::CountyStage;
 use super::fort::{CardinalSide, FORT_SIZE, FortGate, FortLayout};
+use super::mech::{self, MechPatrols};
 use super::types::{
     ACTION_TICKS_PER_SECOND, CombatWorld, MonsterId, MonsterKind, ObjectiveKind, Pose, SiegeHud,
     Surface, Tile3D, TileObstruction, Vec2, mix64,
@@ -115,6 +116,47 @@ pub const FORT_DEFENSE_WAVES: [WaveSpec; 5] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiegeAttacker {
+    Infected(MonsterKind),
+    Mech,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SiegeWave {
+    Infected(WaveSpec),
+    Mechs {
+        count: u8,
+        breather_before_ticks: u16,
+    },
+}
+
+impl SiegeWave {
+    fn breather_before_ticks(self) -> u16 {
+        match self {
+            Self::Infected(spec) => spec.breather_before_ticks,
+            Self::Mechs {
+                breather_before_ticks,
+                ..
+            } => breather_before_ticks,
+        }
+    }
+
+    fn spawn_interval_ticks(self) -> u8 {
+        match self {
+            Self::Infected(spec) => spec.spawn_interval_ticks,
+            Self::Mechs { .. } => ACTION_TICKS_PER_SECOND as u8,
+        }
+    }
+
+    fn total_count(self) -> usize {
+        match self {
+            Self::Infected(spec) => spec.total_count(),
+            Self::Mechs { count, .. } => usize::from(count),
+        }
+    }
+}
+
 /// Current state-machine phase of a [`SiegeController`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SiegePhase {
@@ -126,7 +168,7 @@ pub enum SiegePhase {
     ActiveWave {
         /// Zero-based index of the active wave.
         wave_index: usize,
-        pending: VecDeque<(MonsterKind, CardinalSide)>,
+        pending: VecDeque<(SiegeAttacker, CardinalSide)>,
         spawn_cooldown: u8,
         wave_total: u16,
     },
@@ -171,7 +213,7 @@ impl SiegeRng {
 pub struct SiegeController {
     seed: u64,
     rng: SiegeRng,
-    waves: Vec<WaveSpec>,
+    waves: Vec<SiegeWave>,
     max_concurrent: usize,
     phase: SiegePhase,
     spawn_pools: [Vec<Tile3D>; 4],
@@ -187,24 +229,52 @@ impl SiegeController {
         layout: &FortLayout,
         stage: &CountyStage,
     ) -> Self {
+        Self::with_waves(
+            seed,
+            waves.into_iter().map(SiegeWave::Infected).collect(),
+            max_concurrent,
+            layout,
+            stage,
+        )
+    }
+
+    pub(super) fn mechs(
+        seed: u64,
+        counts: &[u8],
+        rally_ticks: u16,
+        layout: &FortLayout,
+        stage: &CountyStage,
+    ) -> Self {
+        let waves = counts
+            .iter()
+            .enumerate()
+            .map(|(index, &count)| SiegeWave::Mechs {
+                count,
+                breather_before_ticks: if index == 0 {
+                    rally_ticks
+                } else {
+                    FORT_DEFENSE_WAVES[1].breather_before_ticks
+                },
+            })
+            .collect();
+        Self::with_waves(seed, waves, 5, layout, stage)
+    }
+
+    pub(super) fn is_mech_siege(&self) -> bool {
+        matches!(self.waves.first(), Some(SiegeWave::Mechs { .. }))
+    }
+
+    fn with_waves(
+        seed: u64,
+        waves: Vec<SiegeWave>,
+        max_concurrent: usize,
+        layout: &FortLayout,
+        stage: &CountyStage,
+    ) -> Self {
         let spawn_pools = collect_cardinal_spawn_pools(stage, layout);
-        let phase = match waves.first() {
-            None => SiegePhase::Victory,
-            Some(first) if first.breather_before_ticks == 0 => {
-                let pending = build_wave_queue(seed, 0, *first);
-                let wave_total = pending.len().min(u16::MAX as usize) as u16;
-                SiegePhase::ActiveWave {
-                    wave_index: 0,
-                    pending,
-                    spawn_cooldown: 0,
-                    wave_total,
-                }
-            }
-            Some(first) => SiegePhase::Breather {
-                next_wave: 0,
-                ticks_remaining: first.breather_before_ticks,
-            },
-        };
+        let phase = waves
+            .first()
+            .map_or(SiegePhase::Victory, |first| wave_start(seed, 0, *first));
         Self {
             seed,
             rng: SiegeRng::new(seed),
@@ -276,7 +346,7 @@ impl SiegeController {
         }
     }
 
-    /// Total infected in the current active wave (`0` during breathers).
+    /// Total attackers in the current active wave (`0` during breathers).
     #[inline]
     pub fn active_wave_total(&self) -> usize {
         match self.phase {
@@ -296,11 +366,11 @@ impl SiegeController {
         }
     }
 
-    /// Remaining wave threats (`alive_monsters + unspawned pending` during active waves, `0` during breathers/victory).
+    /// Remaining wave threats, including reinforcements queued during an active wave.
     #[inline]
-    pub fn remaining_wave_threats(&self, alive_monsters: usize) -> usize {
+    pub fn remaining_wave_threats(&self, live_attackers: usize) -> usize {
         match &self.phase {
-            SiegePhase::ActiveWave { pending, .. } => alive_monsters.saturating_add(pending.len()),
+            SiegePhase::ActiveWave { pending, .. } => live_attackers.saturating_add(pending.len()),
             SiegePhase::Breather { .. } | SiegePhase::Victory => 0,
         }
     }
@@ -365,9 +435,9 @@ impl SiegeController {
         layout: &FortLayout,
         county: &mut CountyStage,
         monsters: &mut Vec<Monster>,
+        mechs: &mut MechPatrols,
         player: Pose,
         tick: u64,
-        zombies_total: &mut usize,
     ) {
         // 1. Prune dead (non-swelling) wave members; swelling Bloaters remain tracked until burst!
         self.wave_members.retain(|id, _| {
@@ -401,91 +471,90 @@ impl SiegeController {
             if *ticks_remaining > 1 {
                 *ticks_remaining -= 1;
             } else {
-                let wave_index = *next_wave;
-                if let Some(&spec) = self.waves.get(wave_index) {
-                    let pending = build_wave_queue(self.seed, wave_index, spec);
-                    let wave_total = pending.len().min(u16::MAX as usize) as u16;
-                    self.phase = SiegePhase::ActiveWave {
-                        wave_index,
-                        pending,
-                        spawn_cooldown: 0,
-                        wave_total,
-                    };
-                } else {
-                    self.phase = SiegePhase::Victory;
-                }
+                self.phase = active_wave(self.seed, *next_wave, self.waves[*next_wave]);
             }
         }
 
         // 4. Advance ActiveWave spawning and wave-clear / victory transitions.
+        let live_attackers = self.wave_members.len() + mechs.siege_threats().count();
         if let SiegePhase::ActiveWave {
             wave_index,
             ref mut pending,
             ref mut spawn_cooldown,
-            ..
+            wave_total,
         } = self.phase
         {
-            if pending.is_empty() && self.wave_members.is_empty() {
-                if wave_index + 1 >= self.waves.len() {
-                    self.phase = SiegePhase::Victory;
-                } else {
-                    let next_wave = wave_index + 1;
-                    let ticks_remaining = self.waves[next_wave].breather_before_ticks;
-                    if ticks_remaining == 0 {
-                        let next_pending =
-                            build_wave_queue(self.seed, next_wave, self.waves[next_wave]);
-                        let wave_total = next_pending.len().min(u16::MAX as usize) as u16;
-                        self.phase = SiegePhase::ActiveWave {
-                            wave_index: next_wave,
-                            pending: next_pending,
-                            spawn_cooldown: 0,
-                            wave_total,
-                        };
-                    } else {
-                        self.phase = SiegePhase::Breather {
-                            next_wave,
-                            ticks_remaining,
-                        };
-                    }
-                }
-            } else if !pending.is_empty() {
+            if pending.is_empty() && live_attackers == 0 {
+                let next_wave = wave_index + 1;
+                self.phase = self
+                    .waves
+                    .get(next_wave)
+                    .map_or(SiegePhase::Victory, |spec| {
+                        wave_start(self.seed, next_wave, *spec)
+                    });
+            } else if let Some(&(attacker, side)) = pending.front() {
                 if *spawn_cooldown > 0 {
                     *spawn_cooldown -= 1;
-                } else if self.wave_members.len() < self.max_concurrent {
-                    let (kind, side) = *pending.front().expect("checked non-empty");
+                } else if live_attackers < self.max_concurrent {
+                    if attacker == SiegeAttacker::Mech {
+                        defender_f0_positions.extend(mechs.positions());
+                    }
                     let chosen = pick_spawn_tile(
                         &mut self.rng,
                         &self.spawn_pools,
                         county,
                         layout,
                         side,
-                        kind,
+                        attacker,
                         player,
                         monsters,
                         &defender_f0_positions,
                     );
                     if let Some((spawn_tile, actual_side)) = chosen {
-                        pending.pop_front();
-                        let id = county.alloc_monster_id();
-                        let variant = (self.rng.next_u64() % 3) as u8;
-                        let mut monster =
-                            Monster::new_in_world(id, kind, variant, spawn_tile, county);
+                        let ordinal = usize::from(wave_total) - pending.len();
                         let gate = layout.gate(actual_side);
-                        let initial_target = if monster.pos.distance(gate.outside_apron.center())
-                            > RALLY_STAGE1_DIST
-                        {
-                            gate.outside_apron
-                        } else {
-                            gate.inside_apron
-                        };
-                        ai::direct_monster_investigate(
-                            &mut monster,
-                            initial_target,
-                            RALLY_LINGER_TICKS,
-                        );
-                        monsters.push(monster);
-                        self.wave_members.insert(id, actual_side);
-                        *spawn_cooldown = self.waves[wave_index].spawn_interval_ticks;
+                        match attacker {
+                            SiegeAttacker::Infected(kind) => {
+                                let id = county.alloc_monster_id();
+                                let variant = (self.rng.next_u64() % 3) as u8;
+                                let mut monster =
+                                    Monster::new_in_world(id, kind, variant, spawn_tile, county);
+                                let initial_target =
+                                    if monster.pos.distance(gate.outside_apron.center())
+                                        > RALLY_STAGE1_DIST
+                                    {
+                                        gate.outside_apron
+                                    } else {
+                                        gate.inside_apron
+                                    };
+                                ai::direct_monster_investigate(
+                                    &mut monster,
+                                    initial_target,
+                                    RALLY_LINGER_TICKS,
+                                );
+                                monsters.push(monster);
+                                self.wave_members.insert(id, actual_side);
+                            }
+                            SiegeAttacker::Mech => {
+                                // Road patrols occupy low-nibble slots 0 through 10.
+                                let id = mix64(
+                                    self.seed
+                                        ^ 0x464f_5254_4d45_4348
+                                        ^ ((wave_index as u64) << 8 | ordinal as u64),
+                                );
+                                mechs.spawn_siege_mech(
+                                    id | 15,
+                                    vec![
+                                        spawn_tile,
+                                        gate.outside_apron,
+                                        gate.inside_apron,
+                                        Tile3D::from_pos(layout.center, 0),
+                                    ],
+                                );
+                            }
+                        }
+                        pending.pop_front();
+                        *spawn_cooldown = self.waves[wave_index].spawn_interval_ticks();
                     } else {
                         *spawn_cooldown = SPAWN_RETRY_COOLDOWN;
                     }
@@ -543,14 +612,36 @@ impl SiegeController {
             }
         }
 
-        // 6. Sync HUD wave total and allied defender tactical context.
-        *zombies_total = self.active_wave_total();
+        // 6. Sync allied defender tactical context.
         let active_threats: Vec<Tile3D> = monsters
             .iter()
             .filter(|m| m.is_targetable())
             .map(|m| Tile3D::from_vec2(m.pos, m.floor))
+            .chain(mechs.siege_threats())
             .collect();
         county.update_fort_defense_context(self.is_breather(), &active_threats);
+    }
+}
+
+fn wave_start(seed: u64, wave_index: usize, spec: SiegeWave) -> SiegePhase {
+    let ticks_remaining = spec.breather_before_ticks();
+    if ticks_remaining == 0 {
+        active_wave(seed, wave_index, spec)
+    } else {
+        SiegePhase::Breather {
+            next_wave: wave_index,
+            ticks_remaining,
+        }
+    }
+}
+
+fn active_wave(seed: u64, wave_index: usize, spec: SiegeWave) -> SiegePhase {
+    let pending = build_wave_queue(seed, wave_index, spec);
+    SiegePhase::ActiveWave {
+        wave_index,
+        wave_total: pending.len() as u16,
+        pending,
+        spawn_cooldown: 0,
     }
 }
 
@@ -558,8 +649,8 @@ impl SiegeController {
 fn build_wave_queue(
     seed: u64,
     wave_index: usize,
-    spec: WaveSpec,
-) -> VecDeque<(MonsterKind, CardinalSide)> {
+    spec: SiegeWave,
+) -> VecDeque<(SiegeAttacker, CardinalSide)> {
     let mut rng = SiegeRng::new(
         seed ^ (wave_index as u64)
             .wrapping_add(1)
@@ -567,22 +658,22 @@ fn build_wave_queue(
     );
     let total = spec.total_count();
     let mut kinds = Vec::with_capacity(total);
-    kinds.extend(std::iter::repeat_n(
-        MonsterKind::Shambler,
-        usize::from(spec.shamblers),
-    ));
-    kinds.extend(std::iter::repeat_n(
-        MonsterKind::Brisk,
-        usize::from(spec.brisks),
-    ));
-    kinds.extend(std::iter::repeat_n(
-        MonsterKind::Bloater,
-        usize::from(spec.bloaters),
-    ));
-    kinds.extend(std::iter::repeat_n(
-        MonsterKind::Shooter,
-        usize::from(spec.shooters),
-    ));
+    match spec {
+        SiegeWave::Infected(spec) => {
+            for (kind, count) in [
+                (MonsterKind::Shambler, spec.shamblers),
+                (MonsterKind::Brisk, spec.brisks),
+                (MonsterKind::Bloater, spec.bloaters),
+                (MonsterKind::Shooter, spec.shooters),
+            ] {
+                kinds.extend(std::iter::repeat_n(
+                    SiegeAttacker::Infected(kind),
+                    usize::from(count),
+                ));
+            }
+        }
+        SiegeWave::Mechs { .. } => kinds.resize(total, SiegeAttacker::Mech),
+    }
     rng.shuffle(&mut kinds);
 
     // Interleave shuffled 4-side chunks so every wave pressures all four cardinal sides evenly.
@@ -903,12 +994,15 @@ fn pick_spawn_tile(
     stage: &CountyStage,
     layout: &FortLayout,
     preferred_side: CardinalSide,
-    kind: MonsterKind,
+    attacker: SiegeAttacker,
     player: Pose,
     monsters: &[Monster],
     defender_f0_positions: &[Vec2],
 ) -> Option<(Tile3D, CardinalSide)> {
-    let radius = monster_spec(kind).radius + 0.02;
+    let (radius, mech_spacing) = match attacker {
+        SiegeAttacker::Infected(kind) => (monster_spec(kind).radius + 0.02, 0.0),
+        SiegeAttacker::Mech => (mech::SHAPE.radius, mech::SHAPE.radius * 2.0),
+    };
 
     // Pass 1: Preferred side with standard actor spacing.
     if let Some(tile) = probe_side_pool(
@@ -921,7 +1015,7 @@ fn pick_spawn_tile(
         monsters,
         defender_f0_positions,
         1.5,
-        1.2,
+        f32::max(1.2, mech_spacing),
     ) {
         return Some((tile, preferred_side));
     }
@@ -937,7 +1031,7 @@ fn pick_spawn_tile(
         monsters,
         defender_f0_positions,
         1.0,
-        0.75,
+        f32::max(0.75, mech_spacing),
     ) {
         return Some((tile, preferred_side));
     }
@@ -955,7 +1049,7 @@ fn pick_spawn_tile(
             monsters,
             defender_f0_positions,
             1.2,
-            0.9,
+            f32::max(0.9, mech_spacing),
         ) {
             return Some((tile, side));
         }
@@ -978,7 +1072,7 @@ fn pick_spawn_tile(
             monsters,
             defender_f0_positions,
             1.0,
-            0.75,
+            f32::max(0.75, mech_spacing),
         ) {
             return Some((tile, side));
         }
@@ -1155,11 +1249,16 @@ mod tests {
             "identical seed + inputs must produce identical wave spawn IDs, kinds, and positions"
         );
 
-        let expected_kinds = build_wave_queue(42, 0, FORT_DEFENSE_WAVES[0])
+        let expected_kinds = build_wave_queue(42, 0, SiegeWave::Infected(FORT_DEFENSE_WAVES[0]))
             .into_iter()
             .take(spawns_a.len())
             .map(|(kind, _)| kind);
-        assert!(spawns_a.iter().map(|s| s.1).eq(expected_kinds));
+        assert!(
+            spawns_a
+                .iter()
+                .map(|s| SiegeAttacker::Infected(s.1))
+                .eq(expected_kinds)
+        );
 
         let sides: HashSet<CardinalSide> = spawns_a.iter().map(|s| s.3).collect();
         assert_eq!(
@@ -1170,7 +1269,7 @@ mod tests {
 
         // Verify all 5 wave queues split their rosters evenly across all 4 cardinal sides.
         for (wave_idx, &spec) in FORT_DEFENSE_WAVES.iter().enumerate() {
-            let queue = build_wave_queue(42, wave_idx, spec);
+            let queue = build_wave_queue(42, wave_idx, SiegeWave::Infected(spec));
             assert_eq!(queue.len(), spec.total_count());
             let mut side_counts = [0usize; 4];
             for &(_, side) in &queue {

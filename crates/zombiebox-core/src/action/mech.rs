@@ -93,11 +93,13 @@ pub struct MechView {
 #[derive(Default)]
 pub(super) struct MechPatrols {
     patrols: Vec<Patrol>,
+    siege_paused: bool,
 }
 
 struct Patrol {
     route: Vec<Tile3D>,
     members: Vec<Mech>,
+    siege: bool,
 }
 
 struct Mech {
@@ -205,42 +207,65 @@ impl MechPatrols {
                 let members = (0..count)
                     .map(|member| {
                         let id = (group & !15) | (ordinal as u64 * 4 + member);
-                        let loadout = mix64(id ^ 0x7765_6170_6f6e_7300);
-                        let first = (loadout % 4) as usize;
-                        let second = (first + 1 + ((loadout >> 8) % 3) as usize) % 4;
                         let mut cursor = PatrolCursor::at(1);
                         let mut pos = route[0].center();
                         cursor.advance(&route, &mut pos, 3.0 * member as f32);
                         let facing = (cursor.goal(&route).center() - pos).normalized();
-                        Mech {
-                            id,
-                            body: BodyState::from_pose_2d(
-                                pos,
-                                facing,
-                                0.0,
-                                crate::spatial::SupportId::Terrain,
-                            ),
-                            supported: false,
-                            hp: MAX_HP,
-                            cursor,
-                            pursuit: None,
-                            retaliate_against: None,
-                            weapons: [MechWeapon::ALL[first], MechWeapon::ALL[second]],
-                            ready: [0, 0],
-                            firing: None,
-                            next_breach: 0,
-                        }
+                        Mech::new(id, pos, facing, cursor)
                     })
                     .collect();
-                Patrol { route, members }
+                Patrol {
+                    route,
+                    members,
+                    siege: false,
+                }
             })
             .collect();
-        Self { patrols }
+        Self {
+            patrols,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn spawn_siege_mech(&mut self, id: u64, route: Vec<Tile3D>) {
+        let pos = route[0].center();
+        let facing = (route[1].center() - pos).normalized();
+        self.patrols.push(Patrol {
+            route,
+            members: vec![Mech::new(id, pos, facing, PatrolCursor::at(1))],
+            siege: true,
+        });
+    }
+
+    pub(super) fn positions(&self) -> impl Iterator<Item = Vec2> + '_ {
+        self.members().map(|mech| mech.body.position.xy())
+    }
+
+    pub(super) fn siege_threats(&self) -> impl Iterator<Item = Tile3D> + '_ {
+        self.patrols
+            .iter()
+            .filter(|patrol| patrol.siege && !self.siege_paused)
+            .flat_map(|patrol| &patrol.members)
+            .filter(|mech| mech.hp > 0)
+            .map(Mech::tile)
+    }
+
+    pub(super) fn set_siege_paused(&mut self, paused: bool) {
+        self.siege_paused = paused;
+    }
+
+    pub(super) fn finish_siege(&mut self) {
+        for patrol in self.patrols.iter_mut().filter(|patrol| patrol.siege) {
+            patrol.members.retain(|mech| mech.hp > 0);
+            patrol.siege = false;
+        }
+        self.patrols.retain(|patrol| !patrol.members.is_empty());
     }
 
     fn members(&self) -> impl Iterator<Item = &Mech> {
         self.patrols
             .iter()
+            .filter(|patrol| !patrol.siege || !self.siege_paused)
             .flat_map(|patrol| &patrol.members)
             .filter(|mech| mech.hp > 0)
     }
@@ -254,10 +279,11 @@ impl MechPatrols {
             .map(|mech| mech.target(stage))
     }
 
-    fn hurt(&mut self, id: u64, damage: u8, source: Option<MonsterId>, tick: u64) {
+    pub(super) fn hurt(&mut self, id: u64, damage: u8, source: Option<MonsterId>, tick: u64) {
         for mech in self
             .patrols
             .iter_mut()
+            .filter(|patrol| !patrol.siege || !self.siege_paused)
             .flat_map(|patrol| &mut patrol.members)
         {
             if mech.id == id && mech.hp > 0 {
@@ -272,6 +298,25 @@ impl MechPatrols {
 }
 
 impl Mech {
+    fn new(id: u64, pos: Vec2, facing: Vec2, cursor: PatrolCursor) -> Self {
+        let loadout = mix64(id ^ 0x7765_6170_6f6e_7300);
+        let first = (loadout % 4) as usize;
+        let second = (first + 1 + ((loadout >> 8) % 3) as usize) % 4;
+        Self {
+            id,
+            body: BodyState::from_pose_2d(pos, facing, 0.0, crate::spatial::SupportId::Terrain),
+            supported: false,
+            hp: MAX_HP,
+            cursor,
+            pursuit: None,
+            retaliate_against: None,
+            weapons: [MechWeapon::ALL[first], MechWeapon::ALL[second]],
+            ready: [0, 0],
+            firing: None,
+            next_breach: 0,
+        }
+    }
+
     fn tile(&self) -> Tile3D {
         Tile3D::from_vec2(self.body.position.xy(), 0)
     }
@@ -320,10 +365,12 @@ impl Mech {
         self.body.position = pos.extend(self.body.position.z);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         world: &dyn CombatWorld,
         route: &[Tile3D],
+        siege: bool,
         tick: u64,
         humans: &[CombatTarget],
         infected: &[CombatTarget],
@@ -354,7 +401,9 @@ impl Mech {
             let elapsed = tick.saturating_sub(pursuit.seen);
             if elapsed >= PURSUIT_TICKS {
                 self.pursuit = None;
-                self.cursor.rejoin(route, at);
+                if !siege {
+                    self.cursor.rejoin(route, at);
+                }
             } else if elapsed <= TRACK_BEHIND_COVER_TICKS
                 && let Some(target) = humans.iter().find(|target| target.id == pursuit.id)
             {
@@ -363,7 +412,10 @@ impl Mech {
             }
         }
 
-        if self.pursuit.is_none() && at.distance(self.cursor.goal(route).center()) <= 0.25 {
+        if self.pursuit.is_none()
+            && at.distance(self.cursor.goal(route).center()) <= 0.25
+            && (!siege || Some(&self.cursor.goal(route)) != route.last())
+        {
             self.cursor.reach_goal(route);
         }
         let retaliation = self.retaliate_against.and_then(|(id, until)| {
@@ -440,7 +492,7 @@ impl Mech {
             self.body.velocity = Vec3::ZERO;
             return None;
         }
-        let hunting = self.pursuit.is_some() || retaliation.is_some();
+        let hunting = siege || self.pursuit.is_some() || retaliation.is_some();
         let speed = if hunting { PURSUIT_SPEED } else { PATROL_SPEED };
         let params = MoveParams {
             max_step_up: 0.32,
@@ -609,9 +661,14 @@ impl ActionGame {
             return;
         };
         for patrol in &mut self.mechs.patrols {
+            if patrol.siege && self.mechs.siege_paused {
+                continue;
+            }
             for mech in patrol.members.iter_mut().filter(|mech| mech.hp > 0) {
                 if !county.contains_world_tile(mech.tile().pos()) {
-                    mech.walk_distant(&patrol.route);
+                    if !patrol.siege {
+                        mech.walk_distant(&patrol.route);
+                    }
                     continue;
                 }
                 obstacles.clear();
@@ -628,6 +685,7 @@ impl ActionGame {
                 if let Some(intent) = mech.step(
                     &combat,
                     &patrol.route,
+                    patrol.siege,
                     self.tick,
                     &humans,
                     &infected,
@@ -989,6 +1047,7 @@ mod tests {
         game.mechs.patrols.push(Patrol {
             route,
             members: vec![mech],
+            siege: false,
         });
         game.health = 0;
         (game, from)
@@ -1103,6 +1162,43 @@ mod tests {
     }
 
     #[test]
+    fn siege_mech_breaches_a_fort_gate_without_a_visible_target() {
+        let mut game = ActionGame::fort_defense(42).unwrap();
+        let fort = game.fort_layout().unwrap();
+        let gate = fort.gates[0].clone();
+        let spawn = Tile3D::new(gate.outside_apron.x, gate.outside_apron.y - 5, 0);
+        let keep = Tile3D::from_pos(fort.center, 0);
+        let Stage::County(county) = &mut game.stage else {
+            panic!();
+        };
+        for defender in county.local_scavengers(game.player.position) {
+            county.damage_scavenger(defender.id, u8::MAX);
+        }
+        game.health = 0;
+        game.mechs
+            .spawn_siege_mech(15, vec![spawn, gate.outside_apron, gate.inside_apron, keep]);
+        assert!(matches!(
+            game.stage.tile_kind(gate.door),
+            TileKind::Door { open: false, .. }
+        ));
+        for _ in 0..420 {
+            game.events.clear();
+            game.tick += 1;
+            game.step_mechs();
+            game.process_collapses();
+            if game.mech_views()[0].pose.position.y > gate.door.center().y + 1.0 {
+                break;
+            }
+        }
+        assert_eq!(game.stage.tile_kind(gate.door), TileKind::Rubble);
+        let mech = game.mech_views()[0];
+        assert!(
+            mech.pose.position.y > gate.door.center().y + 1.0,
+            "{mech:?}"
+        );
+    }
+
+    #[test]
     fn a_mech_detects_a_wall_that_grazes_its_capsule_off_center() {
         use crate::SpatialWorld;
         let (mut game, from) = fixture();
@@ -1193,7 +1289,8 @@ mod tests {
             position.extend(resolve_actor_support(&game.stage, position, 0).0),
         );
         let patrol = &mut game.mechs.patrols[0];
-        let intent = patrol.members[0].step(&game.stage, &patrol.route, 1, &[scavenger], &[], &[]);
+        let intent =
+            patrol.members[0].step(&game.stage, &patrol.route, false, 1, &[scavenger], &[], &[]);
         let Some(Intent::Attack { target, slot, from }) = intent else {
             panic!("expected a shot at the visible scavenger");
         };

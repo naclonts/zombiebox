@@ -38,6 +38,7 @@
   const STATUS_FORT_DIALOGUE_SHIFT = 9;
   const FORT_OFFER = 1;
   const FORT_THANKS = 2;
+  const SIEGE_MECHS = 1 << 3;
 
   const DISTRICTS = [
     "BIRCH STREET",
@@ -716,7 +717,8 @@
       case 7: {
         const wave = hud.siegeWave || 1;
         const total = hud.siegeTotalWaves || 5;
-        return `Hold the fort — Wave ${wave}/${total} (${hud.zombies} left)`;
+        const remaining = (hud.siegeFlags & SIEGE_MECHS) !== 0 ? "mechs left" : "left";
+        return `Hold the fort — Wave ${wave}/${total} (${hud.zombies} ${remaining})`;
       }
       case 8: {
         const wave = hud.siegeWave || 1;
@@ -845,7 +847,7 @@
       const activeWave = (hud.siegeFlags & 1) !== 0;
       const phaseText = hud.objectiveKind === 8 && !activeWave
         ? `IN ${hud.siegeBreatherSecs}s`
-        : `${hud.zombies} LEFT`;
+        : `${hud.zombies} ${(hud.siegeFlags & SIEGE_MECHS) !== 0 ? "MECHS LEFT" : "LEFT"}`;
       hudThreats.textContent =
         `WAVE ${wave}/${total} · ${phaseText} · ALLIES ${hud.siegeDefendersAlive}/${hud.siegeDefendersTotal}`;
     } else {
@@ -983,10 +985,12 @@
       modalEyebrow.textContent = fortOffer || thanks ? "SCAVENGER" : "FORT DEFENSE";
       modalTitle.textContent = fortOffer ? "Will you help us?" : thanks ? "Fort Held" : "Fort Overrun";
       modalCopy.textContent = fortOffer
-        ? "A horde of infected is headed this way. We could use your help holding the fort."
+        ? (state.hud.siegeFlags & SIEGE_MECHS) !== 0
+          ? "Hostile mechs are headed this way. We could use your help holding the fort."
+          : "A zombie horde is headed this way. We could use your help holding the fort."
         : thanks
           ? "We held the fort. Thanks for fighting alongside us."
-          : "The infected overran the fort. The compound is gone.";
+          : "We lost the fort. The compound is gone.";
       btnPrimary.textContent = fortOffer ? "Help defend [Y]" : "Continue";
     } else if (kind === "dead") {
       modalEyebrow.textContent = scenarioLabel(state.runMode, state.runSeed);

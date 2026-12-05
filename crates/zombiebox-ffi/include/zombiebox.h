@@ -325,7 +325,8 @@ uint64_t zb_action_frame_audio(const ZbAction *run, uint32_t *cues, size_t capac
 
 bool zb_action_environment(const ZbAction *run, uint8_t out[8]);
 /* Siege status bytes: wave, total_waves, breather_secs, defenders_alive,
- * defenders_total, flags (bit 0: active wave, bit 1: siege active, bit 2: victory). */
+ * defenders_total, flags (bit 0: active wave, bit 1: siege active, bit 2: victory,
+ * bit 3: mech defense offer or active mech siege). */
 bool zb_action_siege_status(const ZbAction *run, uint8_t out[6]);
 /* Accept or decline a fort offer. Either response dismisses a fort result. */
 bool zb_action_respond_to_fort_dialogue(ZbAction *run, bool accept);

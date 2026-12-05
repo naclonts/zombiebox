@@ -27,6 +27,7 @@ const DEFAULT_SEED = '42';
 const MAX_U64 = BigInt('18446744073709551615');
 const FORT_OFFER = 1;
 const FORT_THANKS = 2;
+const SIEGE_MECHS = 1 << 3;
 
 type Hud = Parameters<NonNullable<NativeProps['onHudChanged']>>[0]['nativeEvent'];
 type Menu = 'start' | 'paused' | 'won' | 'dead' | 'read';
@@ -478,6 +479,7 @@ function Game() {
   const siegeFlags = hud?.siegeFlags ?? 0;
   const isSiege = scenarioKind === 'fort_defense' || (siegeFlags & 2) !== 0;
   const siegeActiveWave = (siegeFlags & 1) !== 0;
+  const mechDefense = (siegeFlags & SIEGE_MECHS) !== 0;
   const robotDisabled = scenarioKind === 'fort_defense';
 
   const activeWeaponTitle =
@@ -518,7 +520,7 @@ function Game() {
               ? scenarioKind === 'county' && siegeWave === 1
                 ? `Scavengers are falling back · Wave 1/${siegeTotalWaves} in ${siegeBreatherSecs}s`
                 : `Breather — Wave ${siegeWave}/${siegeTotalWaves} in ${siegeBreatherSecs}s`
-              : `Hold the fort — Wave ${siegeWave}/${siegeTotalWaves} (${zombies} left)`
+              : `Hold the fort — Wave ${siegeWave}/${siegeTotalWaves} (${zombies} ${mechDefense ? 'mechs left' : 'left'})`
           : scenarioKind === 'county'
             ? hud?.objectiveKind === 0
               ? 'Scavenge nearby buildings for gear'
@@ -695,7 +697,7 @@ function Game() {
                 accessible
                 accessibilityLabel={
                   isSiege
-                    ? `Wave ${siegeWave} of ${siegeTotalWaves}, ${zombies} threats remaining, ${siegeDefendersAlive} of ${siegeDefendersTotal} allies alive`
+                    ? `Wave ${siegeWave} of ${siegeTotalWaves}, ${zombies} ${mechDefense ? 'mechs' : 'threats'} remaining, ${siegeDefendersAlive} of ${siegeDefendersTotal} allies alive`
                     : scenarioKind !== 'birch'
                       ? `${zombies} infected nearby`
                       : `${zombies} of ${zombiesTotal} infected remaining`
@@ -713,7 +715,7 @@ function Game() {
                   {isSiege
                     ? hud?.objectiveKind === 8 && !siegeActiveWave
                       ? `IN ${siegeBreatherSecs}s`
-                      : `${zombies} LEFT`
+                      : `${zombies} ${mechDefense ? 'MECHS LEFT' : 'LEFT'}`
                     : scenarioKind === 'birch'
                       ? `${zombies}/${zombiesTotal}`
                       : zombies}
@@ -1111,11 +1113,13 @@ function Game() {
             <ScrollView style={styles.readBody}>
               <Text style={styles.description}>
                 {fortOffer
-                  ? 'A horde of infected is headed this way. We could use your help holding the fort.'
+                  ? mechDefense
+                    ? 'Hostile mechs are headed this way. We could use your help holding the fort.'
+                    : 'A zombie horde is headed this way. We could use your help holding the fort.'
                   : fortThanks
                     ? 'We held the fort. Thanks for fighting alongside us.'
                     : fortDialogue
-                      ? 'The infected overran the fort. The compound is gone.'
+                      ? 'We lost the fort. The compound is gone.'
                       : readHud?.readBody || ''}
               </Text>
             </ScrollView>
